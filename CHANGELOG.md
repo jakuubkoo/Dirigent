@@ -6,6 +6,11 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+A Windows 11 preview (PowerShell, Command Prompt, Git Bash and WSL sessions), editing files in the preview with
+tabs, session history, themes and project colors.
+
 ### Added
 
 - Windows (preview, first step, not yet tested on real hardware): Dirigent builds and runs on Windows 11 with
@@ -252,7 +257,8 @@ The first release: a native Linux app (Wayland and X11) for running many Claude 
   - Prebuilt Linux x86_64 tarballs with `install.sh --prebuilt` and SHA256 checksums.
   - CI checks formatting, clippy, tests, licenses and RustSec advisories.
 
-[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/jakuubkoo/Dirigent/compare/v0.1.0...v0.1.1
