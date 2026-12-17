@@ -655,8 +655,19 @@ mod tests {
             println!("{pass}: {} sessions in {ms} ms", all.len());
             if pass == "warm" {
                 if let Ok(out) = std::env::var("HISTORY_DUMP") {
-                    let rows: Vec<String> =
-                        all.iter().map(|e| format!("{} {} {} {:.6} {}\n", e.id, e.messages, e.usage.tokens, e.usage.usd, e.cwd.display())).collect();
+                    let rows: Vec<String> = all
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "{} {} {} {:.6} {}\n",
+                                e.id,
+                                e.messages,
+                                e.usage.tokens,
+                                e.usage.usd,
+                                e.cwd.display()
+                            )
+                        })
+                        .collect();
                     std::fs::write(out, rows.concat()).unwrap();
                 }
                 for e in &all {
