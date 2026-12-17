@@ -43,10 +43,11 @@ pub enum Lang {
     Dockerfile,
     Cpp,
     Twig,
+    GdScript,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 19] = [
+    pub const ALL: [Lang; 20] = [
         Lang::Rust,
         Lang::Php,
         Lang::TypeScript,
@@ -66,6 +67,7 @@ impl Lang {
         Lang::Dockerfile,
         Lang::Cpp,
         Lang::Twig,
+        Lang::GdScript,
     ];
 
     fn index(self) -> usize {
@@ -94,6 +96,7 @@ impl Lang {
             "dockerfile" | "containerfile" => Lang::Dockerfile,
             "cpp" | "c++" | "c" | "mql4" | "mql5" | "mql" => Lang::Cpp,
             "twig" => Lang::Twig,
+            "gdscript" | "gd" => Lang::GdScript,
             _ => return None,
         })
     }
@@ -134,6 +137,7 @@ pub fn detect(path: &Path) -> Option<Lang> {
         "dockerfile" | "containerfile" => Lang::Dockerfile,
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "h" | "c" | "mq4" | "mq5" | "mqh" => Lang::Cpp,
         "twig" => Lang::Twig,
+        "gd" => Lang::GdScript,
         _ => return None,
     })
 }
@@ -249,6 +253,7 @@ fn language(lang: Lang) -> Language {
         Lang::Dockerfile => tree_sitter_containerfile::LANGUAGE.into(),
         Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
         Lang::Twig => tree_sitter_twig::LANGUAGE.into(),
+        Lang::GdScript => tree_sitter_gdscript::LANGUAGE.into(),
     }
 }
 
@@ -314,6 +319,8 @@ fn queries_raw(lang: Lang) -> (String, &'static str, &'static str) {
         // C++'s query only adds to C's.
         Lang::Cpp => (format!("{}\n{}", tree_sitter_c::HIGHLIGHT_QUERY, tree_sitter_cpp::HIGHLIGHT_QUERY), "", ""),
         Lang::Twig => (tree_sitter_twig::HIGHLIGHT_QUERY.into(), TWIG_INJECTION, ""),
+        // The grammar ships no queries: ours.
+        Lang::GdScript => (include_str!("../queries/gdscript-highlights.scm").into(), "", ""),
     }
 }
 
@@ -328,7 +335,7 @@ fn markdown_block_highlights() -> String {
 /// The highlight configuration of a language, built (queries compiled) on first use; None if a query doesn't
 /// compile against its grammar (then that language stays plain).
 fn config(lang: Lang) -> Option<&'static HighlightConfiguration> {
-    static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; 19] = [const { OnceLock::new() }; 19];
+    static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; 20] = [const { OnceLock::new() }; 20];
     CONFIGS[lang.index()]
         .get_or_init(|| {
             let (highlights, injections, locals) = queries(lang);
@@ -614,6 +621,9 @@ mod tests {
             (Lang::Dockerfile, "FROM alpine\nRUN echo hi", "FROM", Class::Keyword),
             (Lang::Cpp, "int main() { return 0; }", "return", Class::Keyword),
             (Lang::Twig, "{% if user %}{{ user.name }}{% endif %}", "if", Class::Keyword),
+            (Lang::GdScript, "func f(a: int) -> float:\n\treturn 1.0\n", "func", Class::Keyword),
+            (Lang::GdScript, "class_name Job\nextends RefCounted\n", "Job", Class::Type),
+            (Lang::GdScript, "var k := &\"sow\" ## note\n", "&\"sow\"", Class::String),
         ];
         for (lang, text, token, class) in samples {
             let s = spans(*lang, text);

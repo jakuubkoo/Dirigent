@@ -24,4 +24,5 @@ C++ extends C, and two patterns are removed from the Markdown block query.
 | Dockerfile | tree-sitter-containerfile | 0.9.2 | `tree-sitter-containerfile.txt` |
 | C++ (also `.mq4`/`.mq5`/`.mqh`) | tree-sitter-cpp | 0.23.4 | `tree-sitter-cpp.txt` |
 | C (highlight query only, for C++) | tree-sitter-c | 0.24.2 | `tree-sitter-c.txt` |
+| GDScript (highlight query written for Dirigent: `queries/gdscript-highlights.scm`) | tree-sitter-gdscript | 6.1.0 | `tree-sitter-gdscript.txt` |
 | Twig (+ `injections.scm`, inlined) | gbprod/tree-sitter-twig (git, rev 2208d2a) | 1.1.0 | `tree-sitter-twig.txt` |
