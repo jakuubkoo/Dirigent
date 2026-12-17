@@ -186,7 +186,7 @@ jobs:
           NAME: ${{ steps.package.outputs.name }}
         run: |
           iscc="$(command -v iscc || echo "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")"
-          "$iscc" /Qp "/DVersion=$VERSION" "/DSrc=$(cygpath -w "dist/$NAME")" "/O$(cygpath -w dist)" \
+          "$iscc" /Qp "/DVersion=$VERSION" "/DSrc=$(cygpath -aw "dist/$NAME")" "/O$(cygpath -aw dist)" \
             packaging/windows/dirigent.iss
           ls -l dist/*-setup.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
