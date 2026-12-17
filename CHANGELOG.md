@@ -10,6 +10,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 - When Claude Code exits in a session (Ctrl+C, `/exit`), the terminal offers to resume it: Enter types the resume
   command, Esc or typing anything else dismisses the offer.
+- Open files are tabs in the session header, next to the session itself: the session tab goes back to the terminal
+  (like Esc), and the files stay one click away while you work in it.
 - Find in terminal is also on Ctrl+Shift+H: Ctrl+Alt+F is AltGr+F, which types a character on many keyboard layouts.
 - Project defaults keep `--advisor <model>`, `--system-prompt`, `--append-system-prompt` and `--ax-screen-reader`
   when a session is resumed.

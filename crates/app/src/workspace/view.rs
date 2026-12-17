@@ -27,13 +27,7 @@ impl Render for Workspace {
 
         let main = match (&self.overlay, self.tabs.get(self.active)) {
             (Some(Overlay::Diff(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
-            (Some(Overlay::File(v)), _) => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(self.file_tab_bar(v.entity_id(), cx))
-                .child(div().flex_1().min_h_0().child(v.clone().cached(StyleRefinement::default().size_full())))
-                .into_any_element(),
+            (Some(Overlay::File(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::Settings(v)), _) => {
                 v.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
@@ -171,7 +165,7 @@ impl Render for Workspace {
                             .h_full()
                             .bg(t.bg.base)
                             // Diff and preview belong to the session; Settings fills the main area from the top.
-                            .when(!self.settings_open(), |d| d.child(self.session_header()))
+                            .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
                             .child(div().flex_1().min_h_0().overflow_hidden().child(main)),
                     )
                     .children(right),
@@ -812,8 +806,10 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Above the terminal: session name, short path, and the agent state with how long it's been in it.
-    fn session_header(&self) -> impl IntoElement + use<> {
+    /// Above the terminal: the session (name, short path) and the agent state with how long it's been in it. With
+    /// files open it is also the tab row: the session tab shows the terminal, then one tab per file (click shows
+    /// it, its x or a middle click closes it, also Ctrl+W). One row either way, so the terminal keeps its size.
+    fn session_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         let Some(tab) = self.tabs.get(self.active) else {
             return div().h(z(height::HEADER)).flex_none().bg(t.bg.elevated);
@@ -828,25 +824,49 @@ impl Workspace {
             agent::State::Ready => Some(("Claude ready", t.text.muted)),
             agent::State::NoAgent => None,
         };
-        ui::overlay_header()
+        let shown = match &self.overlay {
+            Some(Overlay::File(f)) => Some(f.entity_id()),
+            _ => None,
+        };
+        let has_files = !tab.files.is_empty();
+        let on_terminal = self.overlay.is_none();
+        let session = div()
+            .id("session-name")
+            .flex()
+            .items_center()
+            .gap(z(space::MD))
+            .min_w_0()
+            .h_full()
             .child(ui::icon(icon::TERMINAL, 13., t.text.dim))
-            .child(
-                div()
-                    .id("session-name")
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .tooltip(tip(name.clone()))
-                    .child(name),
-            )
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
             // The path gives up its width long before the name does.
             .child(crate::git_panel::shrink(
                 div().min_w_0().truncate().text_color(t.text.dim).child(short_path(&tab.cwd)),
                 1000.,
             ))
+            .tooltip(tip(name))
+            .when(has_files, |d| {
+                d.px(z(space::LG)).border_t_2().when(on_terminal, |d| d.bg(t.bg.base).border_color(t.accent)).when(
+                    !on_terminal,
+                    |d| {
+                        d.border_color(gpui::transparent_black())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg.hover))
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_overlay(window, cx)))
+                    },
+                )
+            });
+        let files = if has_files { self.file_tab_list(shown, cx) } else { Vec::new() };
+        ui::overlay_header()
+            .when(has_files, |d| d.pl(z(0.)).gap(z(0.)))
+            .child(session)
+            .when(has_files, |d| {
+                d.child(div().id("file-tabs").flex().h_full().min_w_0().overflow_x_scroll().children(files))
+            })
             .children(state.map(|(label, color)| {
                 div()
                     .ml_auto()
+                    .pl(z(space::MD))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -860,17 +880,14 @@ impl Workspace {
             }))
     }
 
-    /// A dock's tabs: one icon per panel living there (always shown, even alone: drag it or right click it to move
-    /// the panel to the other dock).
-    /// The open files above the preview: click shows one, its x or a middle click closes it (also Ctrl+W).
-    fn file_tab_bar(&self, shown: gpui::EntityId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The active session's file tabs for the header row; `shown` is the one over the terminal.
+    fn file_tab_list(&self, shown: Option<gpui::EntityId>, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
         let t = theme::get();
-        let tabs: Vec<_> = self
-            .file_tabs()
+        self.file_tabs()
             .iter()
             .map(|f| {
                 let id = f.entity_id();
-                let active = id == shown;
+                let active = Some(id) == shown;
                 let name = f.read(cx).path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
                 let (glyph, glyph_color) = (ui::file_icon(&name), ui::file_color(&name));
                 let view = f.clone();
@@ -922,20 +939,11 @@ impl Workspace {
                         }),
                     )
             })
-            .collect();
-        div()
-            .id("file-tabs")
-            .flex()
-            .flex_none()
-            .h(z(height::TAB_BAR))
-            .overflow_x_scroll()
-            .bg(t.bg.panel)
-            .border_b_1()
-            .border_color(t.border.subtle)
-            .text_size(z(text_size::SM))
-            .children(tabs)
+            .collect()
     }
 
+    /// A dock's tabs: one icon per panel living there (always shown, even alone: drag it or right click it to move
+    /// the panel to the other dock).
     fn panel_tabs(&self, d: Dock, shown: Panel, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         let lay = self.settings.layout;
