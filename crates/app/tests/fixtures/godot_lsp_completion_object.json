@@ -1,0 +1,96 @@
+{
+ "id": 10,
+ "jsonrpc": "2.0",
+ "result": [
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 5
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "State",
+   "kind": 13,
+   "label": "State"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 5
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "unhappy_ticks",
+   "kind": 10,
+   "label": "unhappy_ticks"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 5
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "pos",
+   "kind": 10,
+   "label": "pos"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 5
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "walk",
+   "kind": 2,
+   "label": "walk(\u2026)"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 5
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "ConnectFlags",
+   "kind": 13,
+   "label": "ConnectFlags"
+  }
+ ]
+}

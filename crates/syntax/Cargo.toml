@@ -29,4 +29,6 @@ tree-sitter-cpp = "0.23.4"
 # isn't linked.
 tree-sitter-c = "0.24.1"
 # Not on crates.io; MIT, pinned to a reviewed commit.
+# Ships no highlight query: ours is in queries/.
+tree-sitter-gdscript = "6.1.0"
 tree-sitter-twig = { git = "https://github.com/gbprod/tree-sitter-twig", rev = "2208d2a3c3ee7ef378e97df2e51c18feb7ee9dfc" }
