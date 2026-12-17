@@ -3,8 +3,9 @@
 # releases' .debs. On a PR from a release/* branch or one touching the release path (`gate`) it is a dry run: the
 # same build and packages as an artifact, plus an install / upgrade test against a throwaway-key repo in clean Ubuntu
 # containers. workflow_dispatch only rebuilds the APT repository from the published releases. The Windows x86_64 zip
-# (both exes and the static musl helper WSL sessions run) is built alongside and added to the published release by
-# `publish-windows`, with its line in SHA256SUMS: a failed Windows build never holds back Linux or apt. See RELEASING.md.
+# (both exes and the static musl helper WSL sessions run) and an installer with the same files are built alongside and
+# added to the published release by `publish-windows`, with their lines in SHA256SUMS: a failed Windows build never
+# holds back Linux or apt. See RELEASING.md.
 name: Release
 
 on:
@@ -159,6 +160,7 @@ jobs:
           cargo build --release --locked
           target/release/dirigent.exe --version
       - name: Package
+        id: package
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           name="dirigent-$version-x86_64-windows"
@@ -173,10 +175,26 @@ jobs:
           cp crates/syntax/licenses/* "$d/licenses/grammars/"
           (cd dist && 7z a -tzip -bd "$name.zip" "$name" >/dev/null)
           7z l "dist/$name.zip"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      # The same files as the zip, as a per-user installer (packaging/windows/dirigent.iss). Inno Setup 6 is on the
+      # runner image; MSYS_NO_PATHCONV keeps Git Bash from rewriting its /D and /O switches as paths.
+      - name: Installer
+        env:
+          MSYS_NO_PATHCONV: "1"
+          VERSION: ${{ steps.package.outputs.version }}
+          NAME: ${{ steps.package.outputs.name }}
+        run: |
+          iscc="$(command -v iscc || echo "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")"
+          "$iscc" /Qp "/DVersion=$VERSION" "/DSrc=$(cygpath -w "dist/$NAME")" "/O$(cygpath -w dist)" \
+            packaging/windows/dirigent.iss
+          ls -l dist/*-setup.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
           if-no-files-found: error
 
   publish:
@@ -221,8 +239,8 @@ jobs:
       - name: SHA256SUMS with the zip
         run: |
           cd dist
-          grep -v -- '-x86_64-windows\.zip$' SHA256SUMS > sums || true
-          sha256sum -- *.zip >> sums
+          grep -vE -- '-x86_64-windows(\.zip|-setup\.exe)$' SHA256SUMS > sums || true
+          sha256sum -- *.zip *-setup.exe >> sums
           mv sums SHA256SUMS
           sha256sum -c SHA256SUMS && cat SHA256SUMS
       - name: Add to the GitHub Release
@@ -230,7 +248,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*.zip dist/SHA256SUMS
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*.zip dist/*-setup.exe dist/SHA256SUMS
 
   # PR dry run: the .deb through a signed repo (throwaway key) into clean containers: install, check, upgrade.
   apt-test:
