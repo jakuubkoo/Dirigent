@@ -115,6 +115,9 @@ pub enum WindowMode {
     Fullscreen,
 }
 
+/// Smallest window size (logical px) restored or saved; anything smaller was saved while minimized.
+pub const MIN_WINDOW: (f32, f32) = (400., 300.);
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct WindowState {
     pub mode: WindowMode,

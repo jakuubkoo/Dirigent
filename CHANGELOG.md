@@ -24,6 +24,7 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Fixed
 
+- Windows: closing Dirigent while it was minimized no longer makes it open as a tiny window next time.
 - Windows: dead keys, AltGr characters and IME input work in the terminal (typing `ˇ` then `d` gave `ˇd`, not `ď`).
 - Typing or pasting into the shell while the resume offer is shown dismisses it, so a later Enter can't type the
   resume command after your own line.
