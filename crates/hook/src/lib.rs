@@ -188,9 +188,12 @@ pub fn parse(mode: &str, json: &str) -> Option<Kind> {
                     abs.to_str().map(str::to_owned)
                 });
             let title = v["prompt"].as_str().filter(|_| event == "UserPromptSubmit").and_then(notice::prompt_title);
+            // SessionEnd's `reason` rides in notification_type (`clear`, `resume`, `prompt_input_exit`, `other`, …).
+            let notification_type =
+                s(&v["notification_type"]).or_else(|| (event == "SessionEnd").then(|| s(&v["reason"])).flatten());
             Some(Kind::Hook {
                 event,
-                notification_type: s(&v["notification_type"]),
+                notification_type,
                 session_id: s(&v["session_id"]),
                 cwd: s(&v["cwd"]),
                 message,
@@ -226,9 +229,10 @@ enum Arity {
     Many,
 }
 
-/// The only flags replayed on resume: verified in `claude --help` (2.1.318) to be valid in an interactive session
-/// and safe to repeat. Everything else is dropped — print-mode flags, session-starting flags, permission grants
-/// and bypasses, flags that disable our hooks (--bare, --safe-mode), and any flag Claude adds in the future.
+/// The only flags replayed on resume: verified in `claude --help` (2.1.318, rechecked on 2.1.351) to be valid in an
+/// interactive session and safe to repeat. Everything else is dropped — print-mode flags, session-starting flags,
+/// permission grants and bypasses, flags that disable our hooks (--bare, --safe-mode), and any flag Claude adds in
+/// the future.
 const RESUME_ALLOWLIST: &[(&str, Arity)] = &[
     ("--model", Arity::One),
     ("-n", Arity::One),
@@ -251,6 +255,10 @@ const RESUME_ALLOWLIST: &[(&str, Arity)] = &[
     ("--no-chrome", Arity::Flag),
     ("--disable-slash-commands", Arity::Flag),
     ("--brief", Arity::Flag),
+    ("--advisor", Arity::One), // hidden from --help (2.1.351): `--advisor <model>`
+    ("--system-prompt", Arity::One),
+    ("--append-system-prompt", Arity::One),
+    ("--ax-screen-reader", Arity::Flag),
 ];
 
 /// The flags to repeat after `claude --resume <id>`: only allowlisted ones (with their values), never a
@@ -359,6 +367,8 @@ mod tests {
             assert_eq!(cwd.as_deref(), Some("/home/user/project"));
             assert_eq!(session_id.as_deref(), Some("00000000-0000-4000-8000-000000000003"));
         }
+        let Some(Kind::Hook { notification_type, .. }) = parse("hook", &fixture("hook_SessionEnd")) else { panic!() };
+        assert_eq!(notification_type.as_deref(), Some("other"), "SessionEnd's reason");
     }
 
     fn v(s: &[&str]) -> Vec<String> {
@@ -369,6 +379,7 @@ mod tests {
     fn resume_flag_filtering() {
         // The prompt goes, the model stays.
         assert_eq!(resume_args(&v(&["--model", "haiku", "fix it"])), v(&["--model", "haiku"]));
+        assert_eq!(resume_args(&v(&["--advisor", "opus", "-p"])), v(&["--advisor", "opus"]));
         // A value that looks like a prompt after a value flag is that flag's value.
         assert_eq!(
             resume_args(&v(&["-n", "my session", "--effort", "high"])),

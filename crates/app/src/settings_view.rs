@@ -1227,7 +1227,7 @@ impl SettingsView {
             .child(input(1, &d.flags, "--model opus"))
             .when(!dropped.is_empty(), |e| {
                 e.child(div().text_size(z(text_size::XS)).text_color(t.state.needs_you).child(format!(
-                    "Will be dropped (not allowed): {}",
+                    "Will be dropped (not allowed, or missing its value): {}",
                     dropped.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
                 )))
             })

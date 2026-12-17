@@ -108,6 +108,8 @@ struct Tab {
     group_hint: Option<PathBuf>,
     /// The agent's `notice_seq` last considered for a desktop notification.
     notified_seq: u64,
+    /// The agent's `exits` last seen: a new exit offers the resume banner.
+    exits_seen: u64,
     /// Changes panel: This agent (Some(true)) / All; None = the default (This agent when an agent ran).
     agent_only: Option<bool>,
     /// Opened as a new session (picker, `+`, CLI): its project is remembered once its repo is resolved.
@@ -1219,6 +1221,7 @@ impl Workspace {
             tree: file_tree::TreeState { expanded: expanded.into_iter().collect(), selected: None },
             group_hint: None,
             notified_seq: 0,
+            exits_seen: 0,
             agent_only: None,
             remember: false,
             syntax: Default::default(),
@@ -1894,6 +1897,8 @@ impl Workspace {
         let Some(hub) = &self.agents else { return };
         let mut dirty = false;
         let mut moves = Vec::new();
+        // (tab, true): its claude just exited, offer to resume it; (tab, false): a claude runs, no offer.
+        let mut offers = Vec::new();
         {
             let mut board = hub.board.lock().unwrap();
             if let Some(tab) = self.tabs.get(self.active) {
@@ -1901,6 +1906,13 @@ impl Workspace {
             }
             for (i, tab) in self.tabs.iter_mut().enumerate() {
                 let a = board.get(tab.id as u32);
+                let exited = a.exits != tab.exits_seen;
+                tab.exits_seen = a.exits;
+                if exited && a.state == agent::State::NoAgent {
+                    offers.push((i, true));
+                } else if a.state != agent::State::NoAgent {
+                    offers.push((i, false));
+                }
                 if a.cwd != tab.hook_cwd {
                     tab.hook_cwd = a.cwd.clone();
                     moves.extend(a.cwd.clone().map(|d| (i, d)));
@@ -1934,6 +1946,32 @@ impl Workspace {
         }
         for (i, dir) in moves {
             self.set_cwd(i, dir, cx);
+        }
+        for (i, offer) in offers {
+            let Some(view) = self.tabs[i].view.clone() else { continue };
+            if !offer {
+                if matches!(view.read(cx).banner(), Some(Banner::Resume(_))) {
+                    view.update(cx, |v, cx| v.set_banner(None, cx));
+                }
+                continue;
+            }
+            let t = &self.tabs[i];
+            let (Some(cmd), Some(sid)) = (resume_banner(t), t.claude_session.clone()) else { continue };
+            if view.read(cx).session.is_exited() {
+                continue;
+            }
+            let (wsl, view) = (t.wsl.clone(), view.downgrade());
+            cx.spawn(async move |_, cx| {
+                // A claude quit before its first prompt saved no transcript: nothing to resume.
+                let exists = cx
+                    .background_executor()
+                    .spawn(async move { persist::transcript_exists(&sid, wsl.as_deref()) })
+                    .await;
+                if exists {
+                    let _ = view.update(cx, |v, cx| v.set_banner(Some(Banner::Resume(cmd)), cx));
+                }
+            })
+            .detach();
         }
         self.notify_changes(cx);
         cx.notify();
@@ -3019,7 +3057,7 @@ impl Workspace {
         }
     }
 
-    /// Ctrl+Alt+F: the find bar of the active session (a diff, preview or Settings over it closes first).
+    /// Ctrl+Shift+H: the find bar of the active session (a diff, preview or Settings over it closes first).
     pub fn find_in_terminal(&mut self, query: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.unsaved(Leave::FindInTerminal(query.clone()), window, cx) {
             return;

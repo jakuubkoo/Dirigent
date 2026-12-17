@@ -6,6 +6,20 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- When Claude Code exits in a session (Ctrl+C, `/exit`), the terminal offers to resume it: Enter types the resume
+  command, Esc or typing anything else dismisses the offer.
+- Find in terminal is also on Ctrl+Shift+H: Ctrl+Alt+F is AltGr+F, which types a character on many keyboard layouts.
+- Project defaults keep `--advisor <model>`, `--system-prompt`, `--append-system-prompt` and `--ax-screen-reader`
+  when a session is resumed.
+
+### Fixed
+
+- Windows: dead keys, AltGr characters and IME input work in the terminal (typing `ˇ` then `d` gave `ˇd`, not `ď`).
+- Typing or pasting into the shell while the resume offer is shown dismisses it, so a later Enter can't type the
+  resume command after your own line.
+
 ## [0.4.0] - 2026-12-01
 
 A Windows 11 preview (PowerShell, Command Prompt, Git Bash and WSL sessions), editing files in the preview with

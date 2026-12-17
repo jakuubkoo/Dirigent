@@ -43,7 +43,9 @@ shortcuts![
     ("ctrl-shift-p", CommandPalette, "Run a command (Command Center, >)"),
     ("ctrl-shift-f", FindInFiles, "Search in files (Command Center, #; results in the Search panel)"),
     // Not Ctrl+F: ^F is the shell's forward-char (zsh-autosuggestions accepts with it), Claude Code's cursor-right
-    // and less/vim's page down.
+    // and less/vim's page down. Ctrl+Alt+F is AltGr+F, a character on many layouts (Czech: `[`), which the terminal
+    // then types instead: Ctrl+Shift+H works everywhere.
+    ("ctrl-shift-h", FindInTerminal, "Find in terminal"),
     ("ctrl-alt-f", FindInTerminal, "Find in terminal"),
     ("shift-f10", SessionMenu, "Session menu (also the Menu key; or right click a session)"),
     ("menu", SessionMenu, ""),
