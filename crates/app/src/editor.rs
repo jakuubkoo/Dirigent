@@ -26,6 +26,14 @@ pub enum ReadOnly {
     TooLarge,
     LongLines,
     MixedEol,
+    /// Shown as a picture (the preview's image viewer).
+    Image,
+    /// Shown as a table (CSV / TSV).
+    Table,
+    /// Shown rendered (Markdown).
+    Preview,
+    /// A PDF's pages.
+    Pdf,
 }
 
 impl ReadOnly {
@@ -36,6 +44,10 @@ impl ReadOnly {
             Self::TooLarge => "Read-only: too large to edit",
             Self::LongLines => "Read-only: lines too long to edit",
             Self::MixedEol => "Read-only: mixed line endings",
+            Self::Image => "Image",
+            Self::Table => "Table",
+            Self::Preview => "Preview",
+            Self::Pdf => "PDF",
         }
     }
 }

@@ -23,6 +23,10 @@ ropey = { version = "=1.6.1", default-features = false, features = ["simd"] }
 notify.workspace = true
 # The X11 window icon (gpui takes an RgbaImage); already in gpui's graph.
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+# The Markdown preview's parser (MIT); no HTML renderer, no CLI.
+pulldown-cmark = { version = "0.13", default-features = false }
+# The PDF preview's rasterizer (MIT/Apache-2.0, pure Rust, CPU); embeds the 14 standard fonts and the CJK cmaps.
+hayro = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same version gpui uses; only to see whether the compositor offers blur (blur.rs).
