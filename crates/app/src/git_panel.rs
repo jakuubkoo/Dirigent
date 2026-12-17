@@ -435,6 +435,7 @@ impl GitPanel {
             ),
         };
         let enabled = !detached && !busy;
+        let (ws5, r4) = (self.workspace.clone(), root.to_path_buf());
         let (ws, ws2, ws3, ws4, r, r2, r3) = (
             self.workspace.clone(),
             self.workspace.clone(),
@@ -489,6 +490,20 @@ impl GitPanel {
                         }),
                 )
             })
+            .child(
+                bar_button("git-review", false)
+                    .child(ui::icon(icon::SHOW, 13., t.text.muted))
+                    .child("Review…")
+                    .tooltip(tip(
+                        "A new session in which Claude reviews the staged changes, this agent's files or the whole \
+                         branch (read-only)",
+                    ))
+                    .on_click(move |ev: &ClickEvent, _, cx| {
+                        let at = ev.position();
+                        let _ = ws5
+                            .update(cx, |w, cx| w.open_git_menu(r4.clone(), crate::workspace::GitMenu::Review, at, cx));
+                    }),
+            )
             .child(
                 bar_button("git-more", false)
                     .px(z(space::XS))

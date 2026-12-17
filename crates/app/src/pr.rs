@@ -134,6 +134,8 @@ pub struct View {
     pub pushed: bool,
     /// The remote's default branch (`main`), for "Switch to main and pull"; None without a remote.
     pub default: Option<String>,
+    /// Its remote-tracking ref (`origin/main`): the base a branch review diffs against.
+    pub base: Option<String>,
 }
 
 impl View {
@@ -178,9 +180,10 @@ fn target(root: &Path, branch: &str) -> Option<(String, Host)> {
 pub fn lookup(root: &Path, branch: &str, recheck: bool) -> View {
     let pushed = remote::upstream(root).is_some();
     let Some((r, host)) = target(root, branch) else {
-        return View { forge: Forge::Other, info: Info::Hidden, pushed, default: None };
+        return View { forge: Forge::Other, info: Info::Hidden, pushed, default: None, base: None };
     };
-    let default = Some(remote::default_branch(root, &r));
+    let default = remote::default_branch(root, &r);
+    let (base, default) = (Some(format!("{r}/{default}")), Some(default));
     let info = match host.forge {
         Forge::Other => Info::Hidden,
         forge => {
@@ -215,7 +218,7 @@ pub fn lookup(root: &Path, branch: &str, recheck: bool) -> View {
             }
         }
     };
-    View { forge: host.forge, info, pushed, default }
+    View { forge: host.forge, info, pushed, default, base }
 }
 
 fn is_none_found(err: &str) -> bool {
