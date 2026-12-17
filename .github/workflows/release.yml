@@ -280,7 +280,7 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     env:
       KEEP: 5 # releases whose .deb stays installable
-      # The repository key (also in README.md and RELEASING.md): the committed public key and the secret must be it.
+      # The repository key (also in README.md, RELEASING.md and docs/index.html): the committed public key and the secret must be it.
       APT_KEY_FPR: A604D170945C76BBA9E4EE3025E2F2B4838194E1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -312,6 +312,10 @@ jobs:
             || { echo "::error::APT_SIGNING_KEY is not $APT_KEY_FPR"; exit 1; }
           scripts/apt-repo.sh debs site "$APT_KEY_FPR" packaging/dirigent-archive-keyring.asc
           rm -rf "$GNUPGHOME"
+      - name: Add the landing page
+        run: |
+          cp -r docs/. site/
+          cp crates/app/assets/icon/dirigent.svg site/icon.svg
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
