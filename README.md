@@ -1,13 +1,17 @@
-# Dirigent
+<p align="center"><img src="crates/app/assets/icon/dirigent.svg" alt="" width="96" height="96"></p>
+
+<h1 align="center">Dirigent</h1>
+
+<p align="center">Conduct many Claude Code sessions at once: see who needs you, review what each agent changed.<br>
+Native, GPU-rendered, idle at 0 % CPU. Linux and Windows 11.</p>
+
+<p align="center"><b><a href="#features">Features</a> · <a href="#install">Install</a> · <a href="#update">Update</a> · <a href="#uninstall">Uninstall</a> · <a href="#usage">Usage</a> · <a href="#shortcuts">Shortcuts</a> · <a href="#state">State</a> · <a href="#license">License</a></b></p>
 
 A native desktop app for conducting many [Claude Code](https://claude.com/claude-code) sessions at once. Each
 session is a real terminal; Dirigent watches what the agents in them are doing, tells you which one needs you, shows
 what each agent changed in git, and lets you review, stage, commit or put an agent in its own git worktree, without
 leaving the window. Written in Rust on [gpui](https://github.com/zed-industries/zed) (GPU-rendered, no web view),
 built to stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (with WSL).
-
-**[Features](#features) · [Install](#install) · [Update](#update) · [Uninstall](#uninstall) · [Usage](#usage) ·
-[Shortcuts](#shortcuts) · [State](#state) · [License](#license)**
 
 ## Features
 
