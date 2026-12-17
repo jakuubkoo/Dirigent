@@ -173,12 +173,24 @@ fn main() {
             }
             _ => WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(750.)), cx)), // unscaled: window size
         };
+        // Custom title bar: Windows hides its caption and lets the workspace's bar stand in (hit-tested by the OS,
+        // so snapping and the window menu keep working); Linux asks for client-side decorations. Otherwise
+        // server-side where the platform has them (X11, KDE); GNOME Wayland falls back to client-side anyway and
+        // the workspace draws its own title bar (window_chrome.rs).
+        let custom = loaded.parsed.settings.custom_title_bar;
+        window_chrome::WINDOWS_CUSTOM.store(cfg!(windows) && custom, std::sync::atomic::Ordering::Relaxed);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
-                // Server-side where the platform has them (X11, KDE); GNOME Wayland falls back to client-side and
-                // the workspace draws its own title bar (window_chrome.rs).
-                window_decorations: Some(WindowDecorations::Server),
+                titlebar: Some(gpui::TitlebarOptions {
+                    appears_transparent: cfg!(windows) && custom,
+                    ..Default::default()
+                }),
+                window_decorations: Some(if custom && !cfg!(windows) {
+                    WindowDecorations::Client
+                } else {
+                    WindowDecorations::Server
+                }),
                 window_background: if translucent {
                     WindowBackgroundAppearance::Blurred
                 } else {

@@ -463,7 +463,7 @@ pub mod space {
 
 /// Fixed heights (px).
 pub mod height {
-    pub const TITLE_BAR: f32 = 30.;
+    pub const TITLE_BAR: f32 = 42.;
     pub const STATUS_BAR: f32 = 24.;
     pub const HEADER: f32 = 28.;
     pub const SESSION_ROW: f32 = 44.;

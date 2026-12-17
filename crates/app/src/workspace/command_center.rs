@@ -259,6 +259,7 @@ impl Workspace {
         let anchor = self.cc_anchor.clone();
         div()
             .id("cc-box")
+            .occlude() // not a window drag area (Windows custom title bar)
             .relative()
             .min_w_0() // shrinks in a narrow title bar
             .flex()
