@@ -1292,7 +1292,11 @@ impl Workspace {
                 session.set_scrollback(self.settings.scrollback);
             }
             let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
-            return cx.new(|cx| TerminalView::new(session, metrics, ws, cx));
+            return cx.new(|cx| {
+                let mut v = TerminalView::new(session, metrics, ws, cx);
+                v.unix = true;
+                v
+            });
         }
         let env = match &self.agents {
             Some(hub) => hub.session_env(id as u32).unwrap_or_else(|e| {
@@ -2180,7 +2184,12 @@ impl Workspace {
             session.set_scrollback(self.settings.scrollback);
         }
         let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
-        let view = cx.new(|cx| TerminalView::new(session, metrics, ws, cx));
+        let unix = cfg!(unix) || self.tabs[i].wsl.is_some();
+        let view = cx.new(|cx| {
+            let mut v = TerminalView::new(session, metrics, ws, cx);
+            v.unix = unix;
+            v
+        });
         self.tabs[i].terms.push(view.clone());
         self.show_term(view, window, cx);
     }

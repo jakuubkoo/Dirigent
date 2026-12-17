@@ -51,6 +51,10 @@ pub struct TerminalView {
     drag_at: Point<Pixels>,
     /// The find bar (Ctrl+Shift+H); None = closed, nothing extra runs.
     find: Option<FindBar>,
+    /// A Unix shell runs here (always off Windows; inside WSL on Windows): Ctrl+Backspace sends ^W, the word
+    /// rubout of readline, zsh, fish, vim and Claude Code (^H deletes one character there). A Windows shell keeps
+    /// ^H, which ConPTY hands on as Ctrl+Backspace (PSReadLine deletes a word).
+    pub(crate) unix: bool,
     _wakeups: Task<()>,
 }
 
@@ -153,6 +157,7 @@ impl TerminalView {
         });
         let grid = session.size();
         Self {
+            unix: cfg!(unix),
             session,
             focus: cx.focus_handle(),
             metrics,
@@ -266,7 +271,10 @@ impl TerminalView {
         }
         let mode = *self.session.term.lock().mode();
         let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift };
-        if let Some(bytes) = encode(&ks.key, ks.key_char.as_deref(), mods, mode.contains(TermMode::APP_CURSOR)) {
+        if let Some(mut bytes) = encode(&ks.key, ks.key_char.as_deref(), mods, mode.contains(TermMode::APP_CURSOR)) {
+            if self.unix && bytes == [0x08] && ks.key == "backspace" {
+                bytes = vec![0x17];
+            }
             self.type_bytes(&bytes, cx);
             cx.stop_propagation();
             self.maybe_interrupt(&bytes, cx);
