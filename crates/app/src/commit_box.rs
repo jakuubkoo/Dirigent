@@ -137,12 +137,16 @@ impl Render for CommitBox {
         let focused = self.focus.is_focused(window);
         let line_h = window.line_height();
         let empty = self.area.text.is_empty();
+        // Nothing to commit and nothing typed: one line until it's clicked (the panel's list gets the room).
+        let p = &self.props;
+        let idle =
+            empty && !focused && !self.amend && !self.generating && p.staged == 0 && p.agent_files.unwrap_or(0) == 0;
         let editor = ui::text_area_box(
             "commit-message",
             &self.area,
             &self.layouts,
             focused,
-            (MIN_LINES, MAX_LINES),
+            (if idle { 1 } else { MIN_LINES }, MAX_LINES),
             false,
             line_h,
             |b: &mut Self| Some(&mut b.area),

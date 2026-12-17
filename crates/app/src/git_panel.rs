@@ -405,7 +405,8 @@ fn bar_button(id: &'static str, strong: bool) -> gpui::Stateful<gpui::Div> {
 
 impl GitPanel {
     /// Branch (opens the switcher), the Sync button (its label is the safe next step) and the ⋯ menu.
-    fn repo_bar(&self, root: &Path, st: &Status, busy: bool) -> impl IntoElement + use<> {
+    /// `unwatched`: a repo inside WSL (no file watching): a refresh button with the reason as its tooltip.
+    fn repo_bar(&self, root: &Path, st: &Status, busy: bool, unwatched: bool) -> impl IntoElement + use<> {
         use crate::git_ops::Job;
         let t = theme::get();
         let detached = st.branch.starts_with("(detached");
@@ -434,10 +435,12 @@ impl GitPanel {
             ),
         };
         let enabled = !detached && !busy;
-        let (ws, ws2, ws3, r, r2) = (
+        let (ws, ws2, ws3, ws4, r, r2, r3) = (
             self.workspace.clone(),
             self.workspace.clone(),
             self.workspace.clone(),
+            self.workspace.clone(),
+            root.to_path_buf(),
             root.to_path_buf(),
             root.to_path_buf(),
         );
@@ -475,6 +478,17 @@ impl GitPanel {
                     }),
             )
             .child(sync)
+            .when(unwatched, |d| {
+                d.child(
+                    bar_button("git-refresh", false)
+                        .px(z(space::XS))
+                        .child(ui::icon(icon::REFRESH, 13., t.text.muted))
+                        .tooltip(tip(git::UNWATCHED))
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            let _ = ws4.update(cx, |w, _| w.refresh_repo(&r3));
+                        }),
+                )
+            })
             .child(
                 bar_button("git-more", false)
                     .px(z(space::XS))
@@ -546,6 +560,7 @@ impl GitPanel {
         use crate::pr::{Info, State};
         let t = theme::get();
         let noun = pr.noun();
+        // A known PR gets a card; "no PR" / a link is a plain line (less weight than the list below).
         let strip = || {
             div()
                 .mx(z(space::MD))
@@ -557,6 +572,16 @@ impl GitPanel {
                 .gap(z(space::SM))
                 .rounded(z(radius::MD))
                 .bg(t.bg.input)
+                .text_size(z(text_size::XS))
+        };
+        let line = || {
+            div()
+                .mx(z(space::MD))
+                .mb(z(space::SM))
+                .h(z(24.))
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
                 .text_size(z(text_size::XS))
         };
         let link = |id: &'static str, label: String, url: String| {
@@ -634,7 +659,8 @@ impl GitPanel {
             }
             Info::Known(None) if gone => None,
             Info::Known(None) => Some(
-                strip()
+                line()
+                    .child(ui::icon(icon::PULL_REQUEST, 12., t.text.faint))
                     .child(
                         div()
                             .flex_1()
@@ -647,7 +673,7 @@ impl GitPanel {
                     .into_any_element(),
             ),
             Info::Link(url) => Some(
-                strip()
+                line()
                     .child(div().flex_1())
                     .when(!gone, |d| d.child(create()))
                     .child(link(
@@ -717,7 +743,7 @@ impl GitPanel {
     /// This agent / All with their file counts, in a tab whose agent ran.
     fn scope_switch(&self, only: bool, agent_n: usize, all_n: usize) -> impl IntoElement + use<> {
         let (ws, ws2) = (self.workspace.clone(), self.workspace.clone());
-        div().px(z(space::MD)).pb(z(space::SM)).flex().child(
+        div().flex_none().flex().child(
             segmented()
                 .child(
                     segment("agent-only", format!("This agent  {agent_n}"), only, true)
@@ -746,6 +772,7 @@ impl GitPanel {
         only: Option<Arc<Vec<usize>>>,
         add: u64,
         del: u64,
+        scope: Option<gpui::AnyElement>,
     ) -> impl IntoElement + use<> {
         use crate::git_ops::Job;
         let t = theme::get();
@@ -780,36 +807,42 @@ impl GitPanel {
             .items_center()
             .gap(z(space::SM))
             .px(z(space::MD))
-            .pb(z(space::XS))
+            .pb(z(space::SM))
             .text_size(z(text_size::XS))
             .text_color(t.text.muted)
-            .child(
-                div()
-                    .id("stage-listed")
-                    .flex_none()
-                    .p(z(2.))
-                    .when(n > 0, |d| d.cursor_pointer())
-                    .child(ui::checkbox(state))
-                    .tooltip(tip(if state == ui::Check::On {
-                        "Unstage all listed files"
-                    } else {
-                        "Stage all listed files"
-                    }))
-                    .on_click(move |_: &ClickEvent, _, cx| {
-                        if n == 0 {
-                            return;
-                        }
-                        let job = if state == ui::Check::On {
-                            Job::Unstage(listed())
-                        } else if whole {
-                            Job::StageAll
+            .when(n > 0, |d| {
+                d.child(
+                    div()
+                        .id("stage-listed")
+                        .flex_none()
+                        .p(z(2.))
+                        .when(n > 0, |d| d.cursor_pointer())
+                        .child(ui::checkbox(state))
+                        .tooltip(tip(if state == ui::Check::On {
+                            "Unstage all listed files"
                         } else {
-                            Job::Stage(listed().into_iter().filter(|f| f.unstaged).collect())
-                        };
-                        let _ = ws.update(cx, |w, cx| w.run_git(r.clone(), job, cx));
-                    }),
-            )
-            .child(div().flex_none().child(format!("{n} file{}", if n == 1 { "" } else { "s" })))
+                            "Stage all listed files"
+                        }))
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            if n == 0 {
+                                return;
+                            }
+                            let job = if state == ui::Check::On {
+                                Job::Unstage(listed())
+                            } else if whole {
+                                Job::StageAll
+                            } else {
+                                Job::Stage(listed().into_iter().filter(|f| f.unstaged).collect())
+                            };
+                            let _ = ws.update(cx, |w, cx| w.run_git(r.clone(), job, cx));
+                        }),
+                )
+            })
+            // The scope switch shows the counts; without one (no agent here) the count stands alone.
+            .map(|d| match scope {
+                Some(s) => d.child(s),
+                None => d.child(div().flex_none().child(format!("{n} file{}", if n == 1 { "" } else { "s" }))),
+            })
             .when(n > 0, |d| d.child(line_counts(Some((clamp(add), clamp(del))))))
             .child(div().flex_1())
             .when(staged > 0, |d| d.child(div().flex_none().text_color(t.text.dim).child(format!("{staged} staged"))))
@@ -848,7 +881,8 @@ impl Render for GitPanel {
                 let marks = agent.as_ref().map(|a| a.view.clone());
                 // In All, the agent's files get a dot (in This agent every row is one).
                 let dot = only.is_none();
-                let warning = st.watch_error.clone().map(|e| {
+                let unwatched = st.watch_error.as_deref() == Some(git::UNWATCHED);
+                let warning = st.watch_error.clone().filter(|_| !unwatched).map(|e| {
                     let (root, ws) = (root.clone(), self.workspace.clone());
                     div()
                         .id("git-refresh")
@@ -865,7 +899,7 @@ impl Render for GitPanel {
                         .cursor_pointer()
                         .hover(|s| s.bg(t.bg.hover))
                         .child(ui::icon(icon::REFRESH, 12., t.state.needs_you))
-                        .child(format!("{e}. Click to refresh."))
+                        .child(div().flex_1().min_w_0().child(format!("{e}. Click to refresh.")))
                         .on_click(move |_: &ClickEvent, _, cx| {
                             let _ = ws.update(cx, |w, _| w.refresh_repo(&root));
                         })
@@ -875,10 +909,11 @@ impl Render for GitPanel {
                 let pr_strip = pr.as_ref().filter(|_| !detached).and_then(|p| self.pr_strip(&root, p, !busy, gone));
                 let scope = agent.as_ref().map(|a| {
                     self.scope_switch(a.only, agent_ix.as_ref().map_or(0, Vec::len), st.files.len() + st.more)
+                        .into_any_element()
                 });
                 let count = only.as_ref().map_or(st.files.len() + (st.more > 0) as usize, |o| o.len());
-                let header = self.list_header(&root, st.clone(), only.clone(), add, del);
-                let bar = self.repo_bar(&root, &st, busy);
+                let header = self.list_header(&root, st.clone(), only.clone(), add, del, scope);
+                let bar = self.repo_bar(&root, &st, busy, unwatched);
                 let list = if count == 0 {
                     ui::note(if only.is_some() { "No changes by this agent" } else { "No changes" }).into_any_element()
                 } else {
@@ -912,7 +947,6 @@ impl Render for GitPanel {
                     .children(warning)
                     .children(pr_strip)
                     .child(div().mx(z(space::MD)).mb(z(space::SM)).h(z(1.)).bg(t.border.subtle))
-                    .children(scope)
                     .child(header)
                     .child(list)
                     .children(
