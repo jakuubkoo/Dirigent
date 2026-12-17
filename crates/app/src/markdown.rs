@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicUsize;
 
 use gpui::{
     AnyElement, FontStyle, FontWeight, HighlightStyle, InteractiveText, SharedString, StrikethroughStyle, StyledText,
-    UnderlineStyle, WeakEntity, div, prelude::*, px,
+    UnderlineStyle, WeakEntity, div, prelude::*,
 };
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -459,7 +459,7 @@ impl Draw {
                     font_style: s.italic.then_some(FontStyle::Italic),
                     background_color: s.code.then(|| t.bg.input.into()),
                     color: s.code.then(|| t.syntax.string.into()),
-                    strikethrough: s.strike.then(|| StrikethroughStyle { thickness: px(1.), color: None }),
+                    strikethrough: s.strike.then(|| StrikethroughStyle { thickness: z(1.), color: None }),
                     ..Default::default()
                 },
             ));
@@ -469,7 +469,7 @@ impl Draw {
                 r.clone(),
                 HighlightStyle {
                     color: Some(t.accent.into()),
-                    underline: Some(UnderlineStyle { thickness: px(1.), color: Some(t.accent.into()), wavy: false }),
+                    underline: Some(UnderlineStyle { thickness: z(1.), color: Some(t.accent.into()), wavy: false }),
                     ..Default::default()
                 },
             ));

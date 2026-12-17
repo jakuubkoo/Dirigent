@@ -388,8 +388,8 @@ pub fn picture(
         None => div().size_full().child(img),
         Some((w, h)) => div()
             .flex_none()
-            .w(px(w * scale))
-            .h(px(h * scale))
+            .w(px(w * scale)) // unscaled: the picture's own pixels at its zoom, not UI sizes
+            .h(px(h * scale)) // unscaled: as above
             // Behind transparent pixels: a checkerboard of the pane's own tint.
             .bg(gpui::checkerboard(t.bg.hover, f32::from(z(8.))))
             .border_1()
