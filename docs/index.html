@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dirigent: conduct many Claude Code sessions at once</title>
+<meta name="description" content="A native desktop app for running many Claude Code sessions at once: see which agent needs you, review what each one changed. Linux and Windows 11.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<meta property="og:title" content="Dirigent">
+<meta property="og:description" content="Conduct many Claude Code sessions at once: see who needs you, review what each agent changed.">
+<meta property="og:image" content="https://jakuubkoo.github.io/Dirigent/screenshots/sessions.png">
+<style>
+  :root {
+    --base: #1f1f1f; --panel: #181818; --elevated: #252526; --input: #313131;
+    --text: #cccccc; --muted: #a6a6a6; --faint: #858585;
+    --accent: #4daafc; --working: #3794ff; --needs: #cca700; --done: #89d185;
+    --border: #ffffff12; --border-strong: #ffffff24;
+    --sans: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--panel); color: var(--text); font: 16px/1.6 var(--sans); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  a, button { cursor: pointer; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  header { position: sticky; top: 0; z-index: 10; background: #181818e6; backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border); }
+  header .wrap { display: flex; align-items: center; gap: 24px; height: 56px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: #fff; font-weight: 600; font-size: 17px; }
+  .brand:hover { text-decoration: none; }
+  .brand img { width: 28px; height: 28px; }
+  header nav { margin-left: auto; display: flex; gap: 22px; font-size: 14px; }
+  header nav a { color: var(--muted); }
+  header nav a:hover { color: #fff; text-decoration: none; }
+
+  .hero { padding: 72px 0 40px; text-align: center; }
+  .hero h1 { margin: 0 auto; max-width: 820px; color: #fff; font-size: clamp(32px, 5vw, 52px); line-height: 1.12;
+    letter-spacing: -0.02em; }
+  .hero p.lead { margin: 20px auto 0; max-width: 680px; color: var(--muted); font-size: 18px; }
+  .states { display: flex; justify-content: center; gap: 18px; margin-top: 18px; font-size: 14px; color: var(--muted); }
+  .states span::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    margin-right: 7px; background: var(--dot); vertical-align: 1px; }
+  .cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-top: 32px; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 18px; border-radius: 8px; font-size: 15px;
+    font-weight: 500; border: 1px solid var(--border-strong); color: var(--text); background: var(--elevated); }
+  .btn:hover { text-decoration: none; background: #2a2d2e; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b1a29; }
+  .btn.primary:hover { background: #6fbbfd; }
+  .btn svg { width: 16px; height: 16px; }
+  .note { margin-top: 14px; font-size: 13px; color: var(--faint); }
+
+  .shot { display: block; width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--border-strong);
+    box-shadow: 0 24px 80px #00000080; }
+  .hero .shot { margin-top: 48px; }
+  /* A zoom into part of a screenshot: --w scales it, --m (percent of the box width) moves it. */
+  .crop { aspect-ratio: 1 / 1; overflow: hidden; border-radius: 12px; border: 1px solid var(--border-strong);
+    box-shadow: 0 24px 80px #00000080; }
+  .crop img { display: block; width: var(--w, 300%); height: auto; margin: var(--m, -1% 0 0 -1%); }
+
+  section { scroll-margin-top: 56px; padding: 72px 0; border-top: 1px solid var(--border); }
+  h2 { margin: 0 0 8px; color: #fff; font-size: 30px; letter-spacing: -0.01em; }
+  .sub { margin: 0 0 40px; color: var(--muted); max-width: 680px; }
+
+  .feature { display: grid; grid-template-columns: 5fr 7fr; gap: 48px; align-items: center; margin-bottom: 80px; }
+  .feature:last-child { margin-bottom: 0; }
+  .feature.flip { grid-template-columns: 7fr 5fr; }
+  .feature.flip .text { order: 2; }
+  .feature h3 { margin: 0 0 12px; color: #fff; font-size: 22px; }
+  .feature p { margin: 0 0 12px; color: var(--muted); }
+  .feature ul { margin: 0; padding-left: 18px; color: var(--muted); }
+  .feature li { margin: 4px 0; }
+
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { background: var(--base); border: 1px solid var(--border); border-radius: 12px; padding: 22px; }
+  .card h4 { margin: 0 0 6px; color: #fff; font-size: 16px; }
+  .card p { margin: 0; color: var(--muted); font-size: 14px; }
+
+  .install { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .install .card.wide { grid-column: 1 / -1; }
+  .install h4 { display: flex; align-items: baseline; gap: 10px; }
+  .install h4 small { color: var(--faint); font-weight: 400; font-size: 13px; }
+  pre { position: relative; margin: 14px 0 0; padding: 14px 16px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; overflow-x: auto; font: 13px/1.7 var(--mono); color: var(--text); }
+  code { font-family: var(--mono); font-size: 0.9em; }
+  p code { background: var(--input); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+  .copy { position: absolute; top: 8px; right: 8px; padding: 3px 10px; font: 12px var(--sans); color: var(--muted);
+    background: var(--elevated); border: 1px solid var(--border-strong); border-radius: 6px; }
+  .copy:hover { color: #fff; }
+  .fpr { margin-top: 10px; font-size: 13px; color: var(--faint); word-break: break-all; }
+
+  footer { padding: 40px 0 56px; border-top: 1px solid var(--border); color: var(--faint); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
+
+  @media (max-width: 860px) {
+    .feature, .feature.flip { grid-template-columns: 1fr; gap: 24px; }
+    .feature.flip .text { order: 0; }
+    .grid, .install { grid-template-columns: minmax(0, 1fr); }
+    header nav a.hide-sm { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="icon.svg" alt="">Dirigent</a>
+    <nav>
+      <a class="hide-sm" href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/jakuubkoo/Dirigent">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero wrap">
+    <h1>Conduct many Claude Code sessions at once</h1>
+    <p class="lead">Every session is a real terminal. Dirigent watches what the agents in them are doing, tells you
+      which one needs you, and lets you review what each one changed, without leaving the window.</p>
+    <div class="states">
+      <span style="--dot: var(--working)">working</span>
+      <span style="--dot: var(--needs)">needs you</span>
+      <span style="--dot: var(--done)">done</span>
+    </div>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/jakuubkoo/Dirigent/releases/latest">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+        Download the latest release</a>
+      <a class="btn" href="#install">Install on Linux</a>
+      <a class="btn" href="https://github.com/jakuubkoo/Dirigent">
+        Source on GitHub</a>
+    </div>
+    <p class="note">Free and open source (MIT). Linux (Wayland, X11) and Windows 11, with WSL.</p>
+    <img class="shot" src="screenshots/sessions.png" width="1600" height="1000"
+      alt="Dirigent with four Claude Code sessions: two need you, one is done; an agent's edits and the files it changed are on screen">
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>Built for running agents in parallel</h2>
+      <p class="sub">Native and GPU-rendered (Rust on gpui, no web view), with no lag and 0&nbsp;% CPU when
+        idle, even with many sessions open.</p>
+
+      <div class="feature">
+        <div class="text">
+          <h3>See who needs you</h3>
+          <p>Sessions are grouped by project, each with its agent's state, its branch and the lines it changed. When
+            an agent asks a question or finishes, you get a desktop notification.</p>
+          <ul>
+            <li>Your Claude usage limits in the status bar</li>
+            <li>Sessions are restored and resumed after a restart</li>
+            <li>Extra terminals per session (Ctrl+T)</li>
+          </ul>
+        </div>
+        <div class="crop"><img src="screenshots/sessions.png" width="1600" height="1000" loading="lazy"
+          alt="The session list: agent states, branches and changed lines per project"></div>
+      </div>
+
+      <div class="feature flip">
+        <div class="text">
+          <h3>Review what each agent changed</h3>
+          <p>Dirigent tracks which files each agent touched. Open a diff (word-level, split or structural, with moved
+            code), leave comments under its lines, and send them all to that session's Claude as one prompt.</p>
+          <ul>
+            <li><b>Review…</b> starts a separate, read-only Claude that reviews the staged changes, the agent's files
+              or the whole branch</li>
+            <li>Stage per file or hunk, then commit with an optional generated message</li>
+          </ul>
+        </div>
+        <div class="crop" style="aspect-ratio: 13 / 10; --w: 205%; --m: -12.2% 0 0 -29.5%"><img
+          src="screenshots/review-comments.png" width="1600" height="1000" loading="lazy"
+          alt="A diff with two review comments shown as cards under their lines"></div>
+      </div>
+
+      <div class="feature">
+        <div class="text">
+          <h3>A worktree per agent, in one dialog</h3>
+          <p>Give a session its own branch and directory so agents don't edit the same checkout. The branch name
+            comes from the first prompt; when you close the session, keep the worktree or remove it safely.</p>
+          <ul>
+            <li>A fuzzy project picker and pinned projects</li>
+            <li>Per-project defaults: start claude automatically, with your flags</li>
+          </ul>
+        </div>
+        <div class="crop" style="aspect-ratio: 6 / 5; --w: 222%; --m: -11% 0 0 -61%"><img src="screenshots/new-session.png"
+          width="1600" height="1000" loading="lazy"
+          alt="The New session dialog in worktree mode, with the branch name taken from the first prompt"></div>
+      </div>
+
+      <div class="grid">
+        <div class="card"><h4>Files and editor</h4><p>A file tree and an editor in the preview, with syntax colors.
+          A file an agent changes reloads, or asks you when you have unsaved edits.</p></div>
+        <div class="card"><h4>Real terminals</h4><p>Every session is a real shell: PowerShell, Command Prompt, Git
+          Bash or a WSL distro on Windows, and your login shell on Linux.</p></div>
+        <div class="card"><h4>Themes</h4><p>Seven built-in themes, light and dark, and your own as JSON files.
+          The UI and the terminal font zoom separately.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap">
+      <h2>Install</h2>
+      <p class="sub">Every release is on <a href="https://github.com/jakuubkoo/Dirigent/releases">GitHub Releases</a>.
+        You need <a href="https://claude.com/claude-code">Claude Code</a> and git.</p>
+      <div class="install">
+        <div class="card">
+          <h4>Windows 11</h4>
+          <p>Download <code>dirigent-X.Y.Z-x86_64-windows-setup.exe</code> from the
+            <a href="https://github.com/jakuubkoo/Dirigent/releases/latest">latest release</a> and run it. It
+            installs for your user only, without admin rights, and updates from the status bar. The installer isn't
+            signed yet, so SmartScreen asks once (More info → Run anyway).</p>
+        </div>
+        <div class="card">
+          <h4>Other Linux <small>x86_64, glibc 2.35+</small></h4>
+          <p>Unpack the release tarball and run <code>./install.sh --prebuilt</code>, or build from source with
+            <code>scripts/install.sh</code> (needs Rust).
+            <a href="https://github.com/jakuubkoo/Dirigent#install">All options</a></p>
+        </div>
+        <div class="card wide">
+          <h4>Ubuntu and Debian <small>Ubuntu 22.04+, Debian 12+, amd64</small></h4>
+          <p>Add the apt repository once. After that, <code>sudo apt upgrade</code> brings new releases.</p>
+<pre><button class="copy" type="button">Copy</button>sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSLo /etc/apt/keyrings/dirigent.gpg https://jakuubkoo.github.io/Dirigent/dirigent.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/dirigent.sources https://jakuubkoo.github.io/Dirigent/dirigent.sources
+sudo apt update &amp;&amp; sudo apt install dirigent</pre>
+          <p class="fpr">Signing key fingerprint: <code>A604D170945C76BBA9E4EE3025E2F2B4838194E1</code>
+            (check it with <code>gpg --show-keys /etc/apt/keyrings/dirigent.gpg</code>)</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Dirigent · MIT License · © 2026 Jakub Holas</span>
+    <span>An independent project, not affiliated with Anthropic.</span>
+  </div>
+</footer>
+
+<script>
+  for (const b of document.querySelectorAll('.copy')) {
+    b.addEventListener('click', async () => {
+      const text = b.parentElement.textContent.replace(b.textContent, '').trim();
+      await navigator.clipboard.writeText(text);
+      b.textContent = 'Copied';
+      setTimeout(() => (b.textContent = 'Copy'), 1500);
+    });
+  }
+</script>
+</body>
+</html>

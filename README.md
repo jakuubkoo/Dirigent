@@ -13,6 +13,10 @@ what each agent changed in git, and lets you review, stage, commit or put an age
 leaving the window. Written in Rust on [gpui](https://github.com/zed-industries/zed) (GPU-rendered, no web view),
 built to stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (with WSL).
 
+![Dirigent with four Claude Code sessions: two need you, one is done](docs/screenshots/sessions.png)
+
+More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
+
 ## Features
 
 - **Sessions:** a list grouped by project, agent states (working / needs you / done) with desktop notifications,

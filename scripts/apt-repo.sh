@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Builds the APT repository site from a directory of .debs: pool, Packages, a signed Release (InRelease +
-# Release.gpg), the public key and the install instructions. Stateless: run it on all the .debs to publish.
+# Release.gpg), the public key and the source entry; the landing page (docs/) holds the instructions. Stateless: run
+# it on all the .debs to publish.
 #
 #   scripts/apt-repo.sh <debs dir> <site dir> <signing key fingerprint> <public key .asc>
 #
 # The secret key must be in the gpg keyring ($GNUPGHOME). SITE_URL (default the GitHub Pages URL) goes into the
-# instructions. Needs apt-utils (apt-ftparchive; APT_FTPARCHIVE overrides the command) and gpg.
+# source entry. Needs apt-utils (apt-ftparchive; APT_FTPARCHIVE overrides the command) and gpg.
 set -euo pipefail
 umask 022
 
@@ -49,19 +50,5 @@ Suites: stable
 Components: main
 Architectures: amd64
 Signed-By: /etc/apt/keyrings/dirigent.gpg
-EOF
-cat > index.html <<EOF
-<!doctype html>
-<meta charset="utf-8">
-<title>Dirigent APT repository</title>
-<h1>Dirigent APT repository</h1>
-<p>Ubuntu 22.04+ / Debian 12+, amd64. Signing key fingerprint: <code>$fpr</code></p>
-<pre>
-sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSLo /etc/apt/keyrings/dirigent.gpg $url/dirigent.gpg
-sudo curl -fsSLo /etc/apt/sources.list.d/dirigent.sources $url/dirigent.sources
-sudo apt update &amp;&amp; sudo apt install dirigent
-</pre>
-<p>More: <a href="https://github.com/jakuubkoo/Dirigent#install">github.com/jakuubkoo/Dirigent</a></p>
 EOF
 echo "built $site: ${files[*]##*/}"
