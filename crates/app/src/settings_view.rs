@@ -17,7 +17,7 @@ use crate::layout::{self, Dock, Layout, Panel};
 use crate::line_edit::{Edit, LineEdit};
 use crate::projects::{Project, Typed};
 use crate::settings::{
-    DiffEngine, DiffMode, FETCH_MINUTES, FONT_SIZE, PlusOpens, SCROLLBACK, Settings, SplitStyle, UI_ZOOM,
+    CommentStyle, DiffEngine, DiffMode, FETCH_MINUTES, FONT_SIZE, PlusOpens, SCROLLBACK, Settings, SplitStyle, UI_ZOOM,
 };
 use crate::theme::{self, height, radius, space, text_size, z};
 use crate::ui::{self, icon, tip};
@@ -66,6 +66,7 @@ enum Key {
     DiffMode,
     SplitStyle,
     Engine,
+    Comments,
     Dock(Panel),
     LeftWidth,
     RightWidth,
@@ -196,6 +197,13 @@ const ITEMS: &[Item] = &[
         ctl: Ctl::Choice(&["Structural", "Word"]),
     },
     Item {
+        key: Key::Comments,
+        cat: Cat::Diff,
+        label: "Review comments",
+        desc: "Card: a box under the line with its title, actions and text. Row: one compact row under the line.",
+        ctl: Ctl::Choice(&["Card", "Row"]),
+    },
+    Item {
         key: Key::FetchMinutes,
         cat: Cat::Git,
         label: "Fetch in the background (minutes)",
@@ -287,6 +295,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::DiffMode => Val::Choice((s.diff_mode == DiffMode::Split) as usize),
         Key::SplitStyle => Val::Choice((s.split_style == SplitStyle::Clean) as usize),
         Key::Engine => Val::Choice((s.diff_engine == DiffEngine::Word) as usize),
+        Key::Comments => Val::Choice((s.comment_style == CommentStyle::Row) as usize),
         Key::Dock(p) => Val::Choice(s.layout.dock_of(p).ix()),
         Key::LeftWidth => Val::Num(s.layout.left_width as f64),
         Key::RightWidth => Val::Num(s.layout.right_width as f64),
@@ -317,6 +326,9 @@ fn set(s: &mut Settings, k: Key, v: Val) {
             s.split_style = if i == 1 { SplitStyle::Clean } else { SplitStyle::Classic }
         }
         (Key::Engine, Val::Choice(i)) => s.diff_engine = if i == 1 { DiffEngine::Word } else { DiffEngine::Auto },
+        (Key::Comments, Val::Choice(i)) => {
+            s.comment_style = if i == 1 { CommentStyle::Row } else { CommentStyle::Card }
+        }
         (Key::Dock(p), Val::Choice(i)) => s.layout.set_dock(p, if i == 1 { Dock::Right } else { Dock::Left }),
         (Key::LeftWidth, Val::Num(n)) => s.layout.set_width(Dock::Left, n as u32),
         (Key::RightWidth, Val::Num(n)) => s.layout.set_width(Dock::Right, n as u32),

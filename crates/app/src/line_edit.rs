@@ -20,7 +20,8 @@ pub enum Edit {
     Ignored,
 }
 
-#[derive(Default)]
+/// Clones share the drawn view (an inline field drawn by another entity: its mouse selection reaches the owner).
+#[derive(Clone, Default)]
 pub struct LineEdit {
     area: TextArea,
     view: Rc<RefCell<View>>,

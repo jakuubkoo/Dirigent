@@ -1866,7 +1866,11 @@ impl Workspace {
     }
 
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let comment = matches!(self.modal, Some(Modal::Comment { .. }));
         self.modal = None;
+        if comment {
+            self.push_comments(cx); // the diff's inline field goes
+        }
         // Back to what's shown: an open diff/preview hides the terminal (focusing it would leave no key target).
         self.focus_main(window, cx);
         cx.notify();
@@ -1921,7 +1925,11 @@ impl Workspace {
         };
         match edit.key(ks, cx) {
             Edit::Ignored => return,
-            Edit::Changed | Edit::Moved => {}
+            Edit::Changed | Edit::Moved => {
+                if matches!(self.modal, Some(Modal::Comment { .. })) {
+                    self.push_comments(cx);
+                }
+            }
             Edit::Cancel => self.close_modal(window, cx),
             Edit::Submit => match self.modal.take() {
                 rename @ Some(Modal::Rename { .. }) => {
@@ -2804,7 +2812,14 @@ impl Workspace {
             agent::State::NeedsYou => Some("Claude is asking you something: answer it first"),
             _ => None,
         };
-        d.update(cx, |v, cx| v.set_comments(Arc::new(here), blocked, cx));
+        let draft = match &self.modal {
+            Some(Modal::Comment { root: r, path, old, line, edit, .. }) if *r == root => {
+                Some(git_panel::Draft { path: path.clone(), key: (*old, *line), edit: edit.clone() })
+            }
+            _ => None,
+        };
+        let style = self.settings.comment_style;
+        d.update(cx, |v, cx| v.set_comments(Arc::new(here), blocked, draft, style, cx));
     }
 
     /// "+" on a diff line, or its comment clicked: the comment field (prefilled when the line has one).
@@ -2824,6 +2839,7 @@ impl Workspace {
             .map_or_else(String::new, |c| c.text.clone());
         self.modal = Some(Modal::Comment { root, path, old, line, quote, edit: LineEdit::new(text) });
         window.focus(&self.focus, cx);
+        self.push_comments(cx); // the field is drawn in the diff, under its line
         cx.notify();
     }
 
@@ -3043,6 +3059,9 @@ impl Workspace {
         }
         if (old.diff_mode, old.split_style, old.diff_engine) != (new.diff_mode, new.split_style, new.diff_engine) {
             self.sync_diff_mode(cx);
+        }
+        if old.comment_style != new.comment_style {
+            self.push_comments(cx);
         }
         if old.fetch_minutes != new.fetch_minutes {
             self.restart_fetch_timer(cx);
@@ -3492,6 +3511,9 @@ impl Workspace {
         self._overlay_task = None;
         if let Some(Overlay::Terminal(_, session)) = &self.overlay {
             session.set_visible(false); // not on screen: wakes only for the unread flip
+        }
+        if matches!(self.modal, Some(Modal::Comment { .. })) {
+            self.modal = None; // its field was in this diff (unsaved text goes, like Esc)
         }
         self.overlay.take().is_some()
     }

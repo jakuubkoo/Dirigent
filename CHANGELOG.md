@@ -29,6 +29,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Changed
 
+- Review comments sit in the diff under their line instead of a dialog in the middle of the window: "+" opens the
+  field right there, and a saved comment shows as a card ("Note line N", Edit, delete, its text) or, with
+  Settings → Diff → Review comments → Row, as one compact row.
 - Ctrl+= / Ctrl+- / Ctrl+0 with focus in a terminal change only the terminal font size (1 px steps, Ctrl+0 back
   to the default); anywhere else they still zoom the whole UI (#72).
 - The Changes panel is easier to scan: inside WSL a refresh button in the top row replaces the orange note, "No PR
