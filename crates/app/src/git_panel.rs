@@ -405,7 +405,8 @@ fn bar_button(id: &'static str, strong: bool) -> gpui::Stateful<gpui::Div> {
 
 impl GitPanel {
     /// Branch (opens the switcher), the Sync button (its label is the safe next step) and the ⋯ menu.
-    fn repo_bar(&self, root: &Path, st: &Status, busy: bool) -> impl IntoElement + use<> {
+    /// `unwatched`: a repo inside WSL (no file watching): a refresh button with the reason as its tooltip.
+    fn repo_bar(&self, root: &Path, st: &Status, busy: bool, unwatched: bool) -> impl IntoElement + use<> {
         use crate::git_ops::Job;
         let t = theme::get();
         let detached = st.branch.starts_with("(detached");
@@ -434,10 +435,12 @@ impl GitPanel {
             ),
         };
         let enabled = !detached && !busy;
-        let (ws, ws2, ws3, r, r2) = (
+        let (ws, ws2, ws3, ws4, r, r2, r3) = (
             self.workspace.clone(),
             self.workspace.clone(),
             self.workspace.clone(),
+            self.workspace.clone(),
+            root.to_path_buf(),
             root.to_path_buf(),
             root.to_path_buf(),
         );
@@ -475,6 +478,17 @@ impl GitPanel {
                     }),
             )
             .child(sync)
+            .when(unwatched, |d| {
+                d.child(
+                    bar_button("git-refresh", false)
+                        .px(z(space::XS))
+                        .child(ui::icon(icon::REFRESH, 13., t.text.muted))
+                        .tooltip(tip(git::UNWATCHED))
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            let _ = ws4.update(cx, |w, _| w.refresh_repo(&r3));
+                        }),
+                )
+            })
             .child(
                 bar_button("git-more", false)
                     .px(z(space::XS))
@@ -546,6 +560,7 @@ impl GitPanel {
         use crate::pr::{Info, State};
         let t = theme::get();
         let noun = pr.noun();
+        // A known PR gets a card; "no PR" / a link is a plain line (less weight than the list below).
         let strip = || {
             div()
                 .mx(z(space::MD))
@@ -557,6 +572,16 @@ impl GitPanel {
                 .gap(z(space::SM))
                 .rounded(z(radius::MD))
                 .bg(t.bg.input)
+                .text_size(z(text_size::XS))
+        };
+        let line = || {
+            div()
+                .mx(z(space::MD))
+                .mb(z(space::SM))
+                .h(z(24.))
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
                 .text_size(z(text_size::XS))
         };
         let link = |id: &'static str, label: String, url: String| {
@@ -634,7 +659,8 @@ impl GitPanel {
             }
             Info::Known(None) if gone => None,
             Info::Known(None) => Some(
-                strip()
+                line()
+                    .child(ui::icon(icon::PULL_REQUEST, 12., t.text.faint))
                     .child(
                         div()
                             .flex_1()
@@ -647,7 +673,7 @@ impl GitPanel {
                     .into_any_element(),
             ),
             Info::Link(url) => Some(
-                strip()
+                line()
                     .child(div().flex_1())
                     .when(!gone, |d| d.child(create()))
                     .child(link(
@@ -717,7 +743,7 @@ impl GitPanel {
     /// This agent / All with their file counts, in a tab whose agent ran.
     fn scope_switch(&self, only: bool, agent_n: usize, all_n: usize) -> impl IntoElement + use<> {
         let (ws, ws2) = (self.workspace.clone(), self.workspace.clone());
-        div().px(z(space::MD)).pb(z(space::SM)).flex().child(
+        div().flex_none().flex().child(
             segmented()
                 .child(
                     segment("agent-only", format!("This agent  {agent_n}"), only, true)
@@ -746,6 +772,7 @@ impl GitPanel {
         only: Option<Arc<Vec<usize>>>,
         add: u64,
         del: u64,
+        scope: Option<gpui::AnyElement>,
     ) -> impl IntoElement + use<> {
         use crate::git_ops::Job;
         let t = theme::get();
@@ -780,36 +807,42 @@ impl GitPanel {
             .items_center()
             .gap(z(space::SM))
             .px(z(space::MD))
-            .pb(z(space::XS))
+            .pb(z(space::SM))
             .text_size(z(text_size::XS))
             .text_color(t.text.muted)
-            .child(
-                div()
-                    .id("stage-listed")
-                    .flex_none()
-                    .p(z(2.))
-                    .when(n > 0, |d| d.cursor_pointer())
-                    .child(ui::checkbox(state))
-                    .tooltip(tip(if state == ui::Check::On {
-                        "Unstage all listed files"
-                    } else {
-                        "Stage all listed files"
-                    }))
-                    .on_click(move |_: &ClickEvent, _, cx| {
-                        if n == 0 {
-                            return;
-                        }
-                        let job = if state == ui::Check::On {
-                            Job::Unstage(listed())
-                        } else if whole {
-                            Job::StageAll
+            .when(n > 0, |d| {
+                d.child(
+                    div()
+                        .id("stage-listed")
+                        .flex_none()
+                        .p(z(2.))
+                        .when(n > 0, |d| d.cursor_pointer())
+                        .child(ui::checkbox(state))
+                        .tooltip(tip(if state == ui::Check::On {
+                            "Unstage all listed files"
                         } else {
-                            Job::Stage(listed().into_iter().filter(|f| f.unstaged).collect())
-                        };
-                        let _ = ws.update(cx, |w, cx| w.run_git(r.clone(), job, cx));
-                    }),
-            )
-            .child(div().flex_none().child(format!("{n} file{}", if n == 1 { "" } else { "s" })))
+                            "Stage all listed files"
+                        }))
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            if n == 0 {
+                                return;
+                            }
+                            let job = if state == ui::Check::On {
+                                Job::Unstage(listed())
+                            } else if whole {
+                                Job::StageAll
+                            } else {
+                                Job::Stage(listed().into_iter().filter(|f| f.unstaged).collect())
+                            };
+                            let _ = ws.update(cx, |w, cx| w.run_git(r.clone(), job, cx));
+                        }),
+                )
+            })
+            // The scope switch shows the counts; without one (no agent here) the count stands alone.
+            .map(|d| match scope {
+                Some(s) => d.child(s),
+                None => d.child(div().flex_none().child(format!("{n} file{}", if n == 1 { "" } else { "s" }))),
+            })
             .when(n > 0, |d| d.child(line_counts(Some((clamp(add), clamp(del))))))
             .child(div().flex_1())
             .when(staged > 0, |d| d.child(div().flex_none().text_color(t.text.dim).child(format!("{staged} staged"))))
@@ -848,7 +881,8 @@ impl Render for GitPanel {
                 let marks = agent.as_ref().map(|a| a.view.clone());
                 // In All, the agent's files get a dot (in This agent every row is one).
                 let dot = only.is_none();
-                let warning = st.watch_error.clone().map(|e| {
+                let unwatched = st.watch_error.as_deref() == Some(git::UNWATCHED);
+                let warning = st.watch_error.clone().filter(|_| !unwatched).map(|e| {
                     let (root, ws) = (root.clone(), self.workspace.clone());
                     div()
                         .id("git-refresh")
@@ -865,7 +899,7 @@ impl Render for GitPanel {
                         .cursor_pointer()
                         .hover(|s| s.bg(t.bg.hover))
                         .child(ui::icon(icon::REFRESH, 12., t.state.needs_you))
-                        .child(format!("{e}. Click to refresh."))
+                        .child(div().flex_1().min_w_0().child(format!("{e}. Click to refresh.")))
                         .on_click(move |_: &ClickEvent, _, cx| {
                             let _ = ws.update(cx, |w, _| w.refresh_repo(&root));
                         })
@@ -875,10 +909,11 @@ impl Render for GitPanel {
                 let pr_strip = pr.as_ref().filter(|_| !detached).and_then(|p| self.pr_strip(&root, p, !busy, gone));
                 let scope = agent.as_ref().map(|a| {
                     self.scope_switch(a.only, agent_ix.as_ref().map_or(0, Vec::len), st.files.len() + st.more)
+                        .into_any_element()
                 });
                 let count = only.as_ref().map_or(st.files.len() + (st.more > 0) as usize, |o| o.len());
-                let header = self.list_header(&root, st.clone(), only.clone(), add, del);
-                let bar = self.repo_bar(&root, &st, busy);
+                let header = self.list_header(&root, st.clone(), only.clone(), add, del, scope);
+                let bar = self.repo_bar(&root, &st, busy, unwatched);
                 let list = if count == 0 {
                     ui::note(if only.is_some() { "No changes by this agent" } else { "No changes" }).into_any_element()
                 } else {
@@ -912,7 +947,6 @@ impl Render for GitPanel {
                     .children(warning)
                     .children(pr_strip)
                     .child(div().mx(z(space::MD)).mb(z(space::SM)).h(z(1.)).bg(t.border.subtle))
-                    .children(scope)
                     .child(header)
                     .child(list)
                     .children(
@@ -991,6 +1025,73 @@ impl HunkActions {
     }
 }
 
+/// Review comments in the diff list: a "+" on the hovered line, a line's comment at its end (click to edit).
+#[derive(Clone)]
+struct Commenter {
+    /// (old side, line number) → comment text, for this file's anchored comments.
+    marks: Arc<HashMap<(bool, u32), String>>,
+    root: PathBuf,
+    path: String,
+    ws: WeakEntity<Workspace>,
+}
+
+impl Commenter {
+    fn wrap(&self, row: gpui::Div, l: Option<&DLine>, ix: usize, lh: gpui::Pixels) -> gpui::Div {
+        let t = theme::get();
+        let Some((l, key)) = l.and_then(|l| Some((l, crate::review::key(l.kind, l.old, l.new)?))) else {
+            return row;
+        };
+        let open = {
+            let (ws, root, path, quote) = (self.ws.clone(), self.root.clone(), self.path.clone(), l.text.to_string());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                let _ =
+                    ws.update(cx, |w, cx| w.open_comment(root.clone(), path.clone(), key, quote.clone(), window, cx));
+            }
+        };
+        let mark = self.marks.get(&key).map(|text| {
+            div()
+                .id(("review-mark", ix))
+                .flex_none()
+                .max_w(z(360.))
+                .ml(z(space::SM))
+                .px(z(space::SM))
+                .flex()
+                .items_center()
+                .gap(z(space::XS))
+                .rounded(z(radius::SM))
+                .bg(t.bg.elevated)
+                .border_1()
+                .border_color(t.accent)
+                .text_color(t.text.primary)
+                .font_family(theme::UI_FONT)
+                .cursor_pointer()
+                .child(ui::icon(icon::COMMENT, 11., t.accent))
+                .child(div().min_w_0().truncate().child(text.clone()))
+                .tooltip(tip(format!("{text}\n\nClick to edit (empty deletes it)")))
+                .on_click(open.clone())
+        });
+        row.relative().group("diff-row").children(mark).child(
+            div()
+                .id(("review-add", ix))
+                .absolute()
+                .left(z(2.))
+                .top_0()
+                .size(lh)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(z(radius::SM))
+                .bg(t.accent)
+                .opacity(0.)
+                .group_hover("diff-row", |s| s.opacity(1.))
+                .cursor_pointer()
+                .child(ui::icon(icon::PLUS, 11., t.text.on_accent))
+                .tooltip(tip("Comment on this line"))
+                .on_click(open),
+        )
+    }
+}
+
 /// Below this many terminal columns in the main area, split falls back to unified (each side needs ~50 columns
 /// of code plus its gutter).
 pub const MIN_SPLIT_COLS: u16 = 120;
@@ -1020,6 +1121,9 @@ pub struct DiffView {
     line_height: gpui::Pixels,
     /// One px under the terminal's font size (Settings → Terminal).
     font_size: gpui::Pixels,
+    /// The repo's review comments (pushed by the workspace) and why Send is off.
+    comments: Arc<Vec<crate::review::Comment>>,
+    send_blocked: Option<&'static str>,
 }
 
 impl DiffView {
@@ -1049,6 +1153,20 @@ impl DiffView {
             workspace,
             line_height: m.line_height,
             font_size: m.font_size - z(1.),
+            comments: Default::default(),
+            send_blocked: None,
+        }
+    }
+
+    pub fn set_comments(
+        &mut self,
+        comments: Arc<Vec<crate::review::Comment>>,
+        blocked: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if *comments != *self.comments || blocked != self.send_blocked {
+            (self.comments, self.send_blocked) = (comments, blocked);
+            cx.notify();
         }
     }
 
@@ -1234,6 +1352,29 @@ impl DiffView {
                         let _ = ws2.update(cx, |w, cx| w.confirm_discard(r2.clone(), job, window, cx));
                     }),
             )
+            .when(!self.comments.is_empty(), |d| {
+                let n = self.comments.len();
+                let blocked = self.send_blocked;
+                let (ws, root) = (self.workspace.clone(), self.root.clone());
+                d.child(
+                    small("diff-send")
+                        .bg(t.accent)
+                        .text_color(t.text.on_accent)
+                        .hover(|s| s.bg(t.accent).text_color(t.text.on_accent).opacity(0.85))
+                        .when(blocked.is_some(), |d| d.opacity(0.5).cursor_not_allowed())
+                        .child(ui::icon(icon::COMMENT, 12., t.text.on_accent))
+                        .child(format!("Send {n} comment{} to Claude", if n == 1 { "" } else { "s" }))
+                        .tooltip(tip(blocked.unwrap_or(
+                            "Pastes every comment in this repo into this session's Claude as one prompt; you press \
+                             Enter",
+                        )))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            if blocked.is_none() {
+                                let _ = ws.update(cx, |w, cx| w.send_comments(root.clone(), window, cx));
+                            }
+                        }),
+                )
+            })
             .child(
                 small("diff-view")
                     .child(view.join(" · "))
@@ -1255,6 +1396,50 @@ impl DiffView {
                         let _ = ws4.update(cx, |w, cx| w.close_overlay(window, cx));
                     }),
             )
+    }
+
+    /// This file's comments whose line is gone from the diff: listed under the header (still sent), × deletes.
+    fn outdated_strip(&self) -> Option<gpui::Div> {
+        let t = theme::get();
+        let gone: Vec<_> = self.comments.iter().filter(|c| c.path == self.file.path && c.outdated).cloned().collect();
+        if gone.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(z(space::XXS))
+                .px(z(space::LG))
+                .py(z(space::SM))
+                .border_b_1()
+                .border_color(t.border.subtle)
+                .text_size(z(text_size::XS))
+                .text_color(t.text.muted)
+                .child("Comments on lines no longer in the diff (still sent):")
+                .children(gone.into_iter().enumerate().map(|(i, c)| {
+                    let ws = self.workspace.clone();
+                    let label = format!("L{} · {}", c.line, c.text);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(z(space::SM))
+                        .child(ui::icon(icon::COMMENT, 11., t.text.dim))
+                        .child(div().flex_1().min_w_0().truncate().text_color(t.text.primary).child(label))
+                        .child(
+                            div()
+                                .id(("review-gone", i))
+                                .flex_none()
+                                .cursor_pointer()
+                                .child(ui::icon(icon::CLOSE, 11., t.text.dim))
+                                .tooltip(tip("Delete this comment"))
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    let _ = ws.update(cx, |w, cx| w.delete_comment(c.clone(), cx));
+                                }),
+                        )
+                })),
+        )
     }
 
     /// What the view menu shows: (split shown, too narrow for split, style, structural shown, why structural is
@@ -1602,6 +1787,18 @@ impl Render for DiffView {
                     ws: self.workspace.clone(),
                 };
                 let g = Geom { lh: self.line_height, old: digits(l.max_old), new: digits(l.max_new) };
+                let marks = self
+                    .comments
+                    .iter()
+                    .filter(|c| c.path == self.file.path && !c.outdated)
+                    .map(|c| ((c.old, c.line), c.text.clone()))
+                    .collect();
+                let commenter = Commenter {
+                    marks: Arc::new(marks),
+                    root: self.root.clone(),
+                    path: self.file.path.clone(),
+                    ws: self.workspace.clone(),
+                };
                 let rows = if split { l.split.len() } else { l.lines.len() };
                 let count = rows + l.truncated as usize;
                 let list = uniform_list("diff-lines", count, move |range, _, _| {
@@ -1615,13 +1812,16 @@ impl Render for DiffView {
                                     .child("… diff truncated (too large to show)");
                             }
                             let (row, line) = if split {
-                                let line = match l.split[ix] {
-                                    SplitRow::Full(i) => Some(i),
-                                    _ => None,
+                                let (line, side) = match l.split[ix] {
+                                    SplitRow::Full(i) => (Some(i), None),
+                                    // ponytail: a split row comments its new side (old only when there is none).
+                                    SplitRow::Pair(a, b) => (None, b.or(a)),
                                 };
-                                (split_row(&l, l.split[ix], g, style), line)
+                                let side = side.map(|i| &l.lines[i as usize]);
+                                (commenter.wrap(split_row(&l, l.split[ix], g, style), side, ix, g.lh), line)
                             } else {
-                                (unified_row(&l.lines[ix], g, structural), Some(ix as u32))
+                                let dl = &l.lines[ix];
+                                (commenter.wrap(unified_row(dl, g, structural), Some(dl), ix, g.lh), Some(ix as u32))
                             };
                             match line.and_then(|i| Some((i, l.lines[i as usize].span?))) {
                                 Some((i, span)) => row.child(actions.buttons(i, span)),
@@ -1663,6 +1863,7 @@ impl Render for DiffView {
                 }
             })
             .child(header)
+            .children(self.outdated_strip())
             .child(body)
     }
 }

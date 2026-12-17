@@ -8,6 +8,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Linux: the update in the status bar installs itself when Dirigent is installed in `~/.local` (a release tarball
+  or `scripts/install.sh`): it downloads the tarball, checks its hash, runs its `install.sh --prebuilt` and restarts.
+  The apt package still updates with apt.
 - Completion in the editor (#62). In a Godot project, `.gd` files ask the running Godot editor's language server:
   members after `.`, everything in scope while typing, with each item's documentation beside the list. Other files,
   or Godot not running: words from the open file, after three letters. Ctrl+Space opens it any time; Tab or Enter
@@ -15,8 +18,16 @@ All notable changes to Dirigent are recorded here. The format follows
 - GDScript (`.gd`) syntax colors in the editor, previews and diffs, and Godot file icons.
 
 ### Added
-
 - Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.
+- Review comments in the diff: hover a line and click "+" to comment on it, then "Send N comments to Claude" in
+  the diff's header pastes them all into the session's Claude as one prompt (file, line, quoted code, comment) for
+  you to send. Comments follow their line when the diff changes, and they're kept across restarts until sent.
+
+### Changed
+
+- The Changes panel is easier to scan: inside WSL a refresh button in the top row replaces the orange note, "No PR
+  for this branch" is a plain line, This agent / All sits in the file list's own row, an empty list shows one note,
+  and the commit box is one line until there is something to commit or you click it (#61).
 
 ## [0.5.0] - 2026-12-17
 

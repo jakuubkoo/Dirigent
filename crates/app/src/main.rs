@@ -25,6 +25,7 @@ mod persist;
 mod pr;
 mod projects;
 mod quick_open;
+mod review;
 mod scrollbar;
 mod search_panel;
 mod settings;

@@ -51,7 +51,7 @@ enum Ev {
 
 /// A repo inside a WSL distro gets no watches: Windows change notifications over WSL's 9P share miss what Linux
 /// processes write. It refreshes on `refresh`/`touched` (agent steps, shell prompts, the user's click).
-const UNWATCHED: &str = "Inside WSL: refreshes after agent steps and prompts. Click to refresh.";
+pub const UNWATCHED: &str = "Inside WSL: refreshes after agent steps and prompts. Click to refresh.";
 
 /// What one debounced batch of events produced.
 #[derive(Clone, Debug, Default, PartialEq)]

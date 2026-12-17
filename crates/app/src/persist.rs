@@ -26,6 +26,9 @@ pub struct State {
     /// The one-time "install gh/glab for PR status" note was shown.
     #[serde(default)]
     pub pr_hint_shown: bool,
+    /// Review comments on diff lines, until they are sent or deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<crate::review::Comment>,
 }
 
 impl Default for State {
@@ -41,6 +44,7 @@ impl Default for State {
             collapsed_groups: Vec::new(),
             projects: None,
             pr_hint_shown: false,
+            comments: Vec::new(),
         }
     }
 }
@@ -324,6 +328,15 @@ mod tests {
             window: Some(WindowState { mode: WindowMode::Maximized, x: 10., y: 20., w: 1200., h: 750. }),
             last_dir: Some("/home/x".into()),
             git_panel: PanelState { width: 400., open: false, tab: PanelTab::Files, show_ignored: false },
+            comments: vec![crate::review::Comment {
+                root: "/home/x/api".into(),
+                path: "src/a.rs".into(),
+                line: 12,
+                old: false,
+                quote: "let x = 1;".into(),
+                text: "why 1?".into(),
+                outdated: false,
+            }],
             ..State::default()
         }
     }

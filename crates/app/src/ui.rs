@@ -23,6 +23,7 @@ pub mod icon {
     pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
     pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
     pub const PLUS: &str = "icons/plus.svg";
+    pub const COMMENT: &str = "icons/message-square.svg";
     pub const CLOSE: &str = "icons/x.svg";
     pub const MINIMIZE: &str = "icons/minus.svg";
     pub const MAXIMIZE: &str = "icons/square.svg";

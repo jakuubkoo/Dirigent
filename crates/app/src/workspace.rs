@@ -193,6 +193,15 @@ enum Modal {
         root: PathBuf,
         edit: LineEdit,
     },
+    /// A review comment on a diff line (new, or editing the one there; empty deletes it).
+    Comment {
+        root: PathBuf,
+        path: String,
+        old: bool,
+        line: u32,
+        quote: String,
+        edit: LineEdit,
+    },
     /// Per-project defaults: start claude in new sessions, its flags (typed; filtered on save).
     ProjectDefaults(Box<Defaults>),
     /// New session setup: name, shared directory or a new worktree, claude + first prompt.
@@ -390,6 +399,8 @@ pub struct Workspace {
     prs: HashMap<PathBuf, PrSlot>,
     /// The one-time "install gh/glab" note was shown (saved).
     pr_hint_shown: bool,
+    /// Review comments on diff lines, all repos (saved); sent to the active session's Claude from a diff.
+    comments: Vec<crate::review::Comment>,
     /// Background fetch (Settings → Git), only while `fetch_minutes` > 0.
     fetch_task: Option<Task<()>>,
     /// Refreshes the active repo's PR every 30 s while its checks run and the Changes panel shows (pr_poll_check).
@@ -555,6 +566,7 @@ impl Workspace {
             commit_boxes: HashMap::new(),
             prs: HashMap::new(),
             pr_hint_shown: saved.pr_hint_shown,
+            comments: saved.comments.clone(),
             fetch_task: None,
             pr_poll: None,
             settings: loaded.parsed.settings,
@@ -1887,7 +1899,7 @@ impl Workspace {
                     return;
                 }
             },
-            Modal::Rename { edit, .. } | Modal::ProjectRename { edit, .. } => edit,
+            Modal::Rename { edit, .. } | Modal::ProjectRename { edit, .. } | Modal::Comment { edit, .. } => edit,
             Modal::Confirm { .. } => {
                 match ks.key.as_str() {
                     "enter" => self.confirm_ok(window, cx),
@@ -1918,6 +1930,29 @@ impl Workspace {
                         p.name = (!name.is_empty() && name != folder).then(|| name.to_string());
                         self.mark_dirty(cx);
                     }
+                    self.close_modal(window, cx);
+                }
+                Some(Modal::Comment { root, path, old, line, quote, edit }) => {
+                    let text = edit.text.trim().to_string();
+                    let at = |c: &crate::review::Comment| {
+                        c.root == root && c.path == path && c.old == old && c.line == line && !c.outdated
+                    };
+                    match self.comments.iter().position(at) {
+                        Some(i) if text.is_empty() => drop(self.comments.remove(i)),
+                        Some(i) => self.comments[i].text = text,
+                        None if text.is_empty() => {}
+                        None => self.comments.push(crate::review::Comment {
+                            root,
+                            path,
+                            line,
+                            old,
+                            quote,
+                            text,
+                            outdated: false,
+                        }),
+                    }
+                    self.mark_dirty(cx);
+                    self.push_comments(cx);
                     self.close_modal(window, cx);
                 }
                 Some(Modal::ProjectDefaults(d)) => {
@@ -2025,6 +2060,7 @@ impl Workspace {
             .detach();
         }
         self.notify_changes(cx);
+        self.push_comments(cx); // Send follows the agent's state
         cx.notify();
     }
 
@@ -2314,6 +2350,7 @@ impl Workspace {
             },
             projects: Some(self.projects.0.clone()),
             pr_hint_shown: self.pr_hint_shown,
+            comments: self.comments.clone(),
             ..Saved::default()
         }
     }
@@ -2708,6 +2745,7 @@ impl Workspace {
         self.git_panel.update(cx, |p, cx| p.set(view, selected, cx));
         self.sync_files(false, cx);
         self.pr_poll_check(cx);
+        self.push_comments(cx);
     }
 
     /// Changes panel: This agent / All for the active tab.
@@ -2744,6 +2782,75 @@ impl Workspace {
             (self.settings.diff_mode, self.settings.split_style, self.settings.diff_engine, self.diff_narrow(window));
         let view = cx.new(|cx| DiffView::new(root, file, &m, mode, ws, cx));
         self.show_overlay(Overlay::Diff(view), window, cx);
+        self.push_comments(cx);
+    }
+
+    /// The open diff's repo comments, and why Send is off (no Claude here, or it is asking something).
+    fn push_comments(&self, cx: &mut Context<Self>) {
+        let Some(Overlay::Diff(d)) = &self.overlay else { return };
+        let root = d.read(cx).root.clone();
+        let here: Vec<_> = self.comments.iter().filter(|c| c.root == root).cloned().collect();
+        let blocked = match self.agent(self.active).state {
+            agent::State::NoAgent => Some("No Claude runs in this session: start it first"),
+            agent::State::NeedsYou => Some("Claude is asking you something: answer it first"),
+            _ => None,
+        };
+        d.update(cx, |v, cx| v.set_comments(Arc::new(here), blocked, cx));
+    }
+
+    /// "+" on a diff line, or its comment clicked: the comment field (prefilled when the line has one).
+    pub fn open_comment(
+        &mut self,
+        root: PathBuf,
+        path: String,
+        (old, line): (bool, u32),
+        quote: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self
+            .comments
+            .iter()
+            .find(|c| c.root == root && c.path == path && c.old == old && c.line == line && !c.outdated)
+            .map_or_else(String::new, |c| c.text.clone());
+        self.modal = Some(Modal::Comment { root, path, old, line, quote, edit: LineEdit::new(text) });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Deletes a comment (the outdated list's ×).
+    pub fn delete_comment(&mut self, c: crate::review::Comment, cx: &mut Context<Self>) {
+        self.comments.retain(|x| *x != c);
+        self.mark_dirty(cx);
+        self.push_comments(cx);
+    }
+
+    /// The diff header's Send: every comment in the repo, as one prompt, pasted into the active session's Claude
+    /// (not submitted: Enter is the user's). The comments are done then.
+    pub fn send_comments(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.agent(self.active).state, agent::State::NoAgent | agent::State::NeedsYou) {
+            return;
+        }
+        let sent: Vec<&crate::review::Comment> = self.comments.iter().filter(|c| c.root == root).collect();
+        if sent.is_empty() || self.active >= self.tabs.len() {
+            return;
+        }
+        let text = crate::review::prompt(&sent);
+        let view = self.ensure_spawned(self.active, window, cx);
+        view.update(cx, |v, cx| v.paste(&text, cx));
+        self.comments.retain(|c| c.root != root);
+        self.mark_dirty(cx);
+        self.close_overlay(window, cx);
+    }
+
+    /// A diff was read: its comments move with their lines.
+    fn reanchor(&mut self, root: &Path, path: &str, layout: &git::layout::Layout, cx: &mut Context<Self>) {
+        let before = self.comments.clone();
+        crate::review::anchor(&mut self.comments, root, path, layout);
+        if self.comments != before {
+            self.mark_dirty(cx);
+            self.push_comments(cx);
+        }
     }
 
     fn diff_narrow(&self, window: &Window) -> bool {
@@ -2798,7 +2905,7 @@ impl Workspace {
         }
         self.modal = Some(Modal::Confirm {
             title: format!("Update Dirigent to {}?", update::show(v)),
-            body: "Dirigent downloads the installer, closes and starts the new version. Your sessions come back, but what runs in them stops: Claude offers to resume, a command running in a terminal ends."
+            body: "Dirigent downloads the update, installs it, closes and starts the new version. Your sessions come back, but what runs in them stops: Claude offers to resume, a command running in a terminal ends."
                 .into(),
             files: Vec::new(),
             ok: "Update and restart",
@@ -2816,7 +2923,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let ran = cx
                 .background_executor()
-                .spawn(async move { update::download(v).and_then(|setup| update::run_installer(&setup)) })
+                .spawn(async move { update::download(v).and_then(|file| update::install(&file)) })
                 .await;
             let _ = this.update(cx, |w, cx| match ran {
                 Ok(()) => cx.quit(),
@@ -3399,7 +3506,8 @@ impl Workspace {
                 let syn_repo = repo.clone();
                 let structural_cache = self.structural_cache.clone();
                 let cancel2 = cancel.clone();
-                self._overlay_task = Some(cx.spawn(async move |_, cx| {
+                let anchor_root = root.clone();
+                self._overlay_task = Some(cx.spawn(async move |this, cx| {
                     let started = Instant::now();
                     let lines = cx
                         .background_executor()
@@ -3448,6 +3556,9 @@ impl Workspace {
                         v.set_hunks(hunks, cx);
                         v.set_layout(base.clone(), file.clone(), cx)
                     });
+                    if let Some(l) = &base {
+                        let _ = this.update(cx, |w, cx| w.reanchor(&anchor_root, &file.path, l, cx));
+                    }
                     let Some(base) = base.filter(|_| !syntax_off()) else { return };
                     if reused && settled && base.colored {
                         return; // colors and the structural diff of this exact diff are shown already

@@ -25,6 +25,7 @@ static ICONS: &[(&str, &[u8])] = icons![
     "chevron-down",
     "chevron-up",
     "plus",
+    "message-square",
     "x",
     "minus",
     "square",
