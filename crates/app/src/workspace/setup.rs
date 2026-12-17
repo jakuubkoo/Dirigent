@@ -541,6 +541,7 @@ impl Workspace {
                 setup: false,
                 project: Some(project.clone()),
                 resume: None,
+                args: Vec::new(),
             };
             self.modal = None;
             self.new_session_with(project, opts, window, cx);
@@ -589,6 +590,7 @@ impl Workspace {
                         setup: true,
                         project: Some(project),
                         resume: None,
+                        args: Vec::new(),
                     };
                     w.new_session_with(path, opts, window, cx);
                 }

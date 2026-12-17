@@ -66,6 +66,47 @@ pub fn prompt(comments: &[&Comment]) -> String {
     s
 }
 
+/// What a review session looks at (Changes panel → Review…).
+pub enum Scope {
+    Staged,
+    /// Uncommitted changes in these repo-relative files (This agent's files).
+    Files(Vec<String>),
+    /// The branch's commits against `base` (`origin/main`).
+    Branch(String),
+}
+
+/// Claude Code tools a review session may not use: it reads and reports, the working agent fixes.
+pub const READ_ONLY_ARGS: &[&str] = &["--disallowedTools", "Edit", "Write", "NotebookEdit"];
+
+/// The review session's first prompt. ponytail: one built-in template; a Settings field (and per-project override)
+/// when someone wants to change it.
+pub fn review_prompt(scope: &Scope, branch: &str) -> String {
+    let what = match scope {
+        Scope::Staged => "the staged changes: `git diff --cached`".to_string(),
+        Scope::Files(files) => {
+            let list: String = files.iter().map(|f| format!("\n- {f}")).collect();
+            format!(
+                "the uncommitted changes in these files: `git diff HEAD -- <file>` (an untracked file is new: read \
+                 it whole){list}"
+            )
+        }
+        Scope::Branch(base) => format!(
+            "the commits of this branch: `git log --oneline {base}..HEAD` and `git diff {base}...HEAD` \
+             (uncommitted changes are not part of it)"
+        ),
+    };
+    format!(
+        "Review the changes on branch `{branch}`. You are the reviewer: don't change any file, report only.\n\n\
+         Look at {what}\n\n\
+         Read the code around the changes as needed, and run the tests if that confirms a finding.\n\n\
+         Report, most severe first: real bugs, missed edge cases, broken behavior, missing tests, and anything the \
+         project's CLAUDE.md or AGENTS.md forbids. For each: file:line, what goes wrong (a concrete case), and a \
+         fix suggestion.\n\
+         Don't report: style nits a formatter handles, praise, or a summary of the diff. Nothing found: say so in \
+         one line."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +132,17 @@ mod tests {
         anchor(&mut cs, std::path::Path::new("/r"), "a.rs", &layout);
         let got: Vec<(u32, bool)> = cs.iter().map(|c| (c.line, c.outdated)).collect();
         assert_eq!(got, [(2, false), (4, false), (3, false), (2, true)]);
+    }
+
+    #[test]
+    fn review_prompt_names_the_scope() {
+        let p = review_prompt(&Scope::Files(vec!["a.rs".into(), "b c.rs".into()]), "feat/x");
+        assert!(p.starts_with("Review the changes on branch `feat/x`."));
+        assert!(p.contains("`git diff HEAD -- <file>`"));
+        assert!(p.contains("\n- a.rs\n- b c.rs\n\n"));
+        assert!(review_prompt(&Scope::Staged, "b").contains("`git diff --cached`"));
+        let p = review_prompt(&Scope::Branch("origin/main".into()), "b");
+        assert!(p.contains("`git log --oneline origin/main..HEAD` and `git diff origin/main...HEAD`"));
     }
 
     #[test]
