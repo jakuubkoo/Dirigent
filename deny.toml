@@ -1,7 +1,7 @@
 # cargo deny check: licenses, RustSec advisories, where crates come from. Runs in CI (`deny` job).
 
 [graph]
-# What we ship: Linux x86_64 and the Windows x86_64 preview (other targets' crates don't reach the binary).
+# What we ship: Linux x86_64 and Windows x86_64 (other targets' crates don't reach the binary).
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 all-features = false
 

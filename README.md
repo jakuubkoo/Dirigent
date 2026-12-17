@@ -4,7 +4,7 @@ A native desktop app for conducting many [Claude Code](https://claude.com/claude
 session is a real terminal; Dirigent watches what the agents in them are doing, tells you which one needs you, shows
 what each agent changed in git, and lets you stage, commit or put an agent in its own git worktree, without leaving
 the window. Written in Rust on [gpui](https://github.com/zed-industries/zed) (GPU-rendered, no web view), built to
-stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (preview).
+stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (with WSL).
 
 <!-- TODO: add docs/screenshot.png, then uncomment:
 ![Dirigent](docs/screenshot.png)
@@ -100,7 +100,7 @@ scripts/install.sh
 This builds a release and installs `~/.local/bin/dirigent` (the binaries live in `~/.local/lib/dirigent/`) plus a
 launcher entry with its icon. `dirigent --version` shows the installed build.
 
-### Windows 11 (preview)
+### Windows 11
 
 Download `dirigent-X.Y.Z-x86_64-windows.zip` and `SHA256SUMS` from
 [Releases](https://github.com/jakuubkoo/Dirigent/releases), check the hash and unpack it anywhere, for example:
