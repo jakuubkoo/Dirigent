@@ -284,11 +284,12 @@ impl Board {
         }
     }
 
-    /// An Esc/Ctrl-C typed into the tab interrupted its turn: Ready (you're in front of it: no "done", no
-    /// notification), unless the turn already ended or a newer prompt started since the key (`prompts`).
+    /// An Esc/Ctrl-C typed into the tab interrupted its turn, or rejected the permission (or plan) it asked for:
+    /// Ready (you're in front of it: no "done", no notification), unless the turn already ended or a newer prompt
+    /// started since the key (`prompts`).
     pub fn interrupt(&mut self, tab: u32, prompts: u64) -> bool {
         let Some(a) = self.tabs.get_mut(&tab) else { return false };
-        if a.state != State::Working || a.prompts != prompts {
+        if !matches!(a.state, State::Working | State::NeedsYou) || a.prompts != prompts {
             return false;
         }
         a.state = State::Ready;
@@ -1064,7 +1065,8 @@ mod tests {
         assert!(!b.interrupt(1, at_key));
         assert_eq!(st(&b), State::Working);
         b.apply(hook(1, "PermissionRequest", None));
-        assert!(!b.interrupt(1, b.get(1).prompts), "a permission prompt isn't working");
+        assert!(b.interrupt(1, b.get(1).prompts), "a rejected permission prompt (the caller saw the marker)");
+        assert_eq!(st(&b), State::Ready);
     }
 
     #[test]

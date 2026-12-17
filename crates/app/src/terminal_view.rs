@@ -269,11 +269,16 @@ impl TerminalView {
         if let Some(bytes) = encode(&ks.key, ks.key_char.as_deref(), mods, mode.contains(TermMode::APP_CURSOR)) {
             self.type_bytes(&bytes, cx);
             cx.stop_propagation();
-            // Bare Esc / Ctrl-C may interrupt a working Claude (it sends no hook for that): let the workspace check.
-            if matches!(bytes.as_slice(), [0x1b] | [0x03]) {
-                let (id, session) = (cx.entity_id(), self.session.clone());
-                let _ = self.workspace.update(cx, |w, cx| w.key_interrupt(id, session, cx));
-            }
+            self.maybe_interrupt(&bytes, cx);
+        }
+    }
+
+    /// Bare Esc / Ctrl-C may interrupt a working Claude or reject what it asked (it sends no hook for that): let the
+    /// workspace check. Both input paths call it: on Windows they can arrive as characters (`replace_text_in_range`).
+    fn maybe_interrupt(&self, bytes: &[u8], cx: &mut Context<Self>) {
+        if matches!(bytes, [0x1b] | [0x03]) {
+            let (id, session) = (cx.entity_id(), self.session.clone());
+            let _ = self.workspace.update(cx, |w, cx| w.key_interrupt(id, session, cx));
         }
     }
 
@@ -911,6 +916,7 @@ impl EntityInputHandler for TerminalView {
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         if !text.is_empty() && !self.session.is_exited() {
             self.type_bytes(text.as_bytes(), cx);
+            self.maybe_interrupt(text.as_bytes(), cx);
         }
     }
 
