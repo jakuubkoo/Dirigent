@@ -8,6 +8,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Windows installer (`dirigent-X.Y.Z-x86_64-windows-setup.exe`): installs for the current user without admin
+  rights, adds Dirigent to the Start menu and Installed apps, and closes a running Dirigent first (after asking).
+  The zip stays.
 - Copy plan: when Claude puts a plan up for approval (plan mode), the session header offers "Copy plan", which
   copies the whole plan as Markdown. It stays until the next prompt.
 - More terminals per session: Ctrl+T (or the + in the session header) opens another shell in the session's

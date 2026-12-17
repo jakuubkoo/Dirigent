@@ -98,8 +98,13 @@ launcher entry with its icon. `dirigent --version` shows the installed build.
 
 ### Windows 11
 
-Download `dirigent-X.Y.Z-x86_64-windows.zip` and `SHA256SUMS` from
-[Releases](https://github.com/jakuubkoo/Dirigent/releases), check the hash and unpack it anywhere, for example:
+Download `dirigent-X.Y.Z-x86_64-windows-setup.exe` from [Releases](https://github.com/jakuubkoo/Dirigent/releases)
+and run it. It installs for your user only, without admin rights, into `%LOCALAPPDATA%\Programs\Dirigent`, and adds
+Dirigent to the Start menu and to Installed apps, where you can uninstall it. Your sessions and settings are kept.
+The installer isn't signed yet: SmartScreen asks once (More info → Run anyway).
+
+Or use the zip: download `dirigent-X.Y.Z-x86_64-windows.zip` and `SHA256SUMS`, check the hash and unpack it
+anywhere, for example:
 
 ```powershell
 (Get-FileHash dirigent-*-x86_64-windows.zip).Hash   # compare with its line in SHA256SUMS

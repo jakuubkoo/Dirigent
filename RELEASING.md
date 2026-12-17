@@ -20,8 +20,9 @@ Versions follow [semver](https://semver.org). There is one version for everythin
    changelog has that section. It then publishes a GitHub Release with
    `dirigent-X.Y.Z-x86_64-linux.tar.gz`, `SHA256SUMS`, and the changelog section as its notes.
    Alongside, it builds the Windows x86_64 zip (`dirigent.exe`, `dirigent-hook.exe` and the static musl
-   `wsl/dirigent-hook` for WSL sessions) and adds `dirigent-X.Y.Z-x86_64-windows.zip` and its `SHA256SUMS` line to
-   that release. A failed Windows build doesn't hold back the Linux release or apt. Actions → the run → "Re-run
+   `wsl/dirigent-hook` for WSL sessions) and an installer with the same files (Inno Setup,
+   `packaging/windows/dirigent.iss`). It adds `dirigent-X.Y.Z-x86_64-windows.zip`,
+   `dirigent-X.Y.Z-x86_64-windows-setup.exe` and their `SHA256SUMS` lines to that release. A failed Windows build doesn't hold back the Linux release or apt. Actions → the run → "Re-run
    failed jobs" adds the zip later (it builds the tag again, so a bug in the code needs the next patch release).
 
 The same run attaches `dirigent_X.Y.Z_amd64.deb` to the release. It then rebuilds the APT repository on GitHub
