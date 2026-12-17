@@ -188,9 +188,12 @@ pub fn parse(mode: &str, json: &str) -> Option<Kind> {
                     abs.to_str().map(str::to_owned)
                 });
             let title = v["prompt"].as_str().filter(|_| event == "UserPromptSubmit").and_then(notice::prompt_title);
+            // SessionEnd's `reason` rides in notification_type (`clear`, `resume`, `prompt_input_exit`, `other`, …).
+            let notification_type =
+                s(&v["notification_type"]).or_else(|| (event == "SessionEnd").then(|| s(&v["reason"])).flatten());
             Some(Kind::Hook {
                 event,
-                notification_type: s(&v["notification_type"]),
+                notification_type,
                 session_id: s(&v["session_id"]),
                 cwd: s(&v["cwd"]),
                 message,
@@ -359,6 +362,8 @@ mod tests {
             assert_eq!(cwd.as_deref(), Some("/home/user/project"));
             assert_eq!(session_id.as_deref(), Some("00000000-0000-4000-8000-000000000003"));
         }
+        let Some(Kind::Hook { notification_type, .. }) = parse("hook", &fixture("hook_SessionEnd")) else { panic!() };
+        assert_eq!(notification_type.as_deref(), Some("other"), "SessionEnd's reason");
     }
 
     fn v(s: &[&str]) -> Vec<String> {

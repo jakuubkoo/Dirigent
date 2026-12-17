@@ -76,6 +76,8 @@ pub struct Agent {
     pub title: Option<Auto>,
     /// UserPromptSubmit count: an interrupt check started before a newer prompt must not end that one.
     pub prompts: u64,
+    /// Bumped when a started claude exits for good (SessionEnd, not `/clear` or `/resume`): the tab offers to resume it.
+    pub exits: u64,
 }
 
 fn now_secs() -> i64 {
@@ -173,7 +175,10 @@ impl Board {
                     ("SessionEnd", _) => {
                         // The session stays resumable: keep its id and the claude args.
                         let failed = (!agent.started).then_some(session_id).flatten();
+                        // `/clear` and `/resume` end one session and start the next at once: claude still runs.
+                        let exited = agent.started && !matches!(notification_type.as_deref(), Some("clear" | "resume"));
                         *agent = Agent {
+                            exits: agent.exits + exited as u64,
                             session_id: agent.session_id.take(),
                             args: agent.args.take(),
                             title: agent.title.take(),
@@ -252,6 +257,7 @@ impl Board {
                 args: a.args.take(),
                 title: a.title.take(),
                 last_activity: a.last_activity,
+                exits: a.exits,
                 ..Agent::default()
             };
         }
@@ -1068,12 +1074,15 @@ mod tests {
         b.apply(hook_id(1, "SessionEnd", Some("clear"), "old"));
         b.apply(hook_id(1, "SessionStart", None, "new"));
         assert_eq!(b.get(1).session_id.as_deref(), Some("new"));
-        b.apply(hook_id(1, "SessionEnd", None, "new"));
+        assert_eq!(b.get(1).exits, 0, "/clear is no exit");
+        b.apply(hook_id(1, "SessionEnd", Some("prompt_input_exit"), "new"));
         assert_eq!(b.get(1).resume_failed, None);
+        assert_eq!(b.get(1).exits, 1);
         // `claude --resume gone`: shim argv, then SessionEnd without SessionStart.
         b.apply(argv(&["--resume", "gone"]));
         assert!(b.apply(hook_id(1, "SessionEnd", None, "gone")));
         assert_eq!(b.get(1).resume_failed.as_deref(), Some("gone"));
+        assert_eq!(b.get(1).exits, 1, "a failed resume never ran");
         assert_eq!(b.get(1).args.as_deref(), Some(&["--resume".to_string(), "gone".to_string()][..]));
         b.forget_session(1);
         assert_eq!((b.get(1).session_id, b.get(1).resume_failed), (None, None));

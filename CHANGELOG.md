@@ -6,9 +6,16 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- When Claude Code exits in a session (Ctrl+C, `/exit`), the terminal offers to resume it: Enter types the resume
+  command, Esc or typing anything else dismisses the offer.
+
 ### Fixed
 
 - Windows: dead keys, AltGr characters and IME input work in the terminal (typing `ˇ` then `d` gave `ˇd`, not `ď`).
+- Typing or pasting into the shell while the resume offer is shown dismisses it, so a later Enter can't type the
+  resume command after your own line.
 
 ## [0.4.0] - 2026-12-01
 
