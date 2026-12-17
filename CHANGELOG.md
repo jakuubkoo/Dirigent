@@ -12,6 +12,9 @@ All notable changes to Dirigent are recorded here. The format follows
   or `scripts/install.sh`): it downloads the tarball, checks its hash, runs its `install.sh --prebuilt` and restarts.
   The apt package still updates with apt.
 - Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.
+- Review comments in the diff: hover a line and click "+" to comment on it, then "Send N comments to Claude" in
+  the diff's header pastes them all into the session's Claude as one prompt (file, line, quoted code, comment) for
+  you to send. Comments follow their line when the diff changes, and they're kept across restarts until sent.
 
 ### Changed
 

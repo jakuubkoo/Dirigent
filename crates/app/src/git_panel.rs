@@ -1025,6 +1025,73 @@ impl HunkActions {
     }
 }
 
+/// Review comments in the diff list: a "+" on the hovered line, a line's comment at its end (click to edit).
+#[derive(Clone)]
+struct Commenter {
+    /// (old side, line number) → comment text, for this file's anchored comments.
+    marks: Arc<HashMap<(bool, u32), String>>,
+    root: PathBuf,
+    path: String,
+    ws: WeakEntity<Workspace>,
+}
+
+impl Commenter {
+    fn wrap(&self, row: gpui::Div, l: Option<&DLine>, ix: usize, lh: gpui::Pixels) -> gpui::Div {
+        let t = theme::get();
+        let Some((l, key)) = l.and_then(|l| Some((l, crate::review::key(l.kind, l.old, l.new)?))) else {
+            return row;
+        };
+        let open = {
+            let (ws, root, path, quote) = (self.ws.clone(), self.root.clone(), self.path.clone(), l.text.to_string());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                let _ =
+                    ws.update(cx, |w, cx| w.open_comment(root.clone(), path.clone(), key, quote.clone(), window, cx));
+            }
+        };
+        let mark = self.marks.get(&key).map(|text| {
+            div()
+                .id(("review-mark", ix))
+                .flex_none()
+                .max_w(z(360.))
+                .ml(z(space::SM))
+                .px(z(space::SM))
+                .flex()
+                .items_center()
+                .gap(z(space::XS))
+                .rounded(z(radius::SM))
+                .bg(t.bg.elevated)
+                .border_1()
+                .border_color(t.accent)
+                .text_color(t.text.primary)
+                .font_family(theme::UI_FONT)
+                .cursor_pointer()
+                .child(ui::icon(icon::COMMENT, 11., t.accent))
+                .child(div().min_w_0().truncate().child(text.clone()))
+                .tooltip(tip(format!("{text}\n\nClick to edit (empty deletes it)")))
+                .on_click(open.clone())
+        });
+        row.relative().group("diff-row").children(mark).child(
+            div()
+                .id(("review-add", ix))
+                .absolute()
+                .left(z(2.))
+                .top_0()
+                .size(lh)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(z(radius::SM))
+                .bg(t.accent)
+                .opacity(0.)
+                .group_hover("diff-row", |s| s.opacity(1.))
+                .cursor_pointer()
+                .child(ui::icon(icon::PLUS, 11., t.text.on_accent))
+                .tooltip(tip("Comment on this line"))
+                .on_click(open),
+        )
+    }
+}
+
 /// Below this many terminal columns in the main area, split falls back to unified (each side needs ~50 columns
 /// of code plus its gutter).
 pub const MIN_SPLIT_COLS: u16 = 120;
@@ -1054,6 +1121,9 @@ pub struct DiffView {
     line_height: gpui::Pixels,
     /// One px under the terminal's font size (Settings → Terminal).
     font_size: gpui::Pixels,
+    /// The repo's review comments (pushed by the workspace) and why Send is off.
+    comments: Arc<Vec<crate::review::Comment>>,
+    send_blocked: Option<&'static str>,
 }
 
 impl DiffView {
@@ -1083,6 +1153,20 @@ impl DiffView {
             workspace,
             line_height: m.line_height,
             font_size: m.font_size - z(1.),
+            comments: Default::default(),
+            send_blocked: None,
+        }
+    }
+
+    pub fn set_comments(
+        &mut self,
+        comments: Arc<Vec<crate::review::Comment>>,
+        blocked: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if *comments != *self.comments || blocked != self.send_blocked {
+            (self.comments, self.send_blocked) = (comments, blocked);
+            cx.notify();
         }
     }
 
@@ -1268,6 +1352,29 @@ impl DiffView {
                         let _ = ws2.update(cx, |w, cx| w.confirm_discard(r2.clone(), job, window, cx));
                     }),
             )
+            .when(!self.comments.is_empty(), |d| {
+                let n = self.comments.len();
+                let blocked = self.send_blocked;
+                let (ws, root) = (self.workspace.clone(), self.root.clone());
+                d.child(
+                    small("diff-send")
+                        .bg(t.accent)
+                        .text_color(t.text.on_accent)
+                        .hover(|s| s.bg(t.accent).text_color(t.text.on_accent).opacity(0.85))
+                        .when(blocked.is_some(), |d| d.opacity(0.5).cursor_not_allowed())
+                        .child(ui::icon(icon::COMMENT, 12., t.text.on_accent))
+                        .child(format!("Send {n} comment{} to Claude", if n == 1 { "" } else { "s" }))
+                        .tooltip(tip(blocked.unwrap_or(
+                            "Pastes every comment in this repo into this session's Claude as one prompt; you press \
+                             Enter",
+                        )))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            if blocked.is_none() {
+                                let _ = ws.update(cx, |w, cx| w.send_comments(root.clone(), window, cx));
+                            }
+                        }),
+                )
+            })
             .child(
                 small("diff-view")
                     .child(view.join(" · "))
@@ -1289,6 +1396,50 @@ impl DiffView {
                         let _ = ws4.update(cx, |w, cx| w.close_overlay(window, cx));
                     }),
             )
+    }
+
+    /// This file's comments whose line is gone from the diff: listed under the header (still sent), × deletes.
+    fn outdated_strip(&self) -> Option<gpui::Div> {
+        let t = theme::get();
+        let gone: Vec<_> = self.comments.iter().filter(|c| c.path == self.file.path && c.outdated).cloned().collect();
+        if gone.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(z(space::XXS))
+                .px(z(space::LG))
+                .py(z(space::SM))
+                .border_b_1()
+                .border_color(t.border.subtle)
+                .text_size(z(text_size::XS))
+                .text_color(t.text.muted)
+                .child("Comments on lines no longer in the diff (still sent):")
+                .children(gone.into_iter().enumerate().map(|(i, c)| {
+                    let ws = self.workspace.clone();
+                    let label = format!("L{} · {}", c.line, c.text);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(z(space::SM))
+                        .child(ui::icon(icon::COMMENT, 11., t.text.dim))
+                        .child(div().flex_1().min_w_0().truncate().text_color(t.text.primary).child(label))
+                        .child(
+                            div()
+                                .id(("review-gone", i))
+                                .flex_none()
+                                .cursor_pointer()
+                                .child(ui::icon(icon::CLOSE, 11., t.text.dim))
+                                .tooltip(tip("Delete this comment"))
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    let _ = ws.update(cx, |w, cx| w.delete_comment(c.clone(), cx));
+                                }),
+                        )
+                })),
+        )
     }
 
     /// What the view menu shows: (split shown, too narrow for split, style, structural shown, why structural is
@@ -1636,6 +1787,18 @@ impl Render for DiffView {
                     ws: self.workspace.clone(),
                 };
                 let g = Geom { lh: self.line_height, old: digits(l.max_old), new: digits(l.max_new) };
+                let marks = self
+                    .comments
+                    .iter()
+                    .filter(|c| c.path == self.file.path && !c.outdated)
+                    .map(|c| ((c.old, c.line), c.text.clone()))
+                    .collect();
+                let commenter = Commenter {
+                    marks: Arc::new(marks),
+                    root: self.root.clone(),
+                    path: self.file.path.clone(),
+                    ws: self.workspace.clone(),
+                };
                 let rows = if split { l.split.len() } else { l.lines.len() };
                 let count = rows + l.truncated as usize;
                 let list = uniform_list("diff-lines", count, move |range, _, _| {
@@ -1649,13 +1812,16 @@ impl Render for DiffView {
                                     .child("… diff truncated (too large to show)");
                             }
                             let (row, line) = if split {
-                                let line = match l.split[ix] {
-                                    SplitRow::Full(i) => Some(i),
-                                    _ => None,
+                                let (line, side) = match l.split[ix] {
+                                    SplitRow::Full(i) => (Some(i), None),
+                                    // ponytail: a split row comments its new side (old only when there is none).
+                                    SplitRow::Pair(a, b) => (None, b.or(a)),
                                 };
-                                (split_row(&l, l.split[ix], g, style), line)
+                                let side = side.map(|i| &l.lines[i as usize]);
+                                (commenter.wrap(split_row(&l, l.split[ix], g, style), side, ix, g.lh), line)
                             } else {
-                                (unified_row(&l.lines[ix], g, structural), Some(ix as u32))
+                                let dl = &l.lines[ix];
+                                (commenter.wrap(unified_row(dl, g, structural), Some(dl), ix, g.lh), Some(ix as u32))
                             };
                             match line.and_then(|i| Some((i, l.lines[i as usize].span?))) {
                                 Some((i, span)) => row.child(actions.buttons(i, span)),
@@ -1697,6 +1863,7 @@ impl Render for DiffView {
                 }
             })
             .child(header)
+            .children(self.outdated_strip())
             .child(body)
     }
 }
