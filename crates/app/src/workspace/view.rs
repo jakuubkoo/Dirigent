@@ -1392,37 +1392,8 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
-            Some(Modal::Comment { path, old, line, quote, edit, .. }) => Some(
-                scrim()
-                    .child(
-                        card()
-                            .w(z(600.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                                "Comment on {path}:{line}{}",
-                                if *old { " (removed line)" } else { "" }
-                            )))
-                            .child(
-                                div()
-                                    .px(z(space::SM))
-                                    .py(z(space::XS))
-                                    .rounded(z(radius::SM))
-                                    .bg(t.bg.input)
-                                    .font_family(crate::theme::MONO_FONT)
-                                    .text_size(z(text_size::SM))
-                                    .text_color(t.text.muted)
-                                    .truncate()
-                                    .child(quote.trim().to_string()),
-                            )
-                            .child(text_field(edit))
-                            .child(
-                                div()
-                                    .text_size(z(text_size::XS))
-                                    .text_color(t.text.dim)
-                                    .child("Enter to save · empty deletes it · Esc to cancel. The diff's Send passes every comment to Claude at once."),
-                            ),
-                    )
-                    .into_any_element(),
-            ),
+            // Drawn in the diff, under its line (`git_panel::Draft`).
+            Some(Modal::Comment { .. }) => None,
             Some(Modal::ProjectDefaults(d)) => {
                 let words = hook::split_words(&d.flags.text);
                 let kept = hook::resume_args(&words);

@@ -30,6 +30,16 @@ pub enum SplitStyle {
     Clean,
 }
 
+/// How a review comment shows in the diff: Card = a box under its line (title, actions, text); Row = one compact
+/// row under its line.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CommentStyle {
+    #[default]
+    Card,
+    Row,
+}
+
 /// What finds the changes in a diff: Auto = the structural (syntax tree) diff when the file allows it, else the
 /// word diff; Word = always the word diff. Old state files said "auto".
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,6 +135,7 @@ pub struct Settings {
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
     pub diff_engine: DiffEngine,
+    pub comment_style: CommentStyle,
     pub layout: Layout,
     /// Fetch every watched repo in the background every N minutes; 0 = never (the default: no timers unless asked).
     pub fetch_minutes: u32,
@@ -178,6 +189,7 @@ impl Default for Settings {
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
             diff_engine: DiffEngine::Auto,
+            comment_style: CommentStyle::Card,
             layout: Layout::default(),
             fetch_minutes: 0,
             hosts: Vec::new(),
@@ -193,7 +205,7 @@ const KEYS: &[(&str, &[&str])] = &[
     ("general", &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates"]),
     ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal"]),
     ("notifications", &["needs_you", "done", "sound"]),
-    ("diff", &["mode", "split_style", "engine"]),
+    ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
     ("git", &["fetch_minutes", "hosts"]),
     ("appearance", &["theme", "custom_title_bar"]),
@@ -223,7 +235,12 @@ impl Settings {
                     "done": s.notifications.done,
                     "sound": s.notifications.sound,
                 },
-                "diff": { "mode": s.diff_mode, "split_style": s.split_style, "engine": s.diff_engine },
+                "diff": {
+                    "mode": s.diff_mode,
+                    "split_style": s.split_style,
+                    "engine": s.diff_engine,
+                    "comments": s.comment_style,
+                },
                 "layout": {
                     "sessions": s.layout.sessions,
                     "files": s.layout.files,
@@ -323,6 +340,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         diff_mode: g.get("diff", "mode", d.diff_mode, "\"unified\" or \"split\"", |_| true),
         split_style: g.get("diff", "split_style", d.split_style, "\"classic\" or \"clean\"", |_| true),
         diff_engine: g.get("diff", "engine", d.diff_engine, "\"structural\" or \"word\"", |_| true),
+        comment_style: g.get("diff", "comments", d.comment_style, "\"card\" or \"row\"", |_| true),
         layout: {
             let dl = d.layout;
             let mut dock = |key, def: Dock| g.get("layout", key, def, "\"left\" or \"right\"", |_| true);
@@ -659,6 +677,7 @@ mod tests {
             diff_mode: DiffMode::Split,
             split_style: SplitStyle::Classic,
             diff_engine: DiffEngine::Word,
+            comment_style: CommentStyle::Row,
             layout: Layout {
                 sessions: Dock::Right,
                 files: Dock::Left,

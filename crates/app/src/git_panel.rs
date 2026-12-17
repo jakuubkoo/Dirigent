@@ -1025,58 +1025,40 @@ impl HunkActions {
     }
 }
 
-/// Review comments in the diff list: a "+" on the hovered line, a line's comment at its end (click to edit).
+/// Review comments in the diff list: a "+" on the hovered line, and under a line its comment (or the field for
+/// the one being written), like a code review on a forge.
 #[derive(Clone)]
 struct Commenter {
-    /// (old side, line number) → comment text, for this file's anchored comments.
-    marks: Arc<HashMap<(bool, u32), String>>,
     root: PathBuf,
     path: String,
     ws: WeakEntity<Workspace>,
+    /// Spaces that put a comment row's text under the code (the line number gutter).
+    indent: gpui::SharedString,
+    lh: gpui::Pixels,
+    draft: Option<crate::line_edit::LineEdit>,
 }
 
 impl Commenter {
-    fn wrap(&self, row: gpui::Div, l: Option<&DLine>, ix: usize, lh: gpui::Pixels) -> gpui::Div {
+    fn open(&self, key: (bool, u32), quote: String) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static {
+        let (ws, root, path) = (self.ws.clone(), self.root.clone(), self.path.clone());
+        move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = ws.update(cx, |w, cx| w.open_comment(root.clone(), path.clone(), key, quote.clone(), window, cx));
+        }
+    }
+
+    fn wrap(&self, row: gpui::Div, l: Option<&DLine>, ix: usize) -> gpui::Div {
         let t = theme::get();
         let Some((l, key)) = l.and_then(|l| Some((l, crate::review::key(l.kind, l.old, l.new)?))) else {
             return row;
         };
-        let open = {
-            let (ws, root, path, quote) = (self.ws.clone(), self.root.clone(), self.path.clone(), l.text.to_string());
-            move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
-                let _ =
-                    ws.update(cx, |w, cx| w.open_comment(root.clone(), path.clone(), key, quote.clone(), window, cx));
-            }
-        };
-        let mark = self.marks.get(&key).map(|text| {
-            div()
-                .id(("review-mark", ix))
-                .flex_none()
-                .max_w(z(360.))
-                .ml(z(space::SM))
-                .px(z(space::SM))
-                .flex()
-                .items_center()
-                .gap(z(space::XS))
-                .rounded(z(radius::SM))
-                .bg(t.bg.elevated)
-                .border_1()
-                .border_color(t.accent)
-                .text_color(t.text.primary)
-                .font_family(theme::UI_FONT)
-                .cursor_pointer()
-                .child(ui::icon(icon::COMMENT, 11., t.accent))
-                .child(div().min_w_0().truncate().child(text.clone()))
-                .tooltip(tip(format!("{text}\n\nClick to edit (empty deletes it)")))
-                .on_click(open.clone())
-        });
-        row.relative().group("diff-row").children(mark).child(
+        row.relative().group("diff-row").child(
             div()
                 .id(("review-add", ix))
                 .absolute()
                 .left(z(2.))
                 .top_0()
-                .size(lh)
+                .size(self.lh)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1087,8 +1069,209 @@ impl Commenter {
                 .cursor_pointer()
                 .child(ui::icon(icon::PLUS, 11., t.text.on_accent))
                 .tooltip(tip("Comment on this line"))
-                .on_click(open),
+                .on_click(self.open(key, l.text.to_string())),
         )
+    }
+
+    /// The row under a commented line: the comment with Edit / Delete, or the field being typed in.
+    fn extra(&self, extra: &Extra, ix: usize) -> gpui::Div {
+        let t = theme::get();
+        let row = div()
+            .h(self.lh)
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(z(space::SM))
+            .pr(z(space::LG))
+            .bg(t.bg.elevated)
+            .border_l_2()
+            .border_color(t.accent)
+            .child(div().flex_none().child(self.indent.clone()));
+        let action = |id: &'static str, label: &'static str| {
+            div()
+                .id((id, ix))
+                .flex_none()
+                .px(z(space::SM))
+                .rounded(z(radius::SM))
+                .font_family(theme::UI_FONT)
+                .text_size(z(text_size::XS))
+                .text_color(t.text.muted)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg.hover).text_color(t.text.primary))
+                .child(label)
+        };
+        match (extra, &self.draft) {
+            (Extra::Draft, Some(edit)) => row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .px(z(space::SM))
+                        .bg(t.bg.input)
+                        .font_family(theme::UI_FONT)
+                        .child(ui::line_text(edit, true, "Comment on this line…")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::UI_FONT)
+                        .text_size(z(text_size::XS))
+                        .text_color(t.text.dim)
+                        .child("Enter saves · empty deletes · Esc cancels"),
+                ),
+            (Extra::Comment(c), _) => {
+                let (ws, gone) = (self.ws.clone(), c.clone());
+                row.child(ui::icon(icon::COMMENT, 12., t.accent))
+                    .child(
+                        div()
+                            .id(("review-text", ix))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::UI_FONT)
+                            .text_color(t.text.primary)
+                            .cursor_pointer()
+                            .child(c.text.clone())
+                            .tooltip(tip(format!("{}\n\nClick to edit", c.text)))
+                            .on_click(self.open((c.old, c.line), c.quote.clone())),
+                    )
+                    .child(action("review-edit", "Edit").on_click(self.open((c.old, c.line), c.quote.clone())))
+                    .child(action("review-delete", "Delete").on_click(move |_: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let _ = ws.update(cx, |w, cx| w.delete_comment(gone.clone(), cx));
+                    }))
+            }
+            (Extra::Draft, None) => row,
+            (card, _) => self.card_slice(card, ix),
+        }
+    }
+
+    /// One line-high slice of a card under its line: its slices draw one padded box (Orca-like), with a line of
+    /// space above and below it.
+    fn card_slice(&self, part: &Extra, ix: usize) -> gpui::Div {
+        let t = theme::get();
+        let row = div().h(self.lh).w_full().flex().child(div().flex_none().child(self.indent.clone()));
+        if matches!(part, Extra::Gap) {
+            return row;
+        }
+        let (first, last) = (matches!(part, Extra::Top), matches!(part, Extra::Bottom));
+        let slice = div()
+            .flex_1()
+            .min_w_0()
+            .max_w(z(640.))
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(z(space::SM))
+            .px(z(space::XL))
+            .bg(t.bg.elevated)
+            .border_color(t.border.subtle)
+            .border_l_1()
+            .border_r_1()
+            .when(first, |d| d.border_t_1().rounded_t(z(radius::LG)))
+            .when(last, |d| d.border_b_1().rounded_b(z(radius::LG)))
+            .font_family(theme::UI_FONT)
+            .text_size(z(text_size::MD))
+            .text_color(t.text.primary);
+        let icon_button = |id: &'static str, path: &'static str, hint: &'static str| {
+            div()
+                .id((id, ix))
+                .flex_none()
+                .px(z(space::SM))
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg.hover))
+                .child(ui::icon(path, 13., t.text.muted))
+                .tooltip(tip(hint))
+        };
+        let slice = match part {
+            Extra::Head((old, line), c) => {
+                let side = if *old { " (removed)" } else { "" };
+                let title = match c {
+                    Some(_) => format!("Note line {line}{side}"),
+                    None => format!("Comment on line {line}{side}"),
+                };
+                let slice = slice
+                    .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(title));
+                match c {
+                    Some(c) => {
+                        let (ws, gone) = (self.ws.clone(), c.clone());
+                        slice.child(
+                            div()
+                                .flex_none()
+                                .h_full()
+                                .flex()
+                                .rounded(z(radius::MD))
+                                .border_1()
+                                .border_color(t.border.subtle)
+                                .overflow_hidden()
+                                .child(
+                                    icon_button("review-edit", icon::EDIT, "Edit")
+                                        .on_click(self.open((c.old, c.line), c.quote.clone())),
+                                )
+                                .child(div().w(z(1.)).h_full().bg(t.border.subtle))
+                                .child(icon_button("review-delete", icon::TRASH, "Delete").on_click(
+                                    move |_: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = ws.update(cx, |w, cx| w.delete_comment(gone.clone(), cx));
+                                    },
+                                )),
+                        )
+                    }
+                    None => slice.child(
+                        div()
+                            .flex_none()
+                            .text_size(z(text_size::XS))
+                            .text_color(t.text.dim)
+                            .child("Enter saves · empty deletes · Esc cancels"),
+                    ),
+                }
+            }
+            Extra::Text(c) => slice.child(
+                div()
+                    .id(("review-text", ix))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .cursor_pointer()
+                    .child(c.text.clone())
+                    .tooltip(tip(format!("{}\n\nClick to edit", c.text)))
+                    .on_click(self.open((c.old, c.line), c.quote.clone())),
+            ),
+            Extra::Field => slice.children(self.draft.as_ref().map(|edit| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .px(z(space::SM))
+                    .rounded(z(radius::MD))
+                    .bg(t.bg.input)
+                    .border_1()
+                    .border_color(t.accent)
+                    .child(ui::line_text(edit, true, "Comment on this line…"))
+            })),
+            _ => slice,
+        };
+        row.child(slice)
+    }
+}
+
+/// The commentable line of a diff row (split: its new side, the old one when there is none).
+fn side_line(l: &Layout, split: bool, ix: usize) -> Option<&DLine> {
+    if !split {
+        return l.lines.get(ix);
+    }
+    match l.split[ix] {
+        SplitRow::Full(_) => None,
+        // ponytail: a split row comments its new side (old only when there is none).
+        SplitRow::Pair(a, b) => b.or(a).map(|i| &l.lines[i as usize]),
     }
 }
 
@@ -1124,6 +1307,34 @@ pub struct DiffView {
     /// The repo's review comments (pushed by the workspace) and why Send is off.
     comments: Arc<Vec<crate::review::Comment>>,
     send_blocked: Option<&'static str>,
+    /// The comment being written (the workspace owns it and its keys).
+    draft: Option<Draft>,
+    comment_style: crate::settings::CommentStyle,
+    /// The diff rows a comment row follows, ascending (this render's list), for scroll positions.
+    extra_after: Arc<Vec<usize>>,
+}
+
+/// A comment being written, drawn as a field under its line.
+pub struct Draft {
+    pub path: String,
+    pub key: (bool, u32),
+    pub edit: crate::line_edit::LineEdit,
+}
+
+/// A list row under a diff line: its comment or the field for the one being written, as one compact row or as
+/// the slices of a card (the list's rows all have the line height, so a card is several of them).
+enum Extra {
+    Comment(crate::review::Comment),
+    Draft,
+    /// Card: the space around it, its top and bottom padding, the space between title and text.
+    Gap,
+    Top,
+    Blank,
+    Bottom,
+    /// Card: title and actions; the line and its comment (None: the one being written, with the keys hint).
+    Head((bool, u32), Option<crate::review::Comment>),
+    Text(crate::review::Comment),
+    Field,
 }
 
 impl DiffView {
@@ -1155,6 +1366,9 @@ impl DiffView {
             font_size: m.font_size - z(1.),
             comments: Default::default(),
             send_blocked: None,
+            draft: None,
+            comment_style: Default::default(),
+            extra_after: Default::default(),
         }
     }
 
@@ -1162,12 +1376,26 @@ impl DiffView {
         &mut self,
         comments: Arc<Vec<crate::review::Comment>>,
         blocked: Option<&'static str>,
+        draft: Option<Draft>,
+        style: crate::settings::CommentStyle,
         cx: &mut Context<Self>,
     ) {
-        if *comments != *self.comments || blocked != self.send_blocked {
-            (self.comments, self.send_blocked) = (comments, blocked);
+        let draft = draft.filter(|d| d.path == self.file.path);
+        let changed = *comments != *self.comments || blocked != self.send_blocked || style != self.comment_style;
+        if changed || draft.is_some() || self.draft.is_some() {
+            (self.comments, self.send_blocked, self.draft, self.comment_style) = (comments, blocked, draft, style);
             cx.notify();
         }
+    }
+
+    /// A list item → its diff row (a comment row counts as the line above it).
+    fn item_row(&self, ix: usize) -> usize {
+        ix - self.extra_after.iter().enumerate().filter(|&(k, &r)| r + 1 + k < ix).count()
+    }
+
+    /// A diff row → its list item (comment rows above push it down).
+    fn row_item(&self, row: usize) -> usize {
+        row + self.extra_after.iter().filter(|&&r| r < row).count()
     }
 
     pub fn set_metrics(&mut self, m: &crate::terminal_element::Metrics, cx: &mut Context<Self>) {
@@ -1234,13 +1462,13 @@ impl DiffView {
     /// The unified line at the top of the view (rows differ between split layouts).
     fn top_line(&self) -> Option<usize> {
         let l = self.shown()?;
-        let top = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
+        let top = self.item_row(self.scroll.0.borrow().base_handle.logical_scroll_top().0);
         Some(if self.split() { split_to_line(l, top) } else { top })
     }
 
     fn restore_top(&self, line: Option<usize>) {
         if let (Some(line), Some(l), true) = (line, self.shown(), self.split()) {
-            self.scroll.scroll_to_item_strict(line_to_split(l, line), gpui::ScrollStrategy::Top);
+            self.scroll.scroll_to_item_strict(self.row_item(line_to_split(l, line)), gpui::ScrollStrategy::Top);
         }
     }
 
@@ -1271,9 +1499,9 @@ impl DiffView {
         if was_split != self.split()
             && let Some(l) = &self.layout
         {
-            let top = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
+            let top = self.item_row(self.scroll.0.borrow().base_handle.logical_scroll_top().0);
             let row = if was_split { split_to_line(l, top) } else { line_to_split(l, top) };
-            self.scroll.scroll_to_item_strict(row, gpui::ScrollStrategy::Top);
+            self.scroll.scroll_to_item_strict(self.row_item(row), gpui::ScrollStrategy::Top);
         }
         cx.notify();
     }
@@ -1787,23 +2015,56 @@ impl Render for DiffView {
                     ws: self.workspace.clone(),
                 };
                 let g = Geom { lh: self.line_height, old: digits(l.max_old), new: digits(l.max_new) };
-                let marks = self
-                    .comments
-                    .iter()
-                    .filter(|c| c.path == self.file.path && !c.outdated)
-                    .map(|c| ((c.old, c.line), c.text.clone()))
-                    .collect();
+                let rows = if split { l.split.len() } else { l.lines.len() };
+                // Rows under commented lines (and the one being written): (diff row above, what).
+                let here: Vec<_> = self.comments.iter().filter(|c| c.path == self.file.path && !c.outdated).collect();
+                let draft = self.draft.as_ref().map(|d| d.key);
+                let mut extras: Vec<(usize, Extra)> = Vec::new();
+                if !here.is_empty() || draft.is_some() {
+                    for ix in 0..rows {
+                        let Some(key) = side_line(&l, split, ix).and_then(|d| crate::review::key(d.kind, d.old, d.new))
+                        else {
+                            continue;
+                        };
+                        let card = self.comment_style == crate::settings::CommentStyle::Card;
+                        let c = here.iter().find(|c| (c.old, c.line) == key).map(|c| (*c).clone());
+                        let parts = match (draft == Some(key), c, card) {
+                            (true, _, false) => vec![Extra::Draft],
+                            (true, _, true) => {
+                                use Extra::*;
+                                vec![Gap, Top, Head(key, None), Blank, Field, Bottom, Gap]
+                            }
+                            (false, Some(c), false) => vec![Extra::Comment(c)],
+                            (false, Some(c), true) => {
+                                use Extra::*;
+                                vec![Gap, Top, Head(key, Some(c.clone())), Blank, Text(c), Bottom, Gap]
+                            }
+                            (false, None, _) => continue,
+                        };
+                        extras.extend(parts.into_iter().map(|p| (ix, p)));
+                    }
+                }
+                self.extra_after = Arc::new(extras.iter().map(|e| e.0).collect());
+                // The list item each extra row is (below its line, after the extras above it).
+                let at: Vec<usize> = extras.iter().enumerate().map(|(k, e)| e.0 + 1 + k).collect();
+                let gutter = if split { g.old.max(g.new) + 4 } else { g.old + g.new + 5 };
                 let commenter = Commenter {
-                    marks: Arc::new(marks),
                     root: self.root.clone(),
                     path: self.file.path.clone(),
                     ws: self.workspace.clone(),
+                    indent: " ".repeat(gutter).into(),
+                    lh: g.lh,
+                    draft: self.draft.as_ref().map(|d| d.edit.clone()),
                 };
-                let rows = if split { l.split.len() } else { l.lines.len() };
-                let count = rows + l.truncated as usize;
+                let count = rows + extras.len() + l.truncated as usize;
                 let list = uniform_list("diff-lines", count, move |range, _, _| {
                     range
                         .map(|ix| {
+                            let k = at.partition_point(|&p| p < ix);
+                            if at.get(k) == Some(&ix) {
+                                return commenter.extra(&extras[k].1, ix);
+                            }
+                            let ix = ix - k;
                             if ix >= rows {
                                 return div()
                                     .h(g.lh)
@@ -1812,16 +2073,17 @@ impl Render for DiffView {
                                     .child("… diff truncated (too large to show)");
                             }
                             let (row, line) = if split {
-                                let (line, side) = match l.split[ix] {
-                                    SplitRow::Full(i) => (Some(i), None),
-                                    // ponytail: a split row comments its new side (old only when there is none).
-                                    SplitRow::Pair(a, b) => (None, b.or(a)),
+                                let line = match l.split[ix] {
+                                    SplitRow::Full(i) => Some(i),
+                                    SplitRow::Pair(..) => None,
                                 };
-                                let side = side.map(|i| &l.lines[i as usize]);
-                                (commenter.wrap(split_row(&l, l.split[ix], g, style), side, ix, g.lh), line)
+                                (
+                                    commenter.wrap(split_row(&l, l.split[ix], g, style), side_line(&l, true, ix), ix),
+                                    line,
+                                )
                             } else {
                                 let dl = &l.lines[ix];
-                                (commenter.wrap(unified_row(dl, g, structural), Some(dl), ix, g.lh), Some(ix as u32))
+                                (commenter.wrap(unified_row(dl, g, structural), Some(dl), ix), Some(ix as u32))
                             };
                             match line.and_then(|i| Some((i, l.lines[i as usize].span?))) {
                                 Some((i, span)) => row.child(actions.buttons(i, span)),

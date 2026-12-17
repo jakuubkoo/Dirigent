@@ -17,6 +17,7 @@ use crate::theme::{self, MONO_FONT, radius, space, text_size, z};
 pub mod icon {
     pub const CHECK: &str = "icons/check.svg";
     pub const TRASH: &str = "icons/trash-2.svg";
+    pub const EDIT: &str = "icons/pencil.svg";
     pub const PULL_REQUEST: &str = "icons/git-pull-request.svg";
     pub const EXTERNAL: &str = "icons/external-link.svg";
     pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
