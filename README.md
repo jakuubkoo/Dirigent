@@ -128,8 +128,9 @@ signed yet: SmartScreen asks once (More info → Run anyway).
 
 At start and once a day Dirigent asks github.com for the newest release (its only request of its own to the
 internet; Settings → General → Check for updates turns it off). A newer version shows in the status bar. Installed
-with the Windows installer, a click installs it: Dirigent downloads the installer, checks it against the release's
-`SHA256SUMS`, closes and starts the new version. Otherwise the click opens the release page; apt updates as usual.
+with the Windows installer or into `~/.local` (a release tarball's `install.sh --prebuilt`, or `scripts/install.sh`),
+a click installs it: Dirigent downloads the installer or tarball, checks it against the release's `SHA256SUMS`,
+installs it, closes and starts the new version. Otherwise the click opens the release page; apt updates as usual.
 
 ```sh
 git pull && scripts/install.sh      # from source

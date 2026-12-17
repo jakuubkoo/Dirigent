@@ -6,6 +6,13 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Linux: the update in the status bar installs itself when Dirigent is installed in `~/.local` (a release tarball
+  or `scripts/install.sh`): it downloads the tarball, checks its hash, runs its `install.sh --prebuilt` and restarts.
+  The apt package still updates with apt.
+- Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.
+
 ### Changed
 
 - The Changes panel is easier to scan: inside WSL a refresh button in the top row replaces the orange note, "No PR
