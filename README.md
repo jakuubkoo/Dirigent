@@ -2,21 +2,29 @@
 
 A native desktop app for conducting many [Claude Code](https://claude.com/claude-code) sessions at once. Each
 session is a real terminal; Dirigent watches what the agents in them are doing, tells you which one needs you, shows
-what each agent changed in git, and lets you stage, commit or put an agent in its own git worktree, without leaving
-the window. Written in Rust on [gpui](https://github.com/zed-industries/zed) (GPU-rendered, no web view), built to
-stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (with WSL).
+what each agent changed in git, and lets you review, stage, commit or put an agent in its own git worktree, without
+leaving the window. Written in Rust on [gpui](https://github.com/zed-industries/zed) (GPU-rendered, no web view),
+built to stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (with WSL).
+
+**[Features](#features) · [Install](#install) · [Update](#update) · [Uninstall](#uninstall) · [Usage](#usage) ·
+[Shortcuts](#shortcuts) · [State](#state) · [License](#license)**
 
 ## Features
 
 - **Sessions:** a list grouped by project, agent states (working / needs you / done) with desktop notifications,
-  Claude usage limits, sessions restored and resumed after a restart.
+  Claude usage limits, sessions restored and resumed after a restart. Extra terminals per session (Ctrl+T) come back
+  after a restart too.
 - **Projects:** a fuzzy project picker, pinned projects, and per-project defaults (start claude automatically, its flags).
 - **Worktrees:** give a session its own branch and directory in one dialog; when you close it, keep it or remove it
   safely.
 - **Git:** changes and diffs (word-level, split, syntax-highlighted, structural with moved code), per-agent change
   tracking, staging per file or hunk, commits with an optional generated message.
+- **Review:** comment on diff lines (the comment sits under its line) and send them all to the session's Claude as
+  one prompt; **Review…** in the Changes panel starts a separate read-only Claude session that reviews the staged
+  changes, the agent's files or the whole branch.
 - **Files:** a file tree and an editor in the file preview (syntax colors, Ctrl+S saves; a file an agent changes
-  reloads, or asks when you have unsaved edits).
+  reloads, or asks when you have unsaved edits), with completion (Godot's language server for `.gd` files, words
+  from the file elsewhere) and search in files.
 - **Layout:** two docks around the terminal; Sessions, Files, Changes and Search go in either one (drag a tab to the
   other dock, or right click it). Settings → Layout sets docks and widths, and resets them.
 - **Settings:** a searchable page (Ctrl+,) over `settings.json`; hand edits of the file apply live.
@@ -24,9 +32,50 @@ stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (
 
 ## Install
 
-### With apt (Ubuntu 22.04+ / Debian 12+, amd64)
+| Platform | How | |
+|---|---|---|
+| Windows 11 | `dirigent-X.Y.Z-x86_64-windows-setup.exe` from [Releases](https://github.com/jakuubkoo/Dirigent/releases), run it | [details](#windows-11) |
+| Ubuntu 22.04+ / Debian 12+ (amd64) | the apt repository, then `sudo apt install dirigent` | [details](#linux-apt) |
+| Other Linux x86_64 (glibc 2.35+) | release tarball, `install.sh --prebuilt` | [details](#linux-release-tarball) |
+| Any Linux, from source | `scripts/install.sh` (needs Rust) | [details](#from-source) |
 
-Add the repository once:
+### Windows 11
+
+Download `dirigent-X.Y.Z-x86_64-windows-setup.exe` from [Releases](https://github.com/jakuubkoo/Dirigent/releases)
+and run it. It installs for your user only, without admin rights, into `%LOCALAPPDATA%\Programs\Dirigent`, and adds
+Dirigent to the Start menu and to Installed apps, where you can uninstall it. Your sessions and settings are kept.
+The installer isn't signed yet: SmartScreen asks once (More info → Run anyway).
+
+- **Shells:** new sessions start PowerShell 7 when installed (recommended: `winget install Microsoft.PowerShell`),
+  else Windows PowerShell; Settings → Terminal → Shell picks Command Prompt or Git Bash instead.
+- **State:** settings in `%APPDATA%\dirigent`, sessions, state and the log in `%LOCALAPPDATA%\dirigent`.
+- **WSL:** your WSL 2 distros show up in the New session picker. Install git and `claude` inside the distro: the
+  git panel runs git there (your Linux config, ssh and credentials). Windows can't watch files inside WSL, so the
+  panel refreshes after the agent's steps, at every prompt and on a click.
+- **Update:** installed with the setup, click the new version in the status bar (see [Update](#update)).
+
+<details>
+<summary>Without the installer: the zip</summary>
+
+Download `dirigent-X.Y.Z-x86_64-windows.zip` and `SHA256SUMS`, check the hash and unpack it anywhere, for example:
+
+```powershell
+(Get-FileHash dirigent-*-x86_64-windows.zip).Hash   # compare with its line in SHA256SUMS
+Expand-Archive dirigent-*-x86_64-windows.zip "$env:LOCALAPPDATA\Programs"
+```
+
+Run `dirigent.exe` from the unpacked folder; keep `dirigent-hook.exe` and the `wsl` folder next to it. Add the folder
+to your PATH for `dirigent C:\some\dir` from a terminal (it opens the session in the running window). The exe isn't
+signed yet: SmartScreen asks once (More info → Run anyway).
+
+- **Update:** quit Dirigent, unpack the new zip and point PATH at its folder; settings and sessions stay.
+- **Uninstall:** delete the folder (and the two state folders above to drop your settings and sessions).
+
+</details>
+
+### Linux (apt)
+
+Ubuntu 22.04+ / Debian 12+, amd64. Add the repository once:
 
 ```sh
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -35,6 +84,18 @@ gpg --show-keys /etc/apt/keyrings/dirigent.gpg   # the fingerprint must be A604D
 sudo curl -fsSLo /etc/apt/sources.list.d/dirigent.sources https://jakuubkoo.github.io/Dirigent/dirigent.sources
 sudo apt update && sudo apt install dirigent
 ```
+
+From then on, `sudo apt update && sudo apt upgrade` brings new releases. The package puts the app in
+`/usr/lib/dirigent/` (`/usr/bin/dirigent` links to it) with a launcher entry and icon. Each
+[release](https://github.com/jakuubkoo/Dirigent/releases) also has the `.deb` attached
+(`sudo apt install ./dirigent_X.Y.Z_amd64.deb`).
+
+Remove it with `sudo apt remove dirigent`. To drop the repository too, delete
+`/etc/apt/sources.list.d/dirigent.sources` and `/etc/apt/keyrings/dirigent.gpg`. Your sessions and settings stay in
+`~/.local/state/dirigent` and `~/.config/dirigent`.
+
+<details>
+<summary>The repository entry, by hand</summary>
 
 `dirigent.sources` is this deb822 entry (write it by hand if you prefer):
 
@@ -47,16 +108,10 @@ Architectures: amd64
 Signed-By: /etc/apt/keyrings/dirigent.gpg
 ```
 
-From then on, `sudo apt update && sudo apt upgrade` brings new releases. The package puts the app in
-`/usr/lib/dirigent/` (`/usr/bin/dirigent` links to it) with a launcher entry and icon. Each
-[release](https://github.com/jakuubkoo/Dirigent/releases) also has the `.deb` attached
-(`sudo apt install ./dirigent_X.Y.Z_amd64.deb`).
+</details>
 
-Remove it with `sudo apt remove dirigent`. To drop the repository too, delete
-`/etc/apt/sources.list.d/dirigent.sources` and `/etc/apt/keyrings/dirigent.gpg`. Your sessions and settings stay in
-`~/.local/state/dirigent` and `~/.config/dirigent`.
-
-#### Switching from a local install to apt
+<details>
+<summary>Switching from a local install to apt</summary>
 
 A local install (`scripts/install.sh` or a release tarball) lives in `~/.local`, and `~/.local/bin` usually comes
 before `/usr/bin` on PATH. A terminal's `dirigent` would then keep starting the old local copy, which apt never
@@ -68,9 +123,11 @@ scripts/uninstall.sh      # from your checkout or the unpacked tarball
 hash -r                   # make the shell forget the old path
 ```
 
-### From a release tarball (no Rust needed)
+</details>
 
-Download `dirigent-X.Y.Z-x86_64-linux.tar.gz` and `SHA256SUMS` from
+### Linux (release tarball)
+
+No Rust needed. Download `dirigent-X.Y.Z-x86_64-linux.tar.gz` and `SHA256SUMS` from
 [Releases](https://github.com/jakuubkoo/Dirigent/releases) (Linux x86_64, glibc 2.35+, e.g. Ubuntu 22.04 or newer):
 
 ```sh
@@ -95,34 +152,6 @@ scripts/install.sh
 
 This builds a release and installs `~/.local/bin/dirigent` (the binaries live in `~/.local/lib/dirigent/`) plus a
 launcher entry with its icon. `dirigent --version` shows the installed build.
-
-### Windows 11
-
-Download `dirigent-X.Y.Z-x86_64-windows-setup.exe` from [Releases](https://github.com/jakuubkoo/Dirigent/releases)
-and run it. It installs for your user only, without admin rights, into `%LOCALAPPDATA%\Programs\Dirigent`, and adds
-Dirigent to the Start menu and to Installed apps, where you can uninstall it. Your sessions and settings are kept.
-The installer isn't signed yet: SmartScreen asks once (More info → Run anyway).
-
-Or use the zip: download `dirigent-X.Y.Z-x86_64-windows.zip` and `SHA256SUMS`, check the hash and unpack it
-anywhere, for example:
-
-```powershell
-(Get-FileHash dirigent-*-x86_64-windows.zip).Hash   # compare with its line in SHA256SUMS
-Expand-Archive dirigent-*-x86_64-windows.zip "$env:LOCALAPPDATA\Programs"
-```
-
-Run `dirigent.exe` from the unpacked folder; keep `dirigent-hook.exe` and the `wsl` folder next to it. Add the folder
-to your PATH for `dirigent C:\some\dir` from a terminal (it opens the session in the running window). The exe isn't
-signed yet: SmartScreen asks once (More info → Run anyway).
-
-- **Shells:** new sessions start PowerShell 7 when installed (recommended: `winget install Microsoft.PowerShell`),
-  else Windows PowerShell; Settings → Terminal → Shell picks Command Prompt or Git Bash instead.
-- **State:** settings in `%APPDATA%\dirigent`, sessions, state and the log in `%LOCALAPPDATA%\dirigent`.
-- **WSL:** your WSL 2 distros show up in the New session picker. Install git and `claude` inside the distro: the
-  git panel runs git there (your Linux config, ssh and credentials). Windows can't watch files inside WSL, so the
-  panel refreshes after the agent's steps, at every prompt and on a click.
-- **Update:** quit Dirigent, unpack the new zip and point PATH at its folder; settings and sessions stay.
-  **Uninstall:** delete the folder (and the two state folders above to drop your settings and sessions).
 
 ## Update
 
