@@ -10,6 +10,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 - When Claude Code exits in a session (Ctrl+C, `/exit`), the terminal offers to resume it: Enter types the resume
   command, Esc or typing anything else dismisses the offer.
+- Project defaults keep `--advisor <model>`, `--system-prompt`, `--append-system-prompt` and `--ax-screen-reader`
+  when a session is resumed.
 
 ### Fixed
 

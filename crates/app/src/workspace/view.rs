@@ -1277,7 +1277,7 @@ impl Workspace {
                                 .child(label("Claude flags (e.g. --model opus --effort high). Only flags safe to replay are kept; permission bypasses never."))
                                 .child(defaults_field(setup::text_input(&d.flags, d.focus == 1, "--model opus"), 1, cx))
                                 .when(!dropped.is_empty(), |e| {
-                                    e.child(div().text_size(z(text_size::XS)).text_color(t.state.needs_you).child(format!("Will be dropped (not allowed): {}", dropped.join(" "))))
+                                    e.child(div().text_size(z(text_size::XS)).text_color(t.state.needs_you).child(format!("Will be dropped (not allowed, or missing its value): {}", dropped.join(" "))))
                                 })
                                 .child(label("Setup command for new worktrees (runs in the session before claude)"))
                                 .child(defaults_field(setup::text_input(&d.setup, d.focus == 2, "e.g. pnpm install"), 2, cx))

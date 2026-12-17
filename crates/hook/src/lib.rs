@@ -229,9 +229,10 @@ enum Arity {
     Many,
 }
 
-/// The only flags replayed on resume: verified in `claude --help` (2.1.318) to be valid in an interactive session
-/// and safe to repeat. Everything else is dropped — print-mode flags, session-starting flags, permission grants
-/// and bypasses, flags that disable our hooks (--bare, --safe-mode), and any flag Claude adds in the future.
+/// The only flags replayed on resume: verified in `claude --help` (2.1.318, rechecked on 2.1.351) to be valid in an
+/// interactive session and safe to repeat. Everything else is dropped — print-mode flags, session-starting flags,
+/// permission grants and bypasses, flags that disable our hooks (--bare, --safe-mode), and any flag Claude adds in
+/// the future.
 const RESUME_ALLOWLIST: &[(&str, Arity)] = &[
     ("--model", Arity::One),
     ("-n", Arity::One),
@@ -254,6 +255,10 @@ const RESUME_ALLOWLIST: &[(&str, Arity)] = &[
     ("--no-chrome", Arity::Flag),
     ("--disable-slash-commands", Arity::Flag),
     ("--brief", Arity::Flag),
+    ("--advisor", Arity::One), // hidden from --help (2.1.351): `--advisor <model>`
+    ("--system-prompt", Arity::One),
+    ("--append-system-prompt", Arity::One),
+    ("--ax-screen-reader", Arity::Flag),
 ];
 
 /// The flags to repeat after `claude --resume <id>`: only allowlisted ones (with their values), never a
@@ -374,6 +379,7 @@ mod tests {
     fn resume_flag_filtering() {
         // The prompt goes, the model stays.
         assert_eq!(resume_args(&v(&["--model", "haiku", "fix it"])), v(&["--model", "haiku"]));
+        assert_eq!(resume_args(&v(&["--advisor", "opus", "-p"])), v(&["--advisor", "opus"]));
         // A value that looks like a prompt after a value flag is that flag's value.
         assert_eq!(
             resume_args(&v(&["-n", "my session", "--effort", "high"])),
