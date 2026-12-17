@@ -499,6 +499,24 @@ pub fn toggle(id: &'static str, label: &'static str, on: bool, hint: &'static st
         .tooltip(tip(hint))
 }
 
+/// A dialog button: `primary` is filled with the accent (the dialog's main action, what Enter does). The caller adds
+/// `on_click`; a disabled one shows the not-allowed cursor and should get no handler.
+pub fn button(id: &'static str, label: &'static str, primary: bool, enabled: bool) -> Stateful<Div> {
+    let t = theme::get();
+    div()
+        .id(id)
+        .flex_none()
+        .px(z(space::MD))
+        .py(z(space::XS))
+        .rounded(z(radius::MD))
+        .text_size(z(text_size::SM))
+        .when(primary && enabled, |d| d.bg(t.accent).text_color(t.text.on_accent))
+        .when(!primary || !enabled, |d| d.border_1().border_color(t.border.strong).text_color(t.text.primary))
+        .when(!enabled, |d| d.text_color(t.text.faint).cursor_not_allowed())
+        .when(enabled, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)))
+        .child(label)
+}
+
 /// A checkbox's box (12 px; filled with the accent when on).
 pub fn check_box(on: bool) -> Div {
     let t = theme::get();

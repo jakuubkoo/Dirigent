@@ -823,11 +823,37 @@ impl Workspace {
             .child(search)
             .child(div().flex_1().min_h_0().flex().flex_col().child(list).children(empty))
             .children(p.error.clone().map(|e| div().text_size(z(text_size::SM)).text_color(t.state.error).child(e)))
-            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(if p.for_history {
-                "↑↓ select · Enter show its session history · Tab complete · Esc"
-            } else {
-                "↑↓ select · Enter set up… · Ctrl+Enter open now · Shift+Enter now with claude · Tab complete · Esc"
-            }))
+            .child({
+                // What Enter would open: a row, or a typed path (checked when clicked).
+                let ready = n > 0 || path_mode;
+                let open = |id, label, primary, shift: bool, direct: bool| {
+                    ui::button(id, label, primary, ready).when(ready, |b| {
+                        b.on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                            w.picker_open(None, shift, direct, window, cx)
+                        }))
+                    })
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .child(div().flex_1().min_w_0().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                        if p.for_history {
+                            "↑↓ select · Enter show its session history · Tab complete · Esc"
+                        } else {
+                            "↑↓ select · Enter set up… · Ctrl+Enter open now · Shift+Enter with claude · Tab · Esc"
+                        },
+                    ))
+                    .map(|d| {
+                        if p.for_history {
+                            d.child(open("pick-history", "Show history", true, false, false))
+                        } else {
+                            d.child(open("pick-open", "Open", false, false, true))
+                                .child(open("pick-claude", "Open with claude", false, true, true))
+                                .child(open("pick-setup", "Set up…", true, false, false))
+                        }
+                    })
+            })
             .into_any_element()
     }
 }
