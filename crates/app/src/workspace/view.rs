@@ -1191,6 +1191,33 @@ impl Workspace {
                         })),
                 )
             })
+            .children(self.update.as_ref().filter(|_| self.settings.check_updates).map(|(v, phase)| {
+                use crate::update::{self, Phase};
+                let v = update::show(*v);
+                let installs = update::self_updates();
+                let (label, hint, color) = match phase {
+                    Phase::Available if installs => {
+                        (format!("Update to {v}…"), format!("Install Dirigent {v} and restart"), t.accent)
+                    }
+                    Phase::Available => (format!("Dirigent {v} available"), "Open the release page".into(), t.accent),
+                    Phase::Downloading => (format!("Downloading {v}…"), "Then Dirigent restarts".into(), t.text.muted),
+                    Phase::Failed(e) => {
+                        (format!("Update to {v} failed"), format!("{e}. Click to try again."), t.state.error)
+                    }
+                };
+                let busy = *phase == Phase::Downloading;
+                div()
+                    .id("status-update")
+                    .flex()
+                    .items_center()
+                    .gap(z(space::XS))
+                    .text_color(color)
+                    .when(!busy, |d| d.cursor_pointer().hover(|s| s.text_color(t.text.primary)))
+                    .child(ui::icon(if installs || busy { icon::REFRESH } else { icon::EXTERNAL }, 11., color))
+                    .child(label)
+                    .tooltip(tip(hint))
+                    .on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.update_clicked(cx)))
+            }))
             .children(branch.map(|(b, ab)| {
                 div()
                     .id("status-branch")
@@ -1234,8 +1261,15 @@ impl Workspace {
         // `occlude`: clicks never reach (and focus) what is under the modal.
         let scrim =
             || div().absolute().size_full().occlude().flex().justify_center().items_start().pt(z(120.)).bg(t.bg.scrim);
-        if let Some(Modal::Confirm { title, body, files, ok, danger, .. }) = &self.modal {
+        if let Some(Modal::Confirm { title, body, files, ok, danger, then }) = &self.modal {
             let (ok, danger) = (*ok, *danger);
+            let glyph = if danger {
+                ui::icon(icon::WARNING, 15., t.state.error)
+            } else if matches!(then, Then::Update(_)) {
+                ui::icon(icon::REFRESH, 15., t.accent)
+            } else {
+                ui::icon(icon::BRANCH, 15., t.accent)
+            };
             // Commit-confirm list: shared / via-command files stand out (they may hold other work).
             let list = (!files.is_empty()).then(|| {
                 div()
@@ -1295,7 +1329,7 @@ impl Workspace {
                                     .flex()
                                     .items_center()
                                     .gap(z(space::SM))
-                                    .child(if danger { ui::icon(icon::WARNING, 15., t.state.error) } else { ui::icon(icon::BRANCH, 15., t.accent) })
+                                    .child(glyph)
                                     .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title.clone())),
                             )
                             .child(div().text_size(z(text_size::SM)).text_color(t.text.muted).child(body.clone()))

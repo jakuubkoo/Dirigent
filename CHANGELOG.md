@@ -8,6 +8,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Update check (Settings → General, on by default): at start and once a day Dirigent asks github.com for the
+  newest release and shows a newer one in the status bar. With the Windows installer a click downloads it, checks
+  its hash, closes Dirigent and starts the new version; otherwise it opens the release page.
 - Windows installer (`dirigent-X.Y.Z-x86_64-windows-setup.exe`): installs for the current user without admin
   rights, adds Dirigent to the Start menu and Installed apps, and closes a running Dirigent first (after asking).
   The zip stays.
