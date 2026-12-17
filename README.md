@@ -6,10 +6,6 @@ what each agent changed in git, and lets you stage, commit or put an agent in it
 the window. Written in Rust on [gpui](https://github.com/zed-industries/zed) (GPU-rendered, no web view), built to
 stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (preview).
 
-<!-- TODO: add docs/screenshot.png, then uncomment:
-![Dirigent](docs/screenshot.png)
--->
-
 ## Features
 
 - **Sessions:** a list grouped by project, agent states (working / needs you / done) with desktop notifications,
