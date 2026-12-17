@@ -6,6 +6,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
 ### Added
 
 - Linux: the update in the status bar installs itself when Dirigent is installed in `~/.local` (a release tarball
@@ -16,22 +18,19 @@ All notable changes to Dirigent are recorded here. The format follows
   or Godot not running: words from the open file, after three letters. Ctrl+Space opens it any time; Tab or Enter
   takes one, Up/Down moves, Esc closes it.
 - GDScript (`.gd`) syntax colors in the editor, previews and diffs, and Godot file icons.
+- Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.
+- Review comments in the diff (#63): hover a line and click "+" to comment on it, right under the line. A saved
+  comment shows there as a card ("Note line N", edit, delete, its text) or, with Settings → Diff → Review
+  comments → Row, as one compact row. "Send N comments to Claude" in the diff's header pastes them all into the
+  session's Claude as one prompt (file, line, quoted code, comment) for you to send. Comments follow their line
+  when the diff changes, and they're kept across restarts until sent.
 - Review… in the Changes panel (#76): pick the staged changes, this agent's files or the whole branch (its commits
   against the default branch), and a new session "Review: <branch>" starts next to the current one with Claude
   already reviewing them. Edit, Write and NotebookEdit are off in it; it reports bugs, missed edge cases and
   missing tests, most severe first, each with file:line and a fix.
 
-### Added
-- Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.
-- Review comments in the diff: hover a line and click "+" to comment on it, then "Send N comments to Claude" in
-  the diff's header pastes them all into the session's Claude as one prompt (file, line, quoted code, comment) for
-  you to send. Comments follow their line when the diff changes, and they're kept across restarts until sent.
-
 ### Changed
 
-- Review comments sit in the diff under their line instead of a dialog in the middle of the window: "+" opens the
-  field right there, and a saved comment shows as a card ("Note line N", Edit, delete, its text) or, with
-  Settings → Diff → Review comments → Row, as one compact row.
 - Ctrl+= / Ctrl+- / Ctrl+0 with focus in a terminal change only the terminal font size (1 px steps, Ctrl+0 back
   to the default); anywhere else they still zoom the whole UI (#72).
 - The Changes panel is easier to scan: inside WSL a refresh button in the top row replaces the orange note, "No PR
@@ -333,7 +332,8 @@ The first release: a native Linux app (Wayland and X11) for running many Claude 
   - Prebuilt Linux x86_64 tarballs with `install.sh --prebuilt` and SHA256 checksums.
   - CI checks formatting, clippy, tests, licenses and RustSec advisories.
 
-[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.2.0...v0.3.0
