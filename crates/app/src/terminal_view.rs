@@ -1,13 +1,14 @@
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, ClickEvent, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Task, WeakEntity, Window,
-    div, prelude::*,
+    Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Task,
+    UTF16Selection, WeakEntity, Window, div, prelude::*,
 };
 use session::alacritty_terminal::index::Side;
 use session::alacritty_terminal::term::TermMode;
@@ -258,14 +259,15 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        // Windows: text keys go unhandled so the OS turns them into characters (dead keys: ˇ + d = ď, AltGr, IME),
+        // which arrive through the input handler (`replace_text_in_range`). Handling the key here would skip that.
+        if cfg!(windows) && ks.key_char.is_some() && (ev.prefer_character_input || !(m.control || m.alt)) {
+            return;
+        }
         let mode = *self.session.term.lock().mode();
         let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift };
         if let Some(bytes) = encode(&ks.key, ks.key_char.as_deref(), mods, mode.contains(TermMode::APP_CURSOR)) {
-            if self.session.term.lock().grid().display_offset() != 0 {
-                self.session.scroll_to_bottom();
-                cx.notify();
-            }
-            self.session.write(&bytes);
+            self.type_bytes(&bytes, cx);
             cx.stop_propagation();
             // Bare Esc / Ctrl-C may interrupt a working Claude (it sends no hook for that): let the workspace check.
             if matches!(bytes.as_slice(), [0x1b] | [0x03]) {
@@ -273,6 +275,15 @@ impl TerminalView {
                 let _ = self.workspace.update(cx, |w, cx| w.key_interrupt(id, session, cx));
             }
         }
+    }
+
+    /// Typed input to the shell: the view jumps back to the bottom.
+    fn type_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.session.term.lock().grid().display_offset() != 0 {
+            self.session.scroll_to_bottom();
+            cx.notify();
+        }
+        self.session.write(bytes);
     }
 
     fn scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -874,6 +885,62 @@ impl TerminalView {
     }
 }
 
+/// Text the OS composed (Windows: WM_CHAR, IME results) goes to the shell as typed. Registered on Windows only: on
+/// Linux `key_char` is already composed and gpui would hand the same text to an input handler too.
+// ponytail: no IME preedit shown (marked text is ignored until committed); add `bounds_for_range` and marked text
+// if CJK input needs the candidate window at the cursor.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        if !text.is_empty() && !self.session.is_exited() {
+            self.type_bytes(text.as_bytes(), cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
         self.focus.clone()
@@ -943,6 +1010,19 @@ impl Render for TerminalView {
             .bg(t.terminal.bg)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .when(cfg!(windows), |d| {
+                let (focus, view) = (self.focus.clone(), cx.entity());
+                d.child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&focus, gpui::ElementInputHandler::new(bounds, view), cx)
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .on_scroll(cx.listener(Self::scroll))
             .children(banner)
             .child(

@@ -6,6 +6,10 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: dead keys, AltGr characters and IME input work in the terminal (typing `ˇ` then `d` gave `ˇd`, not `ď`).
+
 ## [0.4.0] - 2026-12-01
 
 A Windows 11 preview (PowerShell, Command Prompt, Git Bash and WSL sessions), editing files in the preview with
