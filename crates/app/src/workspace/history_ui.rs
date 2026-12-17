@@ -47,13 +47,36 @@ struct Row {
 }
 
 /// What the row's first line shows: the title, else the first prompt.
-fn label(e: &Entry) -> &str {
+pub(super) fn label(e: &Entry) -> &str {
     e.title.as_deref().or(e.prompt.as_deref()).unwrap_or_default()
 }
 
 /// The second line's prompt excerpt: only when the title is something else.
 fn excerpt(e: &Entry) -> Option<&str> {
     e.title.as_ref().and(e.prompt.as_deref())
+}
+
+/// A project's past sessions, newest first, and the claude processes outside this app. Blocking IO.
+pub(super) fn list_history(
+    root: &Path,
+    worktrees: PathBuf,
+    cache: &crate::history::Cache,
+) -> (Vec<Entry>, crate::history::Running) {
+    // Inside WSL: the distro user's `~/.claude`, whose transcripts name Linux paths.
+    let wsl = git::wsl::of(root).and_then(|(d, linux)| Some((git::wsl::home(&d)?, d, linux)));
+    let Some((home, d, linux)) = wsl else {
+        let projects = home().join(".claude/projects");
+        let all = crate::history::list(&projects, root, &worktrees, cache);
+        return (all, crate::history::running(&agent::runtime_dir()));
+    };
+    let projects = git::wsl::to_windows(&d, &format!("{home}/.claude/projects"));
+    let wt = git::wsl::to_linux(&worktrees.to_string_lossy()).map_or(worktrees, PathBuf::from);
+    let mut all = crate::history::list(&projects, Path::new(&linux), &wt, cache);
+    for e in &mut all {
+        e.cwd = git::wsl::to_windows(&d, &e.cwd.to_string_lossy());
+        e.cwd_exists = e.cwd.is_dir();
+    }
+    (all, Default::default())
 }
 
 impl Workspace {
@@ -77,26 +100,8 @@ impl Workspace {
         let cache = self.history.clone();
         cx.spawn(async move |this, cx| {
             let r = root.clone();
-            let (all, running) = cx
-                .background_executor()
-                .spawn(async move {
-                    // Inside WSL: the distro user's `~/.claude`, whose transcripts name Linux paths.
-                    let wsl = git::wsl::of(&r).and_then(|(d, linux)| Some((git::wsl::home(&d)?, d, linux)));
-                    let Some((home, d, linux)) = wsl else {
-                        let projects = home().join(".claude/projects");
-                        let all = crate::history::list(&projects, &r, &worktrees, &cache);
-                        return (all, crate::history::running(&agent::runtime_dir()));
-                    };
-                    let projects = git::wsl::to_windows(&d, &format!("{home}/.claude/projects"));
-                    let wt = git::wsl::to_linux(&worktrees.to_string_lossy()).map_or(worktrees, PathBuf::from);
-                    let mut all = crate::history::list(&projects, Path::new(&linux), &wt, &cache);
-                    for e in &mut all {
-                        e.cwd = git::wsl::to_windows(&d, &e.cwd.to_string_lossy());
-                        e.cwd_exists = e.cwd.is_dir();
-                    }
-                    (all, Default::default())
-                })
-                .await;
+            let (all, running) =
+                cx.background_executor().spawn(async move { list_history(&r, worktrees, &cache) }).await;
             let _ = this.update(cx, |w, cx| {
                 if let Some(Modal::History(h)) = &mut w.modal
                     && h.root == root
@@ -177,9 +182,23 @@ impl Workspace {
         let Some(e) = h.rows.get(ix.unwrap_or(h.sel)).and_then(|r| h.all.as_ref().map(|a| a[r.ix].clone())) else {
             return;
         };
-        let root = h.root.clone();
-        let (exact, recent) = (h.running.sessions.contains(&e.id), now_secs() - e.modified < RECENT_SECS);
-        let in_project = h.running.in_project(&h.root, &h.worktrees);
+        let (root, running) = (h.root.clone(), h.running.clone());
+        let in_project = running.in_project(&h.root, &h.worktrees);
+        self.resume_entry(root, e, &running, in_project, window, cx);
+    }
+
+    /// Resumes a past session (History, the project picker): switches to the tab that has it, asks first when a
+    /// claude elsewhere may run it, else a new tab in the directory it was started in.
+    pub(super) fn resume_entry(
+        &mut self,
+        root: PathBuf,
+        e: Entry,
+        running: &crate::history::Running,
+        in_project: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (exact, recent) = (running.sessions.contains(&e.id), now_secs() - e.modified < RECENT_SECS);
         self.modal = None;
         let dir = if e.cwd_exists { e.cwd.clone() } else { root.clone() };
         if let Some(i) = self.held_by(&e.id) {
@@ -226,7 +245,7 @@ impl Workspace {
     }
 
     /// The tab whose claude session this is.
-    fn held_by(&self, id: &str) -> Option<usize> {
+    pub(super) fn held_by(&self, id: &str) -> Option<usize> {
         self.tabs.iter().position(|t| t.claude_session.as_deref() == Some(id))
     }
 
