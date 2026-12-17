@@ -25,7 +25,22 @@ pub(super) struct Picker {
     for_history: bool,
     /// Windows: the installed WSL distros (listed off-thread when the picker opens), offered as rows.
     distros: Vec<String>,
+    /// Each project's newest past Claude sessions (read off-thread when the picker opens), listed under it.
+    history: HashMap<PathBuf, Recent>,
 }
+
+/// A project's newest past sessions, with what History needs to resume one safely.
+pub(super) struct Recent {
+    entries: Vec<crate::history::Entry>,
+    running: crate::history::Running,
+    /// A claude outside this app runs in the project.
+    busy: bool,
+}
+
+/// Past sessions listed under each project in the picker.
+const RECENT_PER_PROJECT: usize = 3;
+/// Projects whose history the picker reads (the most recently used).
+const RECENT_PROJECTS: usize = 20;
 
 pub(super) enum PickRow {
     Project {
@@ -45,6 +60,13 @@ pub(super) enum PickRow {
     },
     /// A WSL distro: picking it starts path mode at its root (`\\wsl.localhost\<distro>\`).
     Distro(String),
+    /// A past Claude session of the project above: picking resumes it (or switches to the tab that has it).
+    Session {
+        root: PathBuf,
+        entry: crate::history::Entry,
+        /// A tab here has it.
+        open: bool,
+    },
 }
 
 /// An open dropdown: under a group header button, or a session row's context menu.
@@ -125,9 +147,48 @@ impl Workspace {
             error: None,
             for_history,
             distros: Vec::new(),
+            history: HashMap::new(),
         };
         self.modal = Some(Modal::Picker(Box::new(picker)));
         self.refilter(cx);
+        if !for_history {
+            let roots: Vec<(PathBuf, PathBuf)> = self
+                .projects
+                .sorted()
+                .into_iter()
+                .take(RECENT_PROJECTS)
+                .map(|i| {
+                    let pr = &self.projects.0[i];
+                    (pr.root.clone(), projects::worktrees_base(&pr.root, pr.worktrees_dir.as_deref()))
+                })
+                .collect();
+            let cache = self.history.clone();
+            cx.spawn(async move |this, cx| {
+                let history = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut out = HashMap::new();
+                        for (root, wt) in roots {
+                            let (mut entries, running) = super::history_ui::list_history(&root, wt.clone(), &cache);
+                            entries.truncate(RECENT_PER_PROJECT);
+                            let busy = running.in_project(&root, &wt);
+                            if !entries.is_empty() {
+                                out.insert(root, Recent { entries, running, busy });
+                            }
+                        }
+                        out
+                    })
+                    .await;
+                let _ = this.update(cx, |w, cx| {
+                    if let Some(Modal::Picker(p)) = &mut w.modal {
+                        p.history = history;
+                        w.refilter(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         #[cfg(windows)]
         cx.spawn(async move |this, cx| {
             let distros = cx.background_executor().spawn(async { git::wsl::distros() }).await;
@@ -211,8 +272,22 @@ impl Workspace {
             if !q.is_empty() {
                 scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s)); // stable: pinned / recent order breaks ties
             }
+            let held: Vec<String> = self.tabs.iter().filter_map(|t| t.claude_session.clone()).collect();
             let Some(Modal::Picker(p)) = &mut self.modal else { return };
-            p.rows = scored.into_iter().map(|(_, r)| r).collect();
+            p.rows.clear();
+            for (_, row) in scored {
+                let mut sessions = Vec::new();
+                if let PickRow::Project { root, .. } = &row
+                    && let Some(r) = p.history.get(root)
+                {
+                    for e in &r.entries {
+                        let open = held.contains(&e.id);
+                        sessions.push(PickRow::Session { root: root.clone(), entry: e.clone(), open });
+                    }
+                }
+                p.rows.push(row);
+                p.rows.extend(sessions);
+            }
             let ql = q.to_lowercase();
             p.rows.extend(
                 p.distros
@@ -277,7 +352,7 @@ impl Workspace {
                 }
             }
             Some(PickRow::Distro(d)) => wsl_root(d),
-            None => return,
+            Some(PickRow::Session { .. }) | None => return,
         };
         p.edit = LineEdit::new(next);
         self.refilter(cx);
@@ -302,6 +377,13 @@ impl Workspace {
         let dir = match p.rows.get(ix.unwrap_or(p.sel)) {
             Some(PickRow::Project { root, .. }) => root.clone(),
             Some(PickRow::Dir { path, .. }) => path.clone(),
+            Some(PickRow::Session { root, entry, .. }) => {
+                let (root, entry) = (root.clone(), entry.clone());
+                let (running, busy) =
+                    p.history.get(&root).map_or_else(Default::default, |r| (r.running.clone(), r.busy));
+                self.resume_entry(root, entry, &running, busy, window, cx);
+                return;
+            }
             Some(PickRow::Distro(d)) => {
                 // Into the distro: its directories to pick from.
                 p.edit = LineEdit::new(wsl_root(d));
@@ -826,6 +908,8 @@ impl Workspace {
             .child({
                 // What Enter would open: a row, or a typed path (checked when clicked).
                 let ready = n > 0 || path_mode;
+                // A session row selected: one button, which switches to it.
+                let on_session = matches!(p.rows.get(p.sel), Some(PickRow::Session { .. }));
                 let open = |id, label, primary, shift: bool, direct: bool| {
                     ui::button(id, label, primary, ready).when(ready, |b| {
                         b.on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
@@ -840,6 +924,8 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().text_size(z(text_size::XS)).text_color(t.text.dim).child(
                         if p.for_history {
                             "↑↓ select · Enter show its session history · Tab complete · Esc"
+                        } else if on_session {
+                            "↑↓ select · Enter resume this session · Esc"
                         } else {
                             "↑↓ select · Enter set up… · Ctrl+Enter open now · Shift+Enter with claude · Tab · Esc"
                         },
@@ -847,6 +933,8 @@ impl Workspace {
                     .map(|d| {
                         if p.for_history {
                             d.child(open("pick-history", "Show history", true, false, false))
+                        } else if on_session {
+                            d.child(open("pick-resume", "Resume", true, false, false))
                         } else {
                             d.child(open("pick-open", "Open", false, false, true))
                                 .child(open("pick-claude", "Open with claude", false, true, true))
@@ -863,6 +951,9 @@ fn wsl_root(distro: &str) -> String {
     format!(r"\\wsl.localhost\{distro}\")
 }
 
+/// One height for every picker row (a uniform list): a project on one line, its sessions below it.
+const ROW_H: f32 = 32.;
+
 fn picker_row(p: &Picker, i: usize, now: i64, cx: &mut Context<Workspace>) -> AnyElement {
     let t = theme::get();
     let selected = i == p.sel;
@@ -872,11 +963,12 @@ fn picker_row(p: &Picker, i: usize, now: i64, cx: &mut Context<Workspace>) -> An
         .flex()
         .items_center()
         .gap(z(space::MD))
-        .h(z(40.))
+        .h(z(ROW_H))
         .px(z(space::MD))
         .rounded(z(radius::MD))
         .cursor_pointer()
         .when(selected, |d| d.bg(t.bg.selected_focus))
+        .when(!selected, |d| d.hover(|s| s.bg(t.bg.hover)))
         .on_mouse_move(cx.listener(move |w, _: &MouseMoveEvent, _, cx| {
             if let Some(Modal::Picker(p)) = &mut w.modal
                 && p.sel != i
@@ -910,20 +1002,36 @@ fn picker_row(p: &Picker, i: usize, now: i64, cx: &mut Context<Workspace>) -> An
                 14.,
                 if *pinned { t.accent } else { t.text.dim },
             ))
+            // A line between projects groups each with its sessions.
+            .when(i > 0, |d| {
+                d.relative()
+                    .child(div().absolute().top_0().left(z(space::MD)).right(z(space::MD)).h(z(1.)).bg(t.border.subtle))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .flex_col()
+                    .items_baseline()
+                    .gap(z(space::MD))
                     .child(
                         div()
+                            .flex_none()
+                            .max_w(z(260.))
                             .truncate()
                             .text_size(z(text_size::MD))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text.primary)
                             .child(StyledText::new(SharedString::from(name.clone())).with_highlights(hl)),
                     )
-                    .child(div().truncate().text_size(z(text_size::XS)).text_color(t.text.dim).child(path.clone())),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(z(text_size::XS))
+                            .text_color(t.text.dim)
+                            .child(path.clone()),
+                    ),
             )
             .when(*auto, |d| d.child(div().flex_none().child(ui::icon(icon::GENERATE, 12., t.text.dim))))
             .children(branch.clone().map(|b| {
@@ -960,6 +1068,39 @@ fn picker_row(p: &Picker, i: usize, now: i64, cx: &mut Context<Workspace>) -> An
                     .child(d.clone()),
             )
             .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child("WSL"))
+            .into_any_element(),
+        PickRow::Session { entry, open, .. } => row
+            // A tree guide under the project's icon, then the session in a quieter voice than its project.
+            .child(
+                div()
+                    .flex_none()
+                    .w(z(14.))
+                    .h_full()
+                    .flex()
+                    .justify_center()
+                    .child(div().w(z(1.)).h_full().bg(t.border.subtle)),
+            )
+            .child(ui::icon(if *open { icon::TERMINAL } else { icon::RESUMABLE }, 12., t.text.dim))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(z(text_size::SM))
+                    .text_color(if selected { t.text.primary } else { t.text.muted })
+                    .child(super::history_ui::label(entry).to_string()),
+            )
+            .when(*open, |d| {
+                d.child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child("open"))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .w(z(36.))
+                    .text_size(z(text_size::XS))
+                    .text_color(t.text.dim)
+                    .child(ui::fmt_ago(now - entry.modified)),
+            )
             .into_any_element(),
         PickRow::Dir { label, path } => row
             .child(ui::icon(icon::FOLDER, 14., t.text.dim))
