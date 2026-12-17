@@ -825,7 +825,10 @@ impl Workspace {
         let name: SharedString = self.tab_title(self.active).into();
         let agent = self.agent(self.active);
         let since = agent.state_since.map(|s| fmt_for(now_secs() - s));
+        // An extra shell (Ctrl+T) runs no tracked Claude: the session's state and plan belong to its own terminal.
+        let in_shell = matches!(self.overlay, Some(Overlay::Terminal(..)));
         let state = match agent.state {
+            _ if in_shell => None,
             agent::State::Working => Some(("Working", t.state.working)),
             agent::State::NeedsYou => Some(("Needs you", t.state.needs_you)),
             agent::State::Done => Some(("Done", t.state.done)),
@@ -888,11 +891,41 @@ impl Workspace {
                     .items_center()
                     .gap(z(space::SM))
                     .text_size(z(text_size::XS))
+                    .children(agent.plan.clone().map(|plan| self.copy_plan_button(plan, cx)))
                     .child(div().size(z(6.)).rounded_full().bg(color))
                     .child(div().text_color(t.text.muted).child(match &since {
                         Some(s) => format!("{label} · {s}"),
                         None => label.to_string(),
                     }))
+            }))
+    }
+
+    /// Copies the plan Claude put up for approval (ExitPlanMode), whole, as Markdown.
+    fn copy_plan_button(&self, plan: Arc<str>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let t = theme::get();
+        let copied = self.copied_plan.as_ref().is_some_and(|c| Arc::ptr_eq(c, &plan));
+        div()
+            .id("copy-plan")
+            .occlude()
+            .flex()
+            .items_center()
+            .gap(z(space::XS))
+            .mr(z(space::SM))
+            .px(z(space::SM))
+            .py(z(2.))
+            .rounded(z(radius::SM))
+            .border_1()
+            .border_color(t.accent)
+            .cursor_pointer()
+            .text_color(t.accent)
+            .hover(|s| s.bg(t.bg.hover))
+            .child(ui::icon(if copied { icon::CHECK } else { icon::COPY }, 12., t.accent))
+            .child(if copied { "Copied" } else { "Copy plan" })
+            .tooltip(tip("Copy Claude's whole plan as Markdown"))
+            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(plan.to_string()));
+                w.copied_plan = Some(plan.clone());
+                cx.notify();
             }))
     }
 

@@ -8,6 +8,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Copy plan: when Claude puts a plan up for approval (plan mode), the session header offers "Copy plan", which
+  copies the whole plan as Markdown. It stays until the next prompt.
 - More terminals per session: Ctrl+T (or the + in the session header) opens another shell in the session's
   directory (inside WSL, its distro) as a tab next to the session's own; the x, a middle click or `exit` closes it.
   Not restored after a restart, and Claude started there isn't tracked. Settings → Terminal can give Ctrl+T back to
@@ -32,6 +34,7 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Fixed
 
+- Rejecting a permission prompt or a plan with Esc or Ctrl+C no longer leaves the session on "Needs you".
 - Windows: closing Dirigent while it was minimized no longer makes it open as a tiny window next time.
 - Windows: dead keys, AltGr characters and IME input work in the terminal (typing `ˇ` then `d` gave `ˇd`, not `ď`).
 - Typing or pasting into the shell while the resume offer is shown dismisses it, so a later Enter can't type the

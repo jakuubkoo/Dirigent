@@ -445,6 +445,7 @@ mod tests {
             tool_use_id: id.map(Into::into),
             path: path.map(|p| format!("{ROOT}/{p}")),
             title: None,
+            plan: None,
         }
     }
 
@@ -645,6 +646,7 @@ mod tests {
             tool_use_id: Some(id.into()),
             path: None,
             title: None,
+            plan: None,
         };
         t.hook(1, &h("PreToolUse", "b1"));
         std::fs::write(d.join("made.txt"), "x\n").unwrap();

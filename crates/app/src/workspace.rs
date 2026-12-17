@@ -466,6 +466,8 @@ pub struct Workspace {
     spinner_drawn: std::cell::Cell<bool>,
     /// The active session row's bottom-left as last painted (the anchor of Shift+F10's menu); None when not drawn.
     active_row: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
+    /// The plan last copied from a session header: its button says "Copied" until another plan comes.
+    copied_plan: Option<Arc<str>>,
     _spin: Option<Task<()>>,
 }
 
@@ -601,6 +603,7 @@ impl Workspace {
             translucent,
             spinner_drawn: Default::default(),
             active_row: Default::default(),
+            copied_plan: None,
             _spin: None,
         };
         this._changes_task = Some(cx.spawn(async move |this, cx| {
@@ -2303,8 +2306,8 @@ impl Workspace {
         .detach();
     }
 
-    /// Esc / Ctrl-C was typed into a tab whose Claude is working. Claude sends no hook for an interrupt, so for
-    /// up to `WATCH` (no timers otherwise) look for either its transcript marker (an interrupt mid-turn) or, when it
+    /// Esc / Ctrl-C was typed into a tab whose Claude is working or asking. Claude sends no hook for an interrupt, so
+    /// for up to `WATCH` (no timers otherwise) look for either its transcript marker (an interrupt mid-turn) or, when it
     /// stopped before any output (no marker then; the prompt goes back to the input), the TUI going quiet: the
     /// spinner draws every ≤ 250 ms while working (2.1.319). Esc closing a menu or switching vim mode does neither.
     pub fn key_interrupt(&mut self, view_id: EntityId, session: std::rc::Rc<Session>, cx: &mut Context<Self>) {
@@ -2314,7 +2317,11 @@ impl Workspace {
         let (Some(hub), Some(i)) = (&self.agents, self.tab_of_view(view_id)) else { return };
         let tab = &mut self.tabs[i];
         let a = hub.board.lock().unwrap().get(tab.id as u32);
-        let (agent::State::Working, Some(sid)) = (a.state, a.session_id) else { return };
+        let (state @ (agent::State::Working | agent::State::NeedsYou), Some(sid)) = (a.state, a.session_id) else {
+            return;
+        };
+        // A permission prompt is quiet already: only the marker (`… for tool use`, also after Ctrl+C on a plan) counts.
+        let asking = state == agent::State::NeedsYou;
         tab.interrupt_gen += 1;
         let (id, generation, prompts, board) = (tab.id, tab.interrupt_gen, a.prompts, hub.board.clone());
         let wsl = tab.wsl.clone();
@@ -2326,7 +2333,7 @@ impl Workspace {
             while start.elapsed() < WATCH {
                 cx.background_executor().timer(TICK).await;
                 let newest = this.update(cx, |w, _| w.tabs.iter().any(|t| t.id == id && t.interrupt_gen == generation));
-                if !newest.unwrap_or(false) || board.lock().unwrap().get(id as u32).state != agent::State::Working {
+                if !newest.unwrap_or(false) || board.lock().unwrap().get(id as u32).state != state {
                     return;
                 }
                 if session.output_seq() != seq {
@@ -2340,7 +2347,7 @@ impl Workspace {
                     }
                     None => false,
                 };
-                if marker || quiet_since.elapsed() >= QUIET {
+                if marker || (!asking && quiet_since.elapsed() >= QUIET) {
                     if board.lock().unwrap().interrupt(id as u32, prompts) {
                         let _ = this.update(cx, |w, cx| w.agents_changed(cx));
                     }

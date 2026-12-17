@@ -78,6 +78,8 @@ pub struct Agent {
     pub prompts: u64,
     /// Bumped when a started claude exits for good (SessionEnd, not `/clear` or `/resume`): the tab offers to resume it.
     pub exits: u64,
+    /// The plan Claude last put up for approval (ExitPlanMode), until the next prompt: the header offers to copy it.
+    pub plan: Option<std::sync::Arc<str>>,
 }
 
 fn now_secs() -> i64 {
@@ -141,7 +143,7 @@ impl Board {
                 agent.args = Some(args);
                 agent.started = false;
             }
-            Kind::Hook { event, notification_type, session_id, cwd, message, title, .. } => {
+            Kind::Hook { event, notification_type, session_id, cwd, message, title, plan, .. } => {
                 self.status_check.hook();
                 agent.last_activity = Some(now_secs());
                 if let Some(text) = title {
@@ -155,6 +157,11 @@ impl Board {
                 }
                 if event == "UserPromptSubmit" {
                     agent.prompts += 1;
+                    agent.plan = None;
+                }
+                // Pre-, PermissionRequest and PostToolUse each carry it: the same text keeps its Arc ("Copied" stays).
+                if let Some(plan) = plan.filter(|p| agent.plan.as_deref() != Some(p.as_str())) {
+                    agent.plan = Some(plan.into());
                 }
                 if event == "SessionStart" {
                     agent.started = true;
@@ -277,11 +284,12 @@ impl Board {
         }
     }
 
-    /// An Esc/Ctrl-C typed into the tab interrupted its turn: Ready (you're in front of it: no "done", no
-    /// notification), unless the turn already ended or a newer prompt started since the key (`prompts`).
+    /// An Esc/Ctrl-C typed into the tab interrupted its turn, or rejected the permission (or plan) it asked for:
+    /// Ready (you're in front of it: no "done", no notification), unless the turn already ended or a newer prompt
+    /// started since the key (`prompts`).
     pub fn interrupt(&mut self, tab: u32, prompts: u64) -> bool {
         let Some(a) = self.tabs.get_mut(&tab) else { return false };
-        if a.state != State::Working || a.prompts != prompts {
+        if !matches!(a.state, State::Working | State::NeedsYou) || a.prompts != prompts {
             return false;
         }
         a.state = State::Ready;
@@ -807,6 +815,7 @@ mod tests {
                 tool_use_id: None,
                 path: None,
                 title: None,
+                plan: None,
             },
         }
     }
@@ -850,6 +859,26 @@ mod tests {
         b.apply(hook(1, "Stop", None));
         b.apply(hook(1, "PostToolUse", None));
         assert_eq!(b.get(1).state, State::Working, "native: arrival order");
+    }
+
+    /// A plan put up for approval stays copyable while Claude works on it, until the next prompt or session.
+    #[test]
+    fn plan_until_next_prompt() {
+        let mut b = Board::default();
+        b.apply(real(1, "hook_PermissionRequest_ExitPlanMode"));
+        let first = b.get(1).plan.unwrap();
+        assert!(first.starts_with("1. Create"));
+        b.apply(real(1, "hook_PermissionRequest_ExitPlanMode"));
+        assert!(std::sync::Arc::ptr_eq(&first, &b.get(1).plan.unwrap()), "the same plan again: the same Arc");
+        assert_eq!(b.get(1).state, State::NeedsYou);
+        b.apply(hook(1, "PostToolUse", None));
+        b.apply(hook(1, "Stop", None));
+        assert!(b.get(1).plan.is_some(), "approved and done: still there");
+        b.apply(hook(1, "UserPromptSubmit", None));
+        assert_eq!(b.get(1).plan, None);
+        b.apply(real(1, "hook_PermissionRequest_ExitPlanMode"));
+        b.apply(hook(1, "SessionEnd", None));
+        assert_eq!(b.get(1).plan, None, "/clear or exit");
     }
 
     /// One notification per change into NeedsYou/Done; the PermissionRequest's detail survives the generic
@@ -1036,7 +1065,8 @@ mod tests {
         assert!(!b.interrupt(1, at_key));
         assert_eq!(st(&b), State::Working);
         b.apply(hook(1, "PermissionRequest", None));
-        assert!(!b.interrupt(1, b.get(1).prompts), "a permission prompt isn't working");
+        assert!(b.interrupt(1, b.get(1).prompts), "a rejected permission prompt (the caller saw the marker)");
+        assert_eq!(st(&b), State::Ready);
     }
 
     #[test]
