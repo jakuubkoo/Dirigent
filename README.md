@@ -1,3 +1,5 @@
+<p align="center"><img src="crates/app/assets/icon/dirigent.svg" alt="Dirigent" width="96" height="96"></p>
+
 # Dirigent
 
 A native desktop app for conducting many [Claude Code](https://claude.com/claude-code) sessions at once. Each
