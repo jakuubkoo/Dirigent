@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub use fs::{DirWatcher, Entry, FileWatcher, Listing, list_dir};
-pub use watch::{Toucher, Update, Watcher};
+pub use watch::{Toucher, UNWATCHED, Update, Watcher};
 
 /// Files listed per repo; the rest are counted in `Status::more`.
 pub const MAX_FILES: usize = 2000;

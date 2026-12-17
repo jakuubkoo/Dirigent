@@ -13,6 +13,12 @@ All notable changes to Dirigent are recorded here. The format follows
   The apt package still updates with apt.
 - Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.
 
+### Changed
+
+- The Changes panel is easier to scan: inside WSL a refresh button in the top row replaces the orange note, "No PR
+  for this branch" is a plain line, This agent / All sits in the file list's own row, an empty list shows one note,
+  and the commit box is one line until there is something to commit or you click it (#61).
+
 ## [0.5.0] - 2026-12-17
 
 ### Added
