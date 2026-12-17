@@ -14,6 +14,10 @@ All notable changes to Dirigent are recorded here. The format follows
 - Project defaults keep `--advisor <model>`, `--system-prompt`, `--append-system-prompt` and `--ax-screen-reader`
   when a session is resumed.
 
+### Changed
+
+- Windows 11 is no longer a preview: PowerShell, Command Prompt, Git Bash and WSL sessions are in daily use.
+
 ### Fixed
 
 - Windows: dead keys, AltGr characters and IME input work in the terminal (typing `ˇ` then `d` gave `ˇd`, not `ď`).

@@ -132,7 +132,7 @@ jobs:
           path: target/x86_64-unknown-linux-musl/release/dirigent-hook
           if-no-files-found: error
 
-  # Windows x86_64 (preview): a zip to unpack anywhere. Not named `windows` (a required CI check, see wsl-hook).
+  # Windows x86_64: a zip to unpack anywhere. Not named `windows` (a required CI check, see wsl-hook).
   build-windows:
     needs: [gate, wsl-hook]
     # `!cancelled()` as in `build`; the helper must have been built.
