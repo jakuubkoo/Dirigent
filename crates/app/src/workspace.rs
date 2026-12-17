@@ -3024,6 +3024,9 @@ impl Workspace {
             crate::theme::set_zoom(new.ui_zoom as f32 / 100.);
             self.flash(format!("Zoom {}%", new.ui_zoom), cx);
         }
+        if old.font_size != new.font_size {
+            self.flash(format!("Terminal font {} px", new.font_size), cx);
+        }
         if old.scrollback != new.scrollback {
             for view in self.terminals() {
                 view.read(cx).session.set_scrollback(new.scrollback);
@@ -3159,10 +3162,13 @@ impl Workspace {
         }
     }
 
-    /// Ctrl+= / Ctrl++ / Ctrl+- (1 px steps, 8–32) and Ctrl+0 (default): the terminal font size setting.
-    /// Ctrl+= / Ctrl++ (Some(1)), Ctrl+- (Some(-1)), Ctrl+0 (None): the UI zoom, 10 % steps, 50–200 %.
-    pub(crate) fn zoom(&mut self, dir: Option<i32>, cx: &mut Context<Self>) {
+    /// Ctrl+= / Ctrl++ (Some(1)), Ctrl+- (Some(-1)), Ctrl+0 (None). Focus in a terminal: its font size setting
+    /// (1 px steps, 8–32, Ctrl+0 the default). Anywhere else: the UI zoom, 10 % steps, 50–200 %.
+    pub(crate) fn zoom(&mut self, dir: Option<i32>, window: &Window, cx: &mut Context<Self>) {
         crate::perf::event_with(|| format!("zoom {dir:?}"));
+        if self.terminals().iter().any(|v| v.read(cx).focus_handle(cx).contains_focused(window, cx)) {
+            return self.change_settings(|s| s.font_size = s.font_step(dir), cx);
+        }
         self.change_settings(|s| s.ui_zoom = s.zoom_step(dir), cx);
     }
 

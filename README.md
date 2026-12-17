@@ -170,7 +170,7 @@ group.
 | Keys | Action |
 |---|---|
 | Ctrl+, | Settings |
-| Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 | Zoom the whole UI in / out / back to 100 % (saved as UI zoom) |
+| Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 | In a terminal: its font size up / down by 1 px / back to the default (saved as the terminal font size). Elsewhere: zoom the whole UI in / out / back to 100 % (saved as UI zoom) |
 | Ctrl+P | Go to file in the active session's project (`name:42` jumps to a line, Ctrl+Enter opens its diff) |
 | Ctrl+Shift+P | Command palette (`>` in the title-bar search box) |
 | Ctrl+Shift+F | Search in files (`#`; results in the Search panel; `.*` regex, `Aa` case, `ab` whole word) |
