@@ -52,12 +52,12 @@ shortcuts![
     ("ctrl-alt-f", FindInTerminal, "Find in terminal"),
     ("shift-f10", SessionMenu, "Session menu (also the Menu key; or right click a session)"),
     ("menu", SessionMenu, ""),
-    // UI zoom (the whole window, terminal font included). Bindings are matched before any view's key handler, so
-    // the terminal (and claude in it) never sees these keys.
-    ("ctrl-=", ZoomIn, "Zoom in (whole UI)"),
-    ("ctrl-+", ZoomIn, "Zoom in (whole UI)"),
-    ("ctrl--", ZoomOut, "Zoom out (whole UI)"),
-    ("ctrl-0", ZoomReset, "Reset zoom to 100 %"),
+    // Focus in a terminal: its font size; anywhere else: the UI zoom (the whole window). Bindings are matched before
+    // any view's key handler, so the terminal (and claude in it) never sees these keys.
+    ("ctrl-=", ZoomIn, "Zoom in (terminal font in a terminal, else whole UI)"),
+    ("ctrl-+", ZoomIn, "Zoom in (terminal font in a terminal, else whole UI)"),
+    ("ctrl--", ZoomOut, "Zoom out (terminal font in a terminal, else whole UI)"),
+    ("ctrl-0", ZoomReset, "Reset zoom (terminal font in a terminal, else UI to 100 %)"),
     ("ctrl-1", Activate1, ""),
     ("ctrl-2", Activate2, ""),
     ("ctrl-3", Activate3, ""),

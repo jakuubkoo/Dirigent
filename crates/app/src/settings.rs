@@ -171,6 +171,16 @@ impl Settings {
             }
         }
     }
+
+    /// Ctrl+= (Some(1)), Ctrl+- (Some(-1)), Ctrl+0 (None) in a terminal: the next terminal font size, 1 px steps.
+    pub fn font_step(&self, dir: Option<i32>) -> f32 {
+        match dir {
+            None => Settings::default().font_size,
+            // Whole pixels first (the default 13.5 goes to 14 / 13).
+            Some(d) if d > 0 => (self.font_size.floor() + 1.).clamp(FONT_SIZE.0, FONT_SIZE.1),
+            Some(_) => (self.font_size.ceil() - 1.).clamp(FONT_SIZE.0, FONT_SIZE.1),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -770,6 +780,18 @@ mod tests {
         assert_eq!(at(170).zoom_step(None), 100);
         assert_eq!(parse(r#"{"general":{"ui_zoom":300}}"#, &at(100)).settings.ui_zoom, 100, "out of range: default");
         assert_eq!(parse(r#"{"general":{"ui_zoom":150}}"#, &at(100)).settings.ui_zoom, 150);
+    }
+
+    #[test]
+    fn font_steps_snap_and_clamp() {
+        let at = |f| Settings { font_size: f, ..Settings::default() };
+        assert_eq!(at(13.5).font_step(Some(1)), 14.);
+        assert_eq!(at(13.5).font_step(Some(-1)), 13.);
+        assert_eq!(at(14.).font_step(Some(1)), 15.);
+        assert_eq!(at(14.).font_step(Some(-1)), 13.);
+        assert_eq!(at(32.).font_step(Some(1)), 32.);
+        assert_eq!(at(8.).font_step(Some(-1)), 8.);
+        assert_eq!(at(20.).font_step(None), Settings::default().font_size);
     }
 
     #[test]
