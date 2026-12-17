@@ -34,6 +34,7 @@ mod terminal_view;
 mod text_area;
 mod theme;
 mod ui;
+mod update;
 mod window_chrome;
 mod workspace;
 

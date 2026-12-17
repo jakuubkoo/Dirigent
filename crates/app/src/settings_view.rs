@@ -52,6 +52,7 @@ const CATS: [(Cat, &str); 9] = [
 enum Key {
     Trust,
     NameWithClaude,
+    CheckUpdates,
     Zoom,
     Plus,
     FontSize,
@@ -100,6 +101,13 @@ const ITEMS: &[Item] = &[
         cat: Cat::General,
         label: "Name new sessions with Claude",
         desc: "The New session dialog names the session and its branch from the first prompt with a small claude -p call on a cheap model (Haiku), once per new session. Off: no call; a branch written in the prompt and its first words still work.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::CheckUpdates,
+        cat: Cat::General,
+        label: "Check for updates",
+        desc: "At start and once a day, ask github.com for the newest release; nothing else is sent. A newer version shows in the status bar: with the Windows installer a click installs it, otherwise it opens the release.",
         ctl: Ctl::Toggle,
     },
     Item {
@@ -260,6 +268,7 @@ fn get(s: &Settings, k: Key) -> Val {
     match k {
         Key::Trust => Val::Bool(s.trust_auto_accept),
         Key::NameWithClaude => Val::Bool(s.name_with_claude),
+        Key::CheckUpdates => Val::Bool(s.check_updates),
         Key::Plus => Val::Choice(match s.plus_opens {
             PlusOpens::Dialog => 0,
             PlusOpens::Project => 1,
@@ -290,6 +299,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
     match (k, v) {
         (Key::Trust, Val::Bool(b)) => s.trust_auto_accept = b,
         (Key::NameWithClaude, Val::Bool(b)) => s.name_with_claude = b,
+        (Key::CheckUpdates, Val::Bool(b)) => s.check_updates = b,
         (Key::Plus, Val::Choice(i)) => {
             s.plus_opens = [PlusOpens::Dialog, PlusOpens::Project, PlusOpens::Shell, PlusOpens::Claude][i.min(3)]
         }

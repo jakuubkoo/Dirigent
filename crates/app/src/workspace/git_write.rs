@@ -650,6 +650,7 @@ impl Workspace {
                 }
             }
             Then::Resume { dir, id, project } => self.resume_new(dir, id, project, window, cx),
+            Then::Update(v) => self.install_update(v, cx),
         }
     }
 }

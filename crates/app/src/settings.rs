@@ -110,6 +110,9 @@ pub struct Settings {
     /// explicit branch and first words only.
     pub name_with_claude: bool,
     pub plus_opens: PlusOpens,
+    /// `general.check_updates`: once a day, ask github.com for the newest release; a newer one shows in the status
+    /// bar (`update.rs`). Dirigent's only request of its own to the internet.
+    pub check_updates: bool,
     /// The whole UI in percent (Ctrl+= / Ctrl+- / Ctrl+0); multiplies every size, the terminal font included.
     pub ui_zoom: u32,
     pub font_size: f32,
@@ -165,6 +168,7 @@ impl Default for Settings {
             trust_auto_accept: true,
             name_with_claude: true,
             plus_opens: PlusOpens::Dialog,
+            check_updates: true,
             ui_zoom: 100,
             font_size: crate::theme::TERMINAL_FONT_SIZE,
             scrollback: 10_000,
@@ -186,7 +190,7 @@ impl Default for Settings {
 
 /// Every key: (section, key). Anything else in the file gets an "unknown" note.
 const KEYS: &[(&str, &[&str])] = &[
-    ("general", &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom"]),
+    ("general", &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates"]),
     ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal"]),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine"]),
@@ -206,6 +210,7 @@ impl Settings {
                     "name_with_claude": s.name_with_claude,
                     "plus_opens": s.plus_opens,
                     "ui_zoom": s.ui_zoom,
+                    "check_updates": s.check_updates,
                 },
                 "terminal": {
                     "font_size": s.font_size,
@@ -285,6 +290,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
     let mut s = Settings {
         trust_auto_accept: g.get("general", "trust_auto_accept", d.trust_auto_accept, "true or false", |_| true),
         name_with_claude: g.get("general", "name_with_claude", d.name_with_claude, "true or false", |_| true),
+        check_updates: g.get("general", "check_updates", d.check_updates, "true or false", |_| true),
         plus_opens: g.get(
             "general",
             "plus_opens",
@@ -643,6 +649,7 @@ mod tests {
             trust_auto_accept: false,
             name_with_claude: false,
             plus_opens: PlusOpens::Claude,
+            check_updates: false,
             ui_zoom: 130,
             font_size: 15.,
             scrollback: 500,

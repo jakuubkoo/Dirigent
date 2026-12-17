@@ -262,6 +262,8 @@ enum Then {
         id: String,
         project: PathBuf,
     },
+    /// Download and run this release's installer, then quit.
+    Update(crate::update::Version),
 }
 
 /// What was about to replace or close the open editor when it asked about its unsaved edits.
@@ -468,6 +470,9 @@ pub struct Workspace {
     active_row: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
     /// The plan last copied from a session header: its button says "Copied" until another plan comes.
     copied_plan: Option<Arc<str>>,
+    /// A newer release than this build (the daily check, `update.rs`), and whether it is being downloaded.
+    update: Option<(crate::update::Version, crate::update::Phase)>,
+    _update_task: Option<Task<()>>,
     _spin: Option<Task<()>>,
 }
 
@@ -604,8 +609,27 @@ impl Workspace {
             spinner_drawn: Default::default(),
             active_row: Default::default(),
             copied_plan: None,
+            update: None,
+            _update_task: None,
             _spin: None,
         };
+        this._update_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(on) = this.update(cx, |w, _| w.settings.check_updates) else { return };
+                if on {
+                    let latest = cx.background_executor().spawn(async { crate::update::latest() }).await;
+                    if let Some(v) = latest.filter(|v| *v > crate::update::current()) {
+                        let _ = this.update(cx, |w, cx| {
+                            if w.update.as_ref().is_none_or(|(had, _)| *had != v) {
+                                w.update = Some((v, crate::update::Phase::Available));
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+                cx.background_executor().timer(Duration::from_secs(24 * 3600)).await;
+            }
+        }));
         this._changes_task = Some(cx.spawn(async move |this, cx| {
             while tracker_wake.recv().await.is_ok() {
                 crate::perf::event("agent changes");
@@ -2742,6 +2766,52 @@ impl Workspace {
     }
 
     /// Shows `text` in the status bar for a moment; a new one replaces it (and its timer).
+    /// The status bar's update item: installed by the installer, ask, then download and install; else the release.
+    pub(crate) fn update_clicked(&mut self, cx: &mut Context<Self>) {
+        use crate::update::{self, Phase};
+        let Some((v, phase)) = &self.update else { return };
+        if *phase == Phase::Downloading {
+            return;
+        }
+        let v = *v;
+        if !update::self_updates() {
+            cx.open_url(&update::release_page(v));
+            return;
+        }
+        self.modal = Some(Modal::Confirm {
+            title: format!("Update Dirigent to {}?", update::show(v)),
+            body: "Dirigent downloads the installer, closes and starts the new version. Your sessions come back, but                    what runs in them stops: Claude offers to resume, a command running in a terminal ends."
+                .into(),
+            files: Vec::new(),
+            ok: "Update and restart",
+            danger: false,
+            then: Then::Update(v),
+        });
+        cx.notify();
+    }
+
+    /// Downloads and checks `v`'s installer off the UI thread, starts it and quits (it starts the new version).
+    pub(super) fn install_update(&mut self, v: crate::update::Version, cx: &mut Context<Self>) {
+        use crate::update::{self, Phase};
+        self.update = Some((v, Phase::Downloading));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ran = cx
+                .background_executor()
+                .spawn(async move { update::download(v).and_then(|setup| update::run_installer(&setup)) })
+                .await;
+            let _ = this.update(cx, |w, cx| match ran {
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    eprintln!("dirigent: update: {e}");
+                    w.update = Some((v, Phase::Failed(e)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn flash(&mut self, text: String, cx: &mut Context<Self>) {
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1500)).await;

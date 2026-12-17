@@ -51,3 +51,11 @@ Name: "{userdesktop}\Dirigent"; Filename: "{app}\dirigent.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\dirigent.exe"; Description: "{cm:LaunchProgram,Dirigent}"; Flags: nowait postinstall skipifsilent
+; Dirigent's own update (crates/app/src/update.rs) runs this silently with /UPDATE=1: start the new version.
+Filename: "{app}\dirigent.exe"; Flags: nowait; Check: IsUpdate
+
+[Code]
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
