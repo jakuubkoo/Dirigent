@@ -1,0 +1,114 @@
+{
+ "id": 12,
+ "jsonrpc": "2.0",
+ "result": [
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 7
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "x",
+   "kind": 10,
+   "label": "x"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 7
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "y",
+   "kind": 10,
+   "label": "y"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 7
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "angle()",
+   "kind": 2,
+   "label": "angle()"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 7
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "angle_to",
+   "kind": 2,
+   "label": "angle_to(\u2026)"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 7
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "angle_to_point",
+   "kind": 2,
+   "label": "angle_to_point(\u2026)"
+  },
+  {
+   "data": {
+    "context": {
+     "triggerCharacter": ".",
+     "triggerKind": 2
+    },
+    "position": {
+     "character": 3,
+     "line": 7
+    },
+    "textDocument": {
+     "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+    }
+   },
+   "insertText": "direction_to",
+   "kind": 2,
+   "label": "direction_to(\u2026)"
+  }
+ ]
+}

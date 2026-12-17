@@ -1,0 +1,28 @@
+{
+ "id": 13,
+ "jsonrpc": "2.0",
+ "result": {
+  "data": {
+   "context": {
+    "triggerCharacter": ".",
+    "triggerKind": 2.0
+   },
+   "position": {
+    "character": 3.0,
+    "line": 7.0
+   },
+   "textDocument": {
+    "uri": "file:///C:/Users/jakub/AppData/Local/Temp/dirigent-lsp-probe/farm.gd"
+   }
+  },
+  "deprecated": false,
+  "documentation": {
+   "kind": "markdown",
+   "value": "\tvar Vector2.x: float\n\nThe vector's X component. Also accessible by using the index position ``0``.\n\n"
+  },
+  "insertText": "x",
+  "kind": 10,
+  "label": "x",
+  "preselect": false
+ }
+}

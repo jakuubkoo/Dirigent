@@ -8,6 +8,13 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Completion in the editor (#62). In a Godot project, `.gd` files ask the running Godot editor's language server:
+  members after `.`, everything in scope while typing, with each item's documentation beside the list. Other files,
+  or Godot not running: words from the open file, after three letters. Ctrl+Space opens it any time; Tab or Enter
+  takes one, Up/Down moves, Esc closes it.
+
+### Added
+
 - Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.
 
 ## [0.5.0] - 2026-12-17

@@ -407,7 +407,37 @@ pub struct FileView {
     go_to: Option<usize>,
     /// A search hit: its 0-based line and the matched text, marked in that line.
     mark: Option<(usize, SharedString)>,
+    /// The word completion popup (editor only): its words, the chosen one, where the typed part starts.
+    completion: Option<Completion>,
 }
+
+struct Completion {
+    items: Vec<Choice>,
+    sel: usize,
+    start: usize,
+    /// From a language server: its whole list for this word start, filtered again as more is typed.
+    all: Option<Arc<Vec<crate::lsp::Item>>>,
+}
+
+#[derive(Clone)]
+struct Choice {
+    label: String,
+    insert: String,
+    kind: &'static str,
+    doc: Option<String>,
+    item: Option<crate::lsp::Item>,
+}
+
+impl Choice {
+    fn word(w: String) -> Self {
+        Choice { label: w.clone(), insert: w, kind: "", doc: None, item: None }
+    }
+}
+
+/// Most items the popup shows at once (Up/Down scroll through the rest).
+const POPUP_ROWS: usize = 10;
+/// Most items kept from a server's list after filtering.
+const MAX_CHOICES: usize = 200;
 
 impl FileView {
     pub fn new(
@@ -437,6 +467,7 @@ impl FileView {
             font_size: m.font_size - z(1.),
             go_to: None,
             mark: None,
+            completion: None,
         }
     }
 
@@ -816,7 +847,30 @@ impl FileView {
             return false;
         }
         let v0 = e.buf.version();
+        let plain = !m.control && !m.shift && !m.alt;
+        // The open popup takes Up/Down/Tab/Enter (Esc: the view's key handler).
+        if let Some(c) = &mut self.completion {
+            match ks.key.as_str() {
+                "up" | "down" if plain => {
+                    let n = c.items.len();
+                    c.sel = if ks.key == "up" { (c.sel + n - 1) % n } else { (c.sel + 1) % n };
+                    self.want_doc(cx);
+                    cx.notify();
+                    return true;
+                }
+                "tab" | "enter" if plain => {
+                    let c = self.completion.take().expect("open");
+                    let cursor = e.buf.cursor();
+                    e.buf.select(c.start, cursor);
+                    e.buf.insert(&c.items[c.sel].insert, false);
+                    return self.after_edit(v0, cx);
+                }
+                _ => {}
+            }
+        }
+        let force = ks.key == "space" && m.control && !m.shift && !m.alt;
         match (ks.key.as_str(), m.control) {
+            _ if force => {}
             ("s", true) if !m.shift && !m.alt => {
                 self.save(false, cx);
                 return true;
@@ -832,7 +886,122 @@ impl FileView {
                 EditKey::Changed | EditKey::Moved => {}
             },
         }
+        // Typing a word character or `.` (or Backspace while it's open) refreshes the popup; anything else closes
+        // it.
+        let typed = !m.control && ks.key_char.as_deref().is_some_and(|s| s.chars().all(crate::complete::is_word));
+        let dot = !m.control && ks.key_char.as_deref() == Some(".");
+        let back = ks.key == "backspace" && self.completion.is_some();
+        if force || typed || dot || back {
+            self.complete(force, dot, cx);
+        } else {
+            self.completion = None;
+        }
+        self.after_edit(v0, cx)
+    }
+
+    /// The popup for the word before the cursor. A Godot script asks Godot's language server (members after `.`,
+    /// everything in scope), its list then filtered here while typing; other files, or Godot not running: words of
+    /// this file (from three letters, or any with Ctrl+Space).
+    fn complete(&mut self, force: bool, dot: bool, cx: &mut Context<Self>) {
+        let Some(e) = self.editor.as_ref().filter(|e| e.buf.selection().is_empty()) else {
+            self.completion = None;
+            return;
+        };
+        let cursor = e.buf.cursor();
+        let (start, prefix) = crate::complete::prefix(&e.buf.rope, cursor);
+        if crate::lsp::godot_root(&self.path).is_some() {
+            // Same word as the server's list: filter it, no new request.
+            if let Some(all) = self.completion.as_ref().filter(|c| c.start == start && !dot).and_then(|c| c.all.clone())
+            {
+                self.completion = server_choices(all, start, &prefix);
+                self.want_doc(cx);
+                return;
+            }
+            if dot || force || !prefix.is_empty() {
+                self.completion = None;
+                self.ask_server(start, dot, force, cx);
+                return;
+            }
+        }
+        self.completion = self.word_choices(force);
+    }
+
+    fn word_choices(&self, force: bool) -> Option<Completion> {
+        let e = self.editor.as_ref()?;
+        let cursor = e.buf.cursor();
+        let (start, prefix) = crate::complete::prefix(&e.buf.rope, cursor);
+        if prefix.chars().count() < crate::complete::MIN_PREFIX && !force {
+            return None;
+        }
+        let items: Vec<Choice> =
+            crate::complete::candidates(&e.buf.rope, &prefix, cursor).into_iter().map(Choice::word).collect();
+        (!items.is_empty()).then_some(Completion { items, sel: 0, start, all: None })
+    }
+
+    /// Godot's completion off the UI thread; shown if the cursor is still in the same word, else dropped. No
+    /// server (the editor isn't running): this file's words.
+    fn ask_server(&mut self, start: usize, dot: bool, force: bool, cx: &mut Context<Self>) {
+        let Some(e) = &self.editor else { return };
+        let (path, text) = (self.path.clone(), e.buf.rope.to_string());
+        let (line, col) = e.buf.line_col(e.buf.cursor());
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { crate::lsp::godot(&path)?.complete(&path, &text, line, col, dot) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                let Some(e) = &v.editor else { return };
+                let (now, prefix) = crate::complete::prefix(&e.buf.rope, e.buf.cursor());
+                if now != start || !e.buf.selection().is_empty() {
+                    return; // moved on meanwhile
+                }
+                v.completion = match got {
+                    Some(items) => server_choices(Arc::new(items), start, &prefix),
+                    None => v.word_choices(force),
+                };
+                v.want_doc(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The selected server item's documentation, fetched once (shown beside the list).
+    fn want_doc(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = &self.completion else { return };
+        let Some(item) = c.items.get(c.sel).filter(|ch| ch.doc.is_none()).and_then(|ch| ch.item.clone()) else {
+            return;
+        };
+        let path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let want = item.clone();
+            let doc = cx.background_executor().spawn(async move { crate::lsp::godot(&path)?.resolve(&want) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(ch) =
+                    v.completion.as_mut().and_then(|c| c.items.iter_mut().find(|ch| ch.item.as_ref() == Some(&item)))
+                {
+                    ch.doc = Some(doc.unwrap_or_default());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Accepts popup item `i` (a click).
+    fn accept(&mut self, i: usize, cx: &mut Context<Self>) {
+        let (Some(c), Some(e)) = (self.completion.take(), &mut self.editor) else { return };
+        let v0 = e.buf.version();
+        let cursor = e.buf.cursor();
+        e.buf.select(c.start, cursor);
+        e.buf.insert(&c.items[i].insert, false);
+        self.after_edit(v0, cx);
+    }
+
+    /// After a key: recolors what changed, keeps the cursor in view.
+    fn after_edit(&mut self, v0: u64, cx: &mut Context<Self>) -> bool {
         crate::perf::key_pressed();
+        let Some(e) = &mut self.editor else { return true };
         if e.buf.version() != v0 {
             for edit in e.buf.take_edits() {
                 editor::shift_spans(&mut e.colors, &edit);
@@ -884,6 +1053,7 @@ impl FileView {
 
     /// Mouse on a text row: place the cursor / select (double click a word, triple click the line).
     fn row_mouse(&mut self, line: usize, raw_col: usize, clicks: usize, extend: bool, cx: &mut Context<Self>) {
+        self.completion = None;
         let Some(e) = &mut self.editor else { return };
         let at = e.buf.pos(line, raw_col);
         let before = (e.buf.cursor(), e.buf.selection());
@@ -1315,6 +1485,7 @@ impl Render for FileView {
                     }))
                     .child(list.size_full())
                     .child(scrollbar(self.scroll.clone(), self.drag.clone(), cx.entity_id()))
+                    .children(self.completion_popup(gutter, focused, cx))
                     .into_any_element()
             }
         } else {
@@ -1332,7 +1503,16 @@ impl Render for FileView {
                 let (ws, me) = (self.workspace.clone(), cx.entity().downgrade());
                 move |ev: &KeyDownEvent, window, cx| {
                     let ks = &ev.keystroke;
-                    if ks.key == "escape" && !ks.modifiers.modified() {
+                    let popup = ks.key == "escape"
+                        && me
+                            .update(cx, |v, cx| {
+                                cx.notify();
+                                v.completion.take().is_some()
+                            })
+                            .unwrap_or(false);
+                    if popup {
+                        cx.stop_propagation();
+                    } else if ks.key == "escape" && !ks.modifiers.modified() {
                         let compare = me.update(cx, |v, cx| {
                             let e = v.editor.as_mut().filter(|e| e.compare.is_some())?;
                             e.compare = None;
@@ -1364,7 +1544,127 @@ impl Render for FileView {
     }
 }
 
+/// A server's list filtered by the typed `prefix` (None when nothing matches).
+fn server_choices(all: Arc<Vec<crate::lsp::Item>>, start: usize, prefix: &str) -> Option<Completion> {
+    let items: Vec<Choice> = crate::lsp::filter(&all, prefix)
+        .into_iter()
+        .take(MAX_CHOICES)
+        .map(|i| {
+            let it = &all[i];
+            Choice {
+                label: it.label.clone(),
+                insert: it.insert.clone(),
+                kind: it.kind,
+                doc: None,
+                item: Some(it.clone()),
+            }
+        })
+        .collect();
+    (!items.is_empty()).then_some(Completion { items, sel: 0, start, all: Some(all) })
+}
+
 impl FileView {
+    /// The completion popup under the typed word (focused editor only).
+    fn completion_popup(&self, gutter: Pixels, focused: bool, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let (c, e) = (self.completion.as_ref()?, self.editor.as_ref()?);
+        if !focused {
+            return None;
+        }
+        let t = theme::get();
+        let (line, col) = e.buf.line_col(c.start);
+        let disp = editor::to_display(&e.buf.line(line), col);
+        let top = self.scroll.0.borrow().base_handle.offset().y;
+        let x = gutter + self.char_width() * disp as f32 - e.hscroll;
+        let y = self.line_height * (line + 1) as f32 + top;
+        // A window of rows that keeps the selection in view.
+        let first = c.sel.saturating_sub(POPUP_ROWS - 1).min(c.items.len().saturating_sub(POPUP_ROWS));
+        let doc = c.items.get(c.sel).and_then(|ch| ch.doc.clone()).filter(|d| !d.is_empty());
+        let more = c.items.len() > POPUP_ROWS;
+        let list = div()
+            .flex_none()
+            .min_w(z(200.))
+            .max_w(z(420.))
+            .py(z(space::XXS))
+            .flex()
+            .flex_col()
+            .rounded(z(radius::MD))
+            .bg(t.bg.elevated)
+            .border_1()
+            .border_color(t.border.strong)
+            .shadow_md()
+            .children(c.items.iter().enumerate().skip(first).take(POPUP_ROWS).map(|(i, ch)| {
+                div()
+                    .id(("completion", i))
+                    .flex()
+                    .gap(z(space::SM))
+                    .px(z(space::SM))
+                    .cursor_pointer()
+                    .text_color(if i == c.sel { t.text.primary } else { t.text.muted })
+                    .when(i == c.sel, |d| d.bg(t.bg.selected_focus))
+                    .hover(|s| s.bg(t.bg.hover))
+                    .child(div().flex_1().min_w_0().truncate().child(ch.label.clone()))
+                    .when(!ch.kind.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::UI_FONT)
+                                .text_size(z(text_size::XS))
+                                .text_color(t.text.dim)
+                                .child(ch.kind),
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            v.accept(i, cx);
+                        }),
+                    )
+            }))
+            .child(
+                div()
+                    .px(z(space::SM))
+                    .pt(z(space::XXS))
+                    .font_family(theme::UI_FONT)
+                    .text_size(z(text_size::XS))
+                    .text_color(t.text.dim)
+                    .child(if more {
+                        format!("{} of {} · Tab / Enter · Esc", c.sel + 1, c.items.len())
+                    } else {
+                        "Tab / Enter · Esc".to_string()
+                    }),
+            );
+        Some(
+            div()
+                .absolute()
+                .left(x - z(space::SM))
+                .top(y)
+                .flex()
+                .items_start()
+                .gap(z(space::XS))
+                .font_family(MONO_FONT)
+                .text_size(self.font_size)
+                .child(list)
+                .children(doc.map(|d| {
+                    div()
+                        .flex_none()
+                        .w(z(420.))
+                        .max_h(self.line_height * POPUP_ROWS as f32)
+                        .overflow_hidden()
+                        .p(z(space::SM))
+                        .rounded(z(radius::MD))
+                        .bg(t.bg.elevated)
+                        .border_1()
+                        .border_color(t.border.strong)
+                        .shadow_md()
+                        .font_family(theme::UI_FONT)
+                        .text_size(z(text_size::SM))
+                        .text_color(t.text.muted)
+                        .children(d.lines().map(|l| div().child(l.trim_start_matches('\t').to_string())))
+                })),
+        )
+    }
+
     fn read_only_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
         match (&self.content, self.failed) {
