@@ -1,0 +1,41 @@
+name: Bug report
+description: Something in Dirigent does not work as it should
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Dirigent version
+      description: "`dirigent --version`, or the release you installed"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux (Wayland)
+        - Linux (X11)
+        - Windows 11, WSL tab
+        - Windows 11, native shell tab
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Distro, shell and Claude Code version
+      placeholder: "Ubuntu 24.04 in WSL, zsh, Claude Code 2.1.351"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. Open a project\n2. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+      description: Screenshots help a lot.
+    validations:
+      required: true
