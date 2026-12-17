@@ -28,6 +28,9 @@ impl Render for Workspace {
         let main = match (&self.overlay, self.tabs.get(self.active)) {
             (Some(Overlay::Diff(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::File(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+            (Some(Overlay::Terminal(v, _)), _) => {
+                v.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+            }
             (Some(Overlay::Settings(v)), _) => {
                 v.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
@@ -95,6 +98,7 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|w, _: &NewSession, window, cx| w.open_new_session(window, cx)))
             .on_action(cx.listener(|w, _: &NewInProject, window, cx| w.new_in_project(window, cx)))
+            .on_action(cx.listener(|w, _: &NewTerminal, window, cx| w.ctrl_t(window, cx)))
             .on_action(cx.listener(|w, _: &CloseSession, window, cx| w.close_active(window, cx)))
             .on_action(cx.listener(|w, _: &NextSession, window, cx| w.cycle(1, window, cx)))
             .on_action(cx.listener(|w, _: &PrevSession, window, cx| w.cycle(-1, window, cx)))
@@ -830,9 +834,10 @@ impl Workspace {
         };
         let shown = match &self.overlay {
             Some(Overlay::File(f)) => Some(f.entity_id()),
+            Some(Overlay::Terminal(v, _)) => Some(v.entity_id()),
             _ => None,
         };
-        let has_files = !tab.files.is_empty();
+        let has_files = !tab.files.is_empty() || !tab.terms.is_empty();
         let on_terminal = self.overlay.is_none();
         let session = div()
             .id("session-name")
@@ -860,13 +865,20 @@ impl Workspace {
                     },
                 )
             });
-        let files = if has_files { self.file_tab_list(shown, cx) } else { Vec::new() };
+        let mut files = self.term_tab_list(shown, cx);
+        files.extend(self.file_tab_list(shown, cx));
+        let plus = icon_button("new-terminal", icon::PLUS, false)
+            .occlude()
+            .flex_none()
+            .tooltip(tip("New terminal  Ctrl+T"))
+            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.new_terminal(window, cx)));
         ui::overlay_header()
             .when(has_files, |d| d.pl(z(0.)).gap(z(0.)))
             .child(session)
             .when(has_files, |d| {
                 d.child(div().id("file-tabs").flex().h_full().min_w_0().overflow_x_scroll().children(files))
             })
+            .child(div().flex_none().px(z(space::XS)).child(plus))
             .children(state.map(|(label, color)| {
                 div()
                     .ml_auto()
@@ -882,6 +894,65 @@ impl Workspace {
                         None => label.to_string(),
                     }))
             }))
+    }
+
+    /// The active session's extra shells (Ctrl+T) for the header row, "Terminal 2" on: the session's own is 1.
+    fn term_tab_list(&self, shown: Option<gpui::EntityId>, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
+        let t = theme::get();
+        let Some(tab) = self.tabs.get(self.active) else { return Vec::new() };
+        tab.terms
+            .iter()
+            .enumerate()
+            .map(|(n, v)| {
+                let id = v.entity_id();
+                let active = Some(id) == shown;
+                let view = v.clone();
+                div()
+                    .id(gpui::ElementId::NamedInteger("term-tab".into(), id.as_u64()))
+                    .group("term-tab")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .h_full()
+                    .pl(z(space::MD))
+                    .pr(z(space::SM))
+                    .border_t_2()
+                    .when(active, |d| d.bg(t.bg.base).border_color(t.accent).text_color(t.text.primary))
+                    .when(!active, |d| {
+                        d.text_color(t.text.muted)
+                            .border_color(gpui::transparent_black())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg.hover))
+                    })
+                    .child(ui::icon(icon::TERMINAL, 13., t.text.dim))
+                    .child(format!("Terminal {}", n + 2))
+                    .child(
+                        div()
+                            .id(gpui::ElementId::NamedInteger("term-tab-close".into(), id.as_u64()))
+                            .flex_none()
+                            .p(z(space::XXS))
+                            .rounded(z(radius::SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg.selected))
+                            .when(!active, |d| d.invisible().group_hover("term-tab", |s| s.visible()))
+                            .tooltip(tip("Close (ends the shell)"))
+                            .child(ui::icon(icon::CLOSE, 11., t.text.muted))
+                            .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                w.close_term(id, window, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.show_term(view.clone(), window, cx)))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |w, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            w.close_term(id, window, cx);
+                        }),
+                    )
+            })
+            .collect()
     }
 
     /// The active session's file tabs for the header row; `shown` is the one over the terminal.

@@ -89,8 +89,8 @@ pub(super) enum MenuKind {
     ProjectColor,
     /// Right click / Shift+F10 on a session row: the tab id.
     Session(usize),
-    /// Right click in a session's terminal: the tab id.
-    Terminal(usize),
+    /// A terminal's context menu: its view (the session's own shell or an extra one).
+    Terminal(EntityId),
     /// Right click on a dock's panel tab.
     Panel(crate::layout::Panel),
     /// The Changes panel's ⋯ and Commit ▾ (root = the repo).
@@ -464,8 +464,7 @@ impl Workspace {
 
     /// Right click in a terminal (Shift+right click while its app takes the mouse): Copy / Paste / Select all.
     pub fn open_terminal_menu(&mut self, view_id: EntityId, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(i) = self.tab_of_view(view_id) else { return };
-        self.menu = Some(Menu { root: PathBuf::new(), kind: MenuKind::Terminal(self.tabs[i].id), at, sel: None });
+        self.menu = Some(Menu { root: PathBuf::new(), kind: MenuKind::Terminal(view_id), at, sel: None });
         cx.notify();
     }
 
@@ -509,7 +508,7 @@ impl Workspace {
                     .collect()
             }
             MenuKind::Terminal(id) => {
-                let view = self.tab_idx(id).and_then(|i| self.tabs[i].view.as_ref());
+                let view = self.terminal(id);
                 let mut v = Vec::new();
                 if view.is_some_and(|v| v.read(cx).has_selection()) {
                     v.push(("copy", "Copy".into(), "Ctrl+Shift+C"));
@@ -593,7 +592,7 @@ impl Workspace {
         let Some(menu) = self.menu.take() else { return };
         let root = menu.root;
         if let MenuKind::Terminal(id) = menu.kind {
-            if let Some(view) = self.tab_idx(id).and_then(|i| self.tabs[i].view.clone()) {
+            if let Some(view) = self.terminal(id) {
                 view.update(cx, |v, cx| match action {
                     "copy" => v.copy(cx),
                     "paste" => v.paste_clipboard(cx),

@@ -8,6 +8,10 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- More terminals per session: Ctrl+T (or the + in the session header) opens another shell in the session's
+  directory (inside WSL, its distro) as a tab next to the session's own; the x, a middle click or `exit` closes it.
+  Not restored after a restart, and Claude started there isn't tracked. Settings → Terminal can give Ctrl+T back to
+  the terminal (Claude Code's task list).
 - Custom title bar (Settings → Layout, on by default on Windows): Dirigent's own bar replaces the system title
   bar, with the window buttons at its right. On Windows, snapping and the window menu work as before.
 - The project picker (Ctrl+Shift+T) lists each project's three newest Claude sessions under it: Enter or a

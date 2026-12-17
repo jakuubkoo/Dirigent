@@ -32,6 +32,7 @@ actions!(
     [
         NewSession,
         NewInProject,
+        NewTerminal,
         CloseSession,
         NextSession,
         PrevSession,
@@ -92,6 +93,9 @@ struct Tab {
     /// The file tabs above the preview, in order (the shown one is the overlay). Only the shown one may have
     /// unsaved edits: leaving it asks first, like any other way out of the editor.
     files: Vec<Entity<FileView>>,
+    /// More shells in the session (Ctrl+T), tabs after the session's own in the header row. Plain shells: no
+    /// Claude hooks, their `cd` doesn't move the session. ponytail: not restored after a restart.
+    terms: Vec<Entity<TerminalView>>,
     claude_session: Option<String>,
     claude_args: Vec<String>,
     /// The git repo `cwd` is in (resolved off-thread when the tab spawns and on every cwd change).
@@ -158,6 +162,8 @@ enum Overlay {
     Diff(Entity<DiffView>),
     File(Entity<FileView>),
     Settings(Entity<crate::settings_view::SettingsView>),
+    /// One of the session's extra shells (`Tab::terms`); its session goes invisible when it is dropped.
+    Terminal(Entity<TerminalView>, std::rc::Rc<Session>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -1162,7 +1168,7 @@ impl Workspace {
         self.pending = None;
         self._resize_task = None;
         let mut n = 0;
-        for view in self.tabs.iter().filter_map(|t| t.view.clone()) {
+        for view in self.terminals() {
             n += view.update(cx, |v, _| v.resize_to(size)) as u64;
         }
         crate::perf::pty_resizes(n);
@@ -1213,6 +1219,7 @@ impl Workspace {
             dir_missing,
             view: None,
             files: Vec::new(),
+            terms: Vec::new(),
             claude_session,
             claude_args,
             repo: TabRepo::Unknown,
@@ -1727,6 +1734,8 @@ impl Workspace {
     pub fn restart(&mut self, view_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.tab_of_view(view_id) {
             self.restart_tab(i, window, cx);
+        } else {
+            self.close_term(view_id, window, cx); // an extra shell that exited: its tab goes
         }
     }
 
@@ -2106,6 +2115,91 @@ impl Workspace {
 
     fn tab_of_view(&self, view_id: EntityId) -> Option<usize> {
         self.tabs.iter().position(|t| t.view.as_ref().is_some_and(|v| v.entity_id() == view_id))
+    }
+
+    /// Every spawned terminal: the sessions' own shells and their extra ones.
+    fn terminals(&self) -> Vec<Entity<TerminalView>> {
+        self.tabs.iter().flat_map(|t| t.view.iter().chain(&t.terms)).cloned().collect()
+    }
+
+    /// A terminal by its view id, the session's own shell or an extra one (the terminal's context menu).
+    pub(super) fn terminal(&self, view_id: EntityId) -> Option<Entity<TerminalView>> {
+        self.terminals().into_iter().find(|v| v.entity_id() == view_id)
+    }
+
+    /// Ctrl+T: a new terminal, or (`terminal.ctrl_t_new_terminal` off) ^T to the terminal on screen, as if unbound.
+    pub fn ctrl_t(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.ctrl_t_new_terminal {
+            return self.new_terminal(window, cx);
+        }
+        let shown = match &self.overlay {
+            Some(Overlay::Terminal(v, _)) => Some(v.clone()),
+            None => self.tabs.get(self.active).and_then(|t| t.view.clone()),
+            _ => None,
+        };
+        if let Some(v) = shown.filter(|v| v.focus_handle(cx).is_focused(window)) {
+            v.update(cx, |v, cx| v.type_bytes(b"\x14", cx));
+        }
+    }
+
+    /// One more shell in the active session (its directory; inside WSL, its distro), shown at once.
+    pub fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let i = self.active;
+        if i >= self.tabs.len() {
+            return;
+        }
+        let Some(session) = self.spawn_plain(i) else { return };
+        if self.settings.scrollback != Settings::default().scrollback {
+            session.set_scrollback(self.settings.scrollback);
+        }
+        let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
+        let view = cx.new(|cx| TerminalView::new(session, metrics, ws, cx));
+        self.tabs[i].terms.push(view.clone());
+        self.show_term(view, window, cx);
+    }
+
+    /// A terminal tab clicked: an extra shell is shown over the session's own.
+    pub(super) fn show_term(&mut self, view: Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.overlay, Some(Overlay::Terminal(v, _)) if *v == view) {
+            return;
+        }
+        let session = view.read(cx).session.clone();
+        self.show_overlay(Overlay::Terminal(view, session), window, cx);
+    }
+
+    /// An extra shell's x, a middle click or its exit: the shell is killed (off-thread, on drop); when shown, the
+    /// session's own shell comes back.
+    pub(super) fn close_term(&mut self, view_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.terms.iter().any(|v| v.entity_id() == view_id)) else {
+            return;
+        };
+        tab.terms.retain(|v| v.entity_id() != view_id);
+        if matches!(&self.overlay, Some(Overlay::Terminal(v, _)) if v.entity_id() == view_id) {
+            self.close_overlay(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A plain shell for tab `i`'s extra terminal: its directory and, inside WSL, its distro; no Claude hooks.
+    fn spawn_plain(&self, i: usize) -> Option<Session> {
+        let tab = &self.tabs[i];
+        let dir = if tab.dir_missing { home() } else { tab.cwd.clone() };
+        #[cfg(windows)]
+        if let Some(distro) = &tab.wsl {
+            let linux = git::wsl::to_linux(&dir.to_string_lossy()).unwrap_or_else(|| "~".into());
+            let mut cmd = session::CommandBuilder::new("wsl.exe");
+            cmd.args(["-d", distro, "--cd", &linux]);
+            cmd.env_remove("WSL_UTF8");
+            let opts = session::Opts { any_host: true, on_prompt: None };
+            return Session::spawn_command_with(cmd, &agent::runtime_dir(), self.applied, opts)
+                .map_err(|e| eprintln!("dirigent: couldn't start WSL ({distro}): {e}"))
+                .ok();
+        }
+        #[cfg(unix)]
+        let session = Session::spawn(&dir, self.applied, &[]);
+        #[cfg(windows)]
+        let session = Session::spawn_command(crate::shell::command(self.settings.shell), &dir, self.applied);
+        session.map_err(|e| eprintln!("dirigent: couldn't start a shell: {e}")).ok()
     }
 
     /// Saves at most 500 ms after the first unsaved change (not re-armed by later ones, so a steady stream of
@@ -2654,7 +2748,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(i) = self.tab_of_view(view_id) else { return };
+        // An extra shell's paths resolve against its session's directory too.
+        let term_tab = || self.tabs.iter().position(|t| t.terms.iter().any(|v| v.entity_id() == view_id));
+        let Some(i) = self.tab_of_view(view_id).or_else(term_tab) else { return };
         let joined = match raw.strip_prefix("~/") {
             Some(rest) => home().join(rest),
             None => self.tabs[i].cwd.join(&raw),
@@ -2718,7 +2814,7 @@ impl Workspace {
             self.flash(format!("Zoom {}%", new.ui_zoom), cx);
         }
         if old.scrollback != new.scrollback {
-            for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+            for view in self.terminals() {
                 view.read(cx).session.set_scrollback(new.scrollback);
             }
         }
@@ -2885,7 +2981,7 @@ impl Workspace {
         window.set_rem_size(gpui::px(16. * crate::theme::zoom())); // unscaled: this is the scaling
         self.metrics = Metrics::new(window, self.settings.font_size);
         let m = self.metrics.clone();
-        for view in self.tabs.iter().filter_map(|t| t.view.clone()) {
+        for view in self.terminals() {
             let m = m.clone();
             view.update(cx, |v, cx| v.set_metrics(m, cx));
         }
@@ -2893,7 +2989,7 @@ impl Workspace {
             Some(Overlay::Diff(v)) => v.update(cx, |v, cx| v.set_metrics(&m, cx)),
             Some(Overlay::File(v)) => v.update(cx, |v, cx| v.set_metrics(&m, cx)),
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
-            None => {}
+            Some(Overlay::Terminal(..)) | None => {} // terminals: above
         }
         // Cached views replay their last frame until notified: every one of them lays out again, once.
         self.git_panel.update(cx, |_, cx| cx.notify());
@@ -2906,14 +3002,14 @@ impl Workspace {
 
     /// A theme switch: every cached view (they replay their last frame until notified) renders once more.
     fn repaint_all(&mut self, cx: &mut Context<Self>) {
-        for view in self.tabs.iter().filter_map(|t| t.view.clone()) {
+        for view in self.terminals() {
             view.update(cx, |_, cx| cx.notify());
         }
         match &self.overlay {
             Some(Overlay::Diff(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::File(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
-            None => {}
+            Some(Overlay::Terminal(..)) | None => {}
         }
         self.git_panel.update(cx, |_, cx| cx.notify());
         self.files_panel.update(cx, |_, cx| cx.notify());
@@ -3040,6 +3136,11 @@ impl Workspace {
             Overlay::Diff(v) => v.focus_handle(cx),
             Overlay::File(v) => v.focus_handle(cx),
             Overlay::Settings(v) => v.focus_handle(cx),
+            Overlay::Terminal(v, session) => {
+                session.set_visible(true);
+                v.update(cx, |_, cx| cx.notify());
+                v.focus_handle(cx)
+            }
         };
         self.overlay = Some(overlay);
         self.overlay_seen = self.overlay_repo(cx).map_or(0, |r| self.repos.refreshes(&r));
@@ -3054,7 +3155,7 @@ impl Workspace {
         match self.overlay.as_ref()? {
             Overlay::Diff(d) => Some(d.read(cx).root.clone()),
             Overlay::File(f) => f.read(cx).repo.clone(),
-            Overlay::Settings(_) => None,
+            Overlay::Settings(_) | Overlay::Terminal(..) => None,
         }
     }
 
@@ -3163,6 +3264,9 @@ impl Workspace {
         self.overlay_gen.fetch_add(1, Ordering::Relaxed);
         self.overlay_cancel.store(1, Ordering::Relaxed);
         self._overlay_task = None;
+        if let Some(Overlay::Terminal(_, session)) = &self.overlay {
+            session.set_visible(false); // not on screen: wakes only for the unread flip
+        }
         self.overlay.take().is_some()
     }
 
@@ -3174,7 +3278,7 @@ impl Workspace {
         self.overlay_cancel = Default::default();
         let (cancel, cache) = (self.overlay_cancel.clone(), self.syntax_cache.clone());
         match self.overlay.clone() {
-            None | Some(Overlay::Settings(_)) => {}
+            None | Some(Overlay::Settings(_)) | Some(Overlay::Terminal(..)) => {}
             Some(Overlay::Diff(view)) => {
                 let (root, old, prev, settled) = {
                     let v = view.read(cx);
@@ -3589,6 +3693,7 @@ impl Workspace {
             Some(Overlay::Diff(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::File(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::Settings(v)) => Some(v.focus_handle(cx)),
+            Some(Overlay::Terminal(v, _)) => Some(v.focus_handle(cx)),
             None => self.tabs.get(self.active).and_then(|t| t.view.as_ref()).map(|v| v.focus_handle(cx)),
         };
         if let Some(f) = focus {
