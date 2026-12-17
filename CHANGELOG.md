@@ -6,6 +6,12 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Appearance (#73): an accent color (`#rrggbb`) over the theme's, the interface font and the code font
+  (terminals, editor, diffs), any installed font by name. They apply at once; a misspelled font name is refused
+  with the installed names that come close.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

@@ -3038,6 +3038,12 @@ impl Workspace {
         let old = std::mem::replace(&mut self.settings, new.clone());
         // Also after a reload of the theme files (new theme, same name).
         let (theme, _) = crate::theme::resolve(&new.theme, &self.user_themes);
+        let theme = crate::theme::with_accent(theme, &new.accent);
+        if (&old.ui_font, &old.mono_font) != (&new.ui_font, &new.mono_font) {
+            crate::theme::set_fonts(&new.ui_font, &new.mono_font);
+            self.metrics_stale = true;
+            self.repaint_all(cx);
+        }
         if !std::ptr::eq(theme, crate::theme::get()) {
             crate::theme::set(theme);
             self.repaint_all(cx);
