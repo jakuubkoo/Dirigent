@@ -401,7 +401,7 @@ impl TerminalView {
         let _ = cx; // no primary selection
     }
 
-    fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
         if text.is_empty() || self.session.is_exited() {
             return;
         }
