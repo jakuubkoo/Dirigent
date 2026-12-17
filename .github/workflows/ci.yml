@@ -44,7 +44,11 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends $(scripts/install.sh --print-deps)
       - run: rustup toolchain install
+      # Caches are saved on main only (each push there); PRs restore them. Saving a Windows target/ took minutes
+      # after every PR run.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets --locked -- -D warnings
       # Tests that open a window are #[ignore]d.
       - run: cargo test --locked
@@ -61,6 +65,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets --locked -- -D warnings
       # ConPTY sessions, PowerShell/cmd cwd reports, named pipes; window tests are #[ignore]d. All crates even when
       # one fails: the Windows suite still finds its gaps. DIRIGENT_TEST_VHD: Recycle Bin tests attach a fresh VHD and a
@@ -82,6 +88,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install && rustup target add x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p hook --target x86_64-unknown-linux-musl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -114,6 +122,8 @@ jobs:
           additional-packages: git
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The spawn count in wsl_refresh_cost is process-wide: one test at a time.
       - run: cargo test --locked -p git --test wsl -- --test-threads=1 --nocapture
       - run: cargo test --locked -p hook --test bin wsl_ -- --nocapture
