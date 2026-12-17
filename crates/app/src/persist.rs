@@ -71,6 +71,13 @@ pub struct TabState {
     /// Windows: the WSL distro its shell runs in (also after `cd /mnt/c/…`). Never written elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl: Option<String>,
+    /// How many extra shells (Ctrl+T) the session had: started again in its directory when it is first shown.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub terms: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -311,6 +318,7 @@ mod tests {
                     files: vec![("/home/x/api/src/a.rs".into(), crate::changes::Touch { via_command: true })],
                 }),
                 wsl: None,
+                terms: 2,
             }],
             active: 0,
             window: Some(WindowState { mode: WindowMode::Maximized, x: 10., y: 20., w: 1200., h: 750. }),

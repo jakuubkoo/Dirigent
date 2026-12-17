@@ -94,8 +94,11 @@ struct Tab {
     /// unsaved edits: leaving it asks first, like any other way out of the editor.
     files: Vec<Entity<FileView>>,
     /// More shells in the session (Ctrl+T), tabs after the session's own in the header row. Plain shells: no
-    /// Claude hooks, their `cd` doesn't move the session. ponytail: not restored after a restart.
+    /// Claude hooks, their `cd` doesn't move the session. A restart starts as many again, in the session's
+    /// directory (ponytail: not each shell's own; plain shells report no cwd).
     terms: Vec<Entity<TerminalView>>,
+    /// Restored extra shells not started yet: they start with the session's own shell (`ensure_spawned`).
+    pending_terms: usize,
     claude_session: Option<String>,
     claude_args: Vec<String>,
     /// The git repo `cwd` is in (resolved off-thread when the tab spawns and on every cwd change).
@@ -752,6 +755,7 @@ impl Workspace {
                 };
                 let i = this.add_tab(custom, t.cwd, t.claude_session, t.claude_args, t.expanded);
                 this.tabs[i].auto = t.auto;
+                this.tabs[i].pending_terms = t.terms;
                 if let Some(d) = &t.wsl {
                     this.tabs[i]._wsl_server = Some(git::wsl::Hold::new(d));
                     this.tabs[i].wsl = t.wsl;
@@ -1247,6 +1251,7 @@ impl Workspace {
             view: None,
             files: Vec::new(),
             terms: Vec::new(),
+            pending_terms: 0,
             claude_session,
             claude_args,
             repo: TabRepo::Unknown,
@@ -1281,6 +1286,11 @@ impl Workspace {
             view.update(cx, |v, cx| v.set_banner(Some(Banner::Resume(cmd)), cx));
         }
         self.tabs[i].view = Some(view.clone());
+        for _ in 0..std::mem::take(&mut self.tabs[i].pending_terms) {
+            if let Some(term) = self.spawn_term(i, cx) {
+                self.tabs[i].terms.push(term);
+            }
+        }
         self.resolve_repo(i, cx);
         view
     }
@@ -2179,19 +2189,25 @@ impl Workspace {
         if i >= self.tabs.len() {
             return;
         }
-        let Some(session) = self.spawn_plain(i) else { return };
+        let Some(view) = self.spawn_term(i, cx) else { return };
+        self.tabs[i].terms.push(view.clone());
+        self.show_term(view, window, cx);
+        self.mark_dirty(cx);
+    }
+
+    /// An extra shell's view for tab `i` (not added to its terms, not shown).
+    fn spawn_term(&self, i: usize, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
+        let session = self.spawn_plain(i)?;
         if self.settings.scrollback != Settings::default().scrollback {
             session.set_scrollback(self.settings.scrollback);
         }
         let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
         let unix = cfg!(unix) || self.tabs[i].wsl.is_some();
-        let view = cx.new(|cx| {
+        Some(cx.new(|cx| {
             let mut v = TerminalView::new(session, metrics, ws, cx);
             v.unix = unix;
             v
-        });
-        self.tabs[i].terms.push(view.clone());
-        self.show_term(view, window, cx);
+        }))
     }
 
     /// A terminal tab clicked: an extra shell is shown over the session's own.
@@ -2213,6 +2229,7 @@ impl Workspace {
         if matches!(&self.overlay, Some(Overlay::Terminal(v, _)) if v.entity_id() == view_id) {
             self.close_overlay(window, cx);
         }
+        self.mark_dirty(cx);
         cx.notify();
     }
 
@@ -2277,6 +2294,7 @@ impl Workspace {
                     expanded: t.tree.expanded.iter().cloned().collect(),
                     changes: self.tracker.saved(t.id as u32),
                     wsl: t.wsl.clone(),
+                    terms: t.terms.len() + t.pending_terms,
                 })
                 .collect(),
             active: self.active.min(self.tabs.len().saturating_sub(1)),

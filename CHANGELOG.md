@@ -6,6 +6,10 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added
