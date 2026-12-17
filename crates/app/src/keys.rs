@@ -27,6 +27,9 @@ macro_rules! shortcuts {
 shortcuts![
     ("ctrl-shift-t", NewSession, "New session (project picker)"),
     ("ctrl-shift-n", NewInProject, "New session in the current project"),
+    // Takes Ctrl+T from the terminal (readline's transpose-chars, Claude Code's task list toggle) unless
+    // `terminal.ctrl_t_new_terminal` is off: then the action types ^T itself (`Workspace::ctrl_t`).
+    ("ctrl-t", NewTerminal, "New terminal in this session"),
     ("ctrl-shift-w", CloseSession, "Close session"),
     ("ctrl-tab", NextSession, "Next session"),
     ("ctrl-shift-tab", PrevSession, "Previous session"),

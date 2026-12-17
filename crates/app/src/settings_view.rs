@@ -58,6 +58,7 @@ enum Key {
     Scrollback,
     #[cfg(windows)]
     Shell,
+    CtrlT,
     NeedsYou,
     Done,
     Sound,
@@ -136,6 +137,13 @@ const ITEMS: &[Item] = &[
         label: "Shell",
         desc: "What new sessions run. Automatic: PowerShell 7 when installed, else Windows PowerShell. Git Bash comes with Git for Windows.",
         ctl: Ctl::Choice(&["Automatic", "PowerShell 7", "Windows PowerShell", "Command Prompt", "Git Bash"]),
+    },
+    Item {
+        key: Key::CtrlT,
+        cat: Cat::Terminal,
+        label: "Ctrl+T opens a new terminal",
+        desc: "Another shell in the session, as a tab in its header. Off: Ctrl+T reaches the terminal as before (Claude Code's task list, the shell's transpose); the + in the session header still opens one.",
+        ctl: Ctl::Toggle,
     },
     Item {
         key: Key::NeedsYou,
@@ -263,6 +271,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::Scrollback => Val::Num(s.scrollback as f64),
         #[cfg(windows)]
         Key::Shell => Val::Choice(SHELLS.iter().position(|&x| x == s.shell).unwrap_or(0)),
+        Key::CtrlT => Val::Bool(s.ctrl_t_new_terminal),
         Key::NeedsYou => Val::Bool(n.needs_you),
         Key::Done => Val::Bool(n.done),
         Key::Sound => Val::Bool(n.sound),
@@ -289,6 +298,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::Scrollback, Val::Num(n)) => s.scrollback = n as usize,
         #[cfg(windows)]
         (Key::Shell, Val::Choice(i)) => s.shell = SHELLS[i.min(SHELLS.len() - 1)],
+        (Key::CtrlT, Val::Bool(b)) => s.ctrl_t_new_terminal = b,
         (Key::NeedsYou, Val::Bool(b)) => s.notifications.needs_you = b,
         (Key::Done, Val::Bool(b)) => s.notifications.done = b,
         (Key::Sound, Val::Bool(b)) => s.notifications.sound = b,

@@ -115,6 +115,9 @@ pub struct Settings {
     pub font_size: f32,
     pub scrollback: usize,
     pub shell: Shell,
+    /// `terminal.ctrl_t_new_terminal`: Ctrl+T opens another terminal in the session; off, it reaches the shell and
+    /// Claude Code (its task list toggle) as before.
+    pub ctrl_t_new_terminal: bool,
     pub notifications: Notifications,
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
@@ -166,6 +169,7 @@ impl Default for Settings {
             font_size: crate::theme::TERMINAL_FONT_SIZE,
             scrollback: 10_000,
             shell: Shell::Auto,
+            ctrl_t_new_terminal: true,
             notifications: Notifications::default(),
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
@@ -183,7 +187,7 @@ impl Default for Settings {
 /// Every key: (section, key). Anything else in the file gets an "unknown" note.
 const KEYS: &[(&str, &[&str])] = &[
     ("general", &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom"]),
-    ("terminal", &["font_size", "scrollback", "shell"]),
+    ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal"]),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
@@ -203,7 +207,12 @@ impl Settings {
                     "plus_opens": s.plus_opens,
                     "ui_zoom": s.ui_zoom,
                 },
-                "terminal": { "font_size": s.font_size, "scrollback": s.scrollback, "shell": s.shell },
+                "terminal": {
+                    "font_size": s.font_size,
+                    "scrollback": s.scrollback,
+                    "shell": s.shell,
+                    "ctrl_t_new_terminal": s.ctrl_t_new_terminal,
+                },
                 "notifications": {
                     "needs_you": s.notifications.needs_you,
                     "done": s.notifications.done,
@@ -299,6 +308,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             "\"auto\", \"pwsh\", \"powershell\", \"cmd\" or \"git-bash\"",
             |_| true,
         ),
+        ctrl_t_new_terminal: g.get("terminal", "ctrl_t_new_terminal", d.ctrl_t_new_terminal, "true or false", |_| true),
         notifications: Notifications {
             needs_you: g.get("notifications", "needs_you", d.notifications.needs_you, "true or false", |_| true),
             done: g.get("notifications", "done", d.notifications.done, "true or false", |_| true),
@@ -637,6 +647,7 @@ mod tests {
             font_size: 15.,
             scrollback: 500,
             shell: Shell::GitBash,
+            ctrl_t_new_terminal: false,
             notifications: Notifications { needs_you: false, done: true, sound: true },
             diff_mode: DiffMode::Split,
             split_style: SplitStyle::Classic,

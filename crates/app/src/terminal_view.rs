@@ -279,7 +279,7 @@ impl TerminalView {
 
     /// Typed or pasted input to the shell: the view jumps back to the bottom and a banner gives way (Enter must not
     /// type its command after a line typed meanwhile).
-    fn type_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+    pub(crate) fn type_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.set_banner(None, cx);
         if self.session.term.lock().grid().display_offset() != 0 {
             self.session.scroll_to_bottom();
