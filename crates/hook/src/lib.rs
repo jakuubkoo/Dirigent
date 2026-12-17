@@ -131,6 +131,9 @@ pub enum Kind {
         /// UserPromptSubmit: a short title made from the prompt (`notice::prompt_title`), never the whole prompt.
         #[serde(default)]
         title: Option<String>,
+        /// ExitPlanMode (Pre-/PostToolUse, PermissionRequest): the whole plan, Markdown. Absent above `MAX_PLAN`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
     },
     /// The arguments `claude` was started with in this tab (sent by the shim before it execs claude).
     Argv { args: Vec<String> },
@@ -158,6 +161,10 @@ pub struct Limit {
 
 /// Tools whose path field is only read: they never mark a file as changed by the agent.
 const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead", "WebFetch", "WebSearch", "TodoWrite"];
+
+/// Longest plan carried, as JSON (escaped): the message must stay under the app's 64 KiB read. A longer one is still
+/// in Claude's plan file (`tool_input.planFilePath`).
+const MAX_PLAN: usize = 48 * 1024;
 
 /// Extracts the few fields the app needs from a hook (`mode == "hook"`) or statusLine (`"status"`) payload.
 pub fn parse(mode: &str, json: &str) -> Option<Kind> {
@@ -187,6 +194,10 @@ pub fn parse(mode: &str, json: &str) -> Option<Kind> {
                     };
                     abs.to_str().map(str::to_owned)
                 });
+            let plan = (v["tool_name"] == "ExitPlanMode")
+                .then(|| s(&v["tool_input"]["plan"]))
+                .flatten()
+                .filter(|p| serde_json::to_string(p).is_ok_and(|j| j.len() <= MAX_PLAN));
             let title = v["prompt"].as_str().filter(|_| event == "UserPromptSubmit").and_then(notice::prompt_title);
             // SessionEnd's `reason` rides in notification_type (`clear`, `resume`, `prompt_input_exit`, `other`, …).
             let notification_type =
@@ -201,6 +212,7 @@ pub fn parse(mode: &str, json: &str) -> Option<Kind> {
                 tool_use_id: s(&v["tool_use_id"]),
                 path,
                 title,
+                plan,
             })
         }
         "status" => {
@@ -371,6 +383,28 @@ mod tests {
         assert_eq!(notification_type.as_deref(), Some("other"), "SessionEnd's reason");
     }
 
+    #[test]
+    fn exit_plan_mode_carries_the_plan() {
+        let Some(Kind::Hook { tool, plan, .. }) = parse("hook", &fixture("hook_PermissionRequest_ExitPlanMode")) else {
+            panic!()
+        };
+        assert_eq!(tool, None, "PermissionRequest isn't a ToolUse event");
+        assert!(plan.unwrap().starts_with("1. Create `hello.py`"));
+        let Some(Kind::Hook { plan, .. }) = parse("hook", &fixture("hook_PermissionRequest")) else { panic!() };
+        assert_eq!(plan, None, "other tools");
+        // Quotes double when escaped: the cap counts the escaped text.
+        let pre = |n: usize| {
+            let input = serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode", "cwd": "/".repeat(4096),
+                "session_id": "00000000-0000-4000-8000-000000000001", "tool_use_id": "toolu_0186cafmXpAWc5UVv77mp4xn",
+                "tool_input": {"plan": "\"".repeat(n)}});
+            parse("hook", &input.to_string()).unwrap()
+        };
+        let Kind::Hook { plan: None, .. } = pre(MAX_PLAN / 2) else { panic!("over the cap") };
+        let kind @ Kind::Hook { plan: Some(_), .. } = pre(MAX_PLAN / 2 - 1) else { panic!("at the cap") };
+        let wire = serde_json::to_vec(&Msg { tab: u32::MAX, kind, seq: Some(u64::MAX) }).unwrap();
+        assert!(wire.len() < 64 * 1024, "the largest plan still fits the app's read: {}", wire.len());
+    }
+
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
     }
@@ -488,6 +522,7 @@ mod tests {
             tool_use_id: None,
             path: None,
             title: None,
+            plan: None,
         };
         assert_eq!(parse("hook", &fixture("hook_Notification")), Some(want));
     }

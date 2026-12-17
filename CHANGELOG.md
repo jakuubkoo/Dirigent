@@ -8,6 +8,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Copy plan: when Claude puts a plan up for approval (plan mode), the session header offers "Copy plan", which
+  copies the whole plan as Markdown. It stays until the next prompt.
 - More terminals per session: Ctrl+T (or the + in the session header) opens another shell in the session's
   directory (inside WSL, its distro) as a tab next to the session's own; the x, a middle click or `exit` closes it.
   Not restored after a restart, and Claude started there isn't tracked. Settings → Terminal can give Ctrl+T back to

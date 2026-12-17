@@ -466,6 +466,8 @@ pub struct Workspace {
     spinner_drawn: std::cell::Cell<bool>,
     /// The active session row's bottom-left as last painted (the anchor of Shift+F10's menu); None when not drawn.
     active_row: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
+    /// The plan last copied from a session header: its button says "Copied" until another plan comes.
+    copied_plan: Option<Arc<str>>,
     _spin: Option<Task<()>>,
 }
 
@@ -601,6 +603,7 @@ impl Workspace {
             translucent,
             spinner_drawn: Default::default(),
             active_row: Default::default(),
+            copied_plan: None,
             _spin: None,
         };
         this._changes_task = Some(cx.spawn(async move |this, cx| {
