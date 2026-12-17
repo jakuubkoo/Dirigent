@@ -34,6 +34,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Fixed
 
+- Ctrl+Backspace deletes the word before the cursor in Claude Code and Unix shells (it sent ^H, which they read
+  as a plain backspace); Windows shells keep ^H, which PowerShell already reads as Ctrl+Backspace (#51).
 - Rejecting a permission prompt or a plan with Esc or Ctrl+C no longer leaves the session on "Needs you".
 - Windows: closing Dirigent while it was minimized no longer makes it open as a tiny window next time.
 - Windows: dead keys, AltGr characters and IME input work in the terminal (typing `ˇ` then `d` gave `ˇd`, not `ď`).
