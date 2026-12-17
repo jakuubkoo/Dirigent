@@ -6,6 +6,12 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Session history shows what each session would have cost at API prices (#74), "≈ $0.42" next to its message
+  count, with its tokens in the tooltip. Counted from Claude's own transcripts, so no network call; a subscription
+  isn't billed per token, so it's an estimate of how heavy a session was.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

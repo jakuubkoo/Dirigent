@@ -33,6 +33,7 @@ pub struct Entry {
     pub messages: u32,
     /// The transcript's mtime (unix seconds): the last activity.
     pub modified: i64,
+    pub usage: Usage,
 }
 
 /// What one transcript says (cached per file version).
@@ -47,6 +48,63 @@ pub struct Scan {
     pub command: Option<String>,
     pub prompts: u32,
     pub replies: u32,
+    pub usage: Usage,
+}
+
+/// Tokens Claude's replies used, and what they'd cost at API prices (`price`). An estimate: a subscription doesn't
+/// bill per token, and subagents in their own files (`<id>/subagents/`) aren't read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    /// Input, cache writes, cache reads and output, summed.
+    pub tokens: u64,
+    pub usd: f64,
+    /// Some reply came from a model `price` doesn't know: `usd` is too low.
+    pub unpriced: bool,
+}
+
+/// USD per million tokens: input, 5-minute cache write, 1-hour cache write, cache read, output. From
+/// platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-18); the first id prefix that matches wins.
+// ponytail: a hand-kept table, so a newer model of a known family gets its family's last price until added here.
+const PRICES: &[(&str, [f64; 5])] = &[
+    ("claude-fable-5-2", [8., 10., 16., 0.2, 40.]),
+    ("claude-mythos-5-2", [8., 10., 16., 0.2, 40.]),
+    ("claude-fable-5-1", [10., 12.5, 20., 0.25, 50.]),
+    ("claude-mythos-5-1", [10., 12.5, 20., 0.25, 50.]),
+    ("claude-fable-5", [10., 12.5, 20., 1., 50.]),
+    ("claude-mythos-5", [10., 12.5, 20., 1., 50.]),
+    ("claude-opus-5-5", [4., 5., 8., 0.2, 20.]),
+    ("claude-opus-5", [5., 6.25, 10., 0.5, 25.]),
+    ("claude-opus-4-1", [15., 18.75, 30., 1.5, 75.]),
+    ("claude-opus-4-0", [15., 18.75, 30., 1.5, 75.]),
+    ("claude-opus-4-2025", [15., 18.75, 30., 1.5, 75.]),
+    ("claude-opus-4", [5., 6.25, 10., 0.5, 25.]),
+    ("claude-sonnet-5-5", [2., 2.5, 4., 0.1, 10.]),
+    ("claude-sonnet-5", [2., 2.5, 4., 0.2, 10.]),
+    ("claude-sonnet-4", [3., 3.75, 6., 0.3, 15.]),
+    ("claude-haiku-5-5", [0.1, 0.125, 0.2, 0.01, 0.5]),
+    ("claude-haiku-4", [1., 1.25, 2., 0.1, 5.]),
+];
+
+/// Haiku 5.5 bills a request whose prompt (input + cache) is over this at 5x.
+const HAIKU_LONG: u64 = 100_000;
+
+/// Adds one reply's `usage` object (as the API returns it) for `model`.
+fn add_usage(u: &mut Usage, model: &str, v: &Value) {
+    let n = |k: &str| v[k].as_u64().unwrap_or(0);
+    let (input, write, read, output) =
+        (n("input_tokens"), n("cache_creation_input_tokens"), n("cache_read_input_tokens"), n("output_tokens"));
+    let hour = v["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0).min(write);
+    u.tokens += input + write + read + output;
+    if model == "<synthetic>" {
+        return;
+    }
+    let Some((_, p)) = PRICES.iter().find(|(id, _)| model.starts_with(id)) else {
+        u.unpriced = true;
+        return;
+    };
+    let long = if model.starts_with("claude-haiku-5-5") && input + write + read > HAIKU_LONG { 5. } else { 1. };
+    let m = |t: u64, price: f64| t as f64 * price * long / 1e6;
+    u.usd += m(input, p[0]) + m(write - hour, p[1]) + m(hour, p[2]) + m(read, p[3]) + m(output, p[4]);
 }
 
 const PROMPT_CHARS: usize = 200;
@@ -62,8 +120,11 @@ pub fn scan(path: &Path) -> std::io::Result<Scan> {
     let tool_use = memmem::Finder::new(br#""toolUseResult":"#);
     let sidechain = memmem::Finder::new(br#""isSidechain":true"#);
     let msg_id = memmem::Finder::new(br#""id":"msg_"#);
+    let usage = memmem::Finder::new(br#""usage":{"#);
     let mut s = Scan::default();
     let mut last_id: Vec<u8> = Vec::new();
+    // Message ids whose usage is counted: a reply split into lines repeats it (verified: identical on each).
+    let mut seen = std::collections::HashSet::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -86,6 +147,13 @@ pub fn scan(path: &Path) -> std::io::Result<Scan> {
         if s.cwd.is_none() {
             s.cwd = str_field(&line, "cwd");
         }
+        // Every reply's usage, sidechains (an older Claude's subagents) included: a split reply counts once.
+        if is_assistant && let Some(at) = usage.find(&line) {
+            let id = msg_id.find(&line).map(|i| quoted(&line[i + 6..]));
+            if id.is_none_or(|id| seen.insert(id.to_vec())) {
+                add_line_usage(&mut s.usage, &line, at);
+            }
+        }
         if !(is_user || is_assistant) || sidechain.find(&line).is_some() {
             continue;
         }
@@ -95,8 +163,7 @@ pub fn scan(path: &Path) -> std::io::Result<Scan> {
         if is_assistant {
             match msg_id.find(&line) {
                 Some(at) => {
-                    let id = &line[at + 6..];
-                    let id = &id[..id.iter().position(|&c| c == b'"').unwrap_or(id.len())];
+                    let id = quoted(&line[at + 6..]);
                     if id != last_id.as_slice() {
                         s.replies += 1;
                         last_id = id.to_vec();
@@ -125,6 +192,19 @@ pub fn scan(path: &Path) -> std::io::Result<Scan> {
         }
     }
     Ok(s)
+}
+
+/// `s` up to its first `"`.
+fn quoted(s: &[u8]) -> &[u8] {
+    &s[..s.iter().position(|&c| c == b'"').unwrap_or(s.len())]
+}
+
+/// Parses the `usage` object starting at `at + 8` and adds it for the line's `model`.
+fn add_line_usage(u: &mut Usage, line: &[u8], at: usize) {
+    let mut it = serde_json::Deserializer::from_slice(&line[at + 8..]).into_iter::<Value>();
+    if let Some(Ok(v)) = it.next() {
+        add_usage(u, &str_field(line, "model").unwrap_or_default(), &v);
+    }
 }
 
 enum Prompt {
@@ -292,6 +372,7 @@ fn entry(path: &Path, root: &Path, worktrees: &Path, cache: &Cache) -> Option<En
         prompt,
         messages: s.prompts + s.replies,
         modified,
+        usage: s.usage,
     })
 }
 
@@ -413,6 +494,19 @@ mod tests {
         assert_eq!((s.prompts, s.replies), (3, 3));
         assert_eq!(s.cwd.as_deref(), Some("/r/app"));
         assert_eq!(s.branch.as_deref(), Some("fix/login"));
+    }
+
+    #[test]
+    fn usage_and_cost() {
+        // A split reply counted once (with a 1-hour cache write), a sidechain reply, Haiku 5.5 over 100k (5x), a
+        // `<synthetic>` line (free) and a model without a price.
+        let u = scan(&fixture("history_usage")).unwrap().usage;
+        assert_eq!(u.tokens, 3110 + 150 + 111_000 + 2);
+        assert!((u.usd - (0.01044 + 0.0007 + 0.0305)).abs() < 1e-9, "{}", u.usd);
+        assert!(u.unpriced);
+        let mut real = Usage::default();
+        add_usage(&mut real, "claude-sonnet-4-6", &serde_json::json!({"input_tokens": 1_000_000}));
+        assert_eq!((real.usd, real.unpriced), (3., false));
     }
 
     #[test]
@@ -543,7 +637,8 @@ mod tests {
     }
 
     /// Every transcript on this machine (read-only): outliers and timings, to inspect after a claude upgrade.
-    /// `cargo test --release -p dirigent history_real_data -- --ignored --nocapture`
+    /// `cargo test --release -p dirigent history_real_data -- --ignored --nocapture` (on Windows with
+    /// `HISTORY_ROOT=C:\`). `HISTORY_DUMP=<file>` writes one line per session: id, messages, tokens, USD, cwd.
     #[test]
     #[ignore]
     fn history_real_data() {
@@ -554,13 +649,14 @@ mod tests {
         let cache = Cache::default();
         for pass in ["cold", "warm"] {
             let t = std::time::Instant::now();
-            let all = list(&projects, Path::new("/"), Path::new("/"), &cache);
+            let root = PathBuf::from(std::env::var("HISTORY_ROOT").unwrap_or_else(|_| "/".into()));
+            let all = list(&projects, &root, &root, &cache);
             let ms = t.elapsed().as_millis();
             println!("{pass}: {} sessions in {ms} ms", all.len());
             if pass == "warm" {
                 if let Ok(out) = std::env::var("HISTORY_DUMP") {
                     let rows: Vec<String> =
-                        all.iter().map(|e| format!("{} {} {}\n", e.id, e.messages, e.cwd.display())).collect();
+                        all.iter().map(|e| format!("{} {} {} {:.6} {}\n", e.id, e.messages, e.usage.tokens, e.usage.usd, e.cwd.display())).collect();
                     std::fs::write(out, rows.concat()).unwrap();
                 }
                 for e in &all {

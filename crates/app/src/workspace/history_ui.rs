@@ -52,6 +52,15 @@ pub(super) fn label(e: &Entry) -> &str {
 }
 
 /// The second line's prompt excerpt: only when the title is something else.
+/// 1234 → "1.2k", 3_400_000 → "3.4M".
+fn fmt_tokens(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 1_000 => format!("{:.1}k", n as f64 / 1e3),
+        n => n.to_string(),
+    }
+}
+
 fn excerpt(e: &Entry) -> Option<&str> {
     e.title.as_ref().and(e.prompt.as_deref())
 }
@@ -392,6 +401,17 @@ impl Workspace {
                     .child(ui::icon(icon::BRANCH, 11., t.text.dim))
                     .child(div().truncate().font_family(MONO_FONT).child(b))
             }))
+            .when(e.usage.tokens > 0, |d| {
+                let u = e.usage;
+                let more = if u.unpriced { "+" } else { "" };
+                d.child(div().id(("history-cost", i)).flex_none().child(format!("≈ ${:.2}{more}", u.usd)).tooltip(
+                    ui::tip(format!(
+                        "{} tokens. Estimated at API prices (a subscription isn't billed per token){}",
+                        fmt_tokens(u.tokens),
+                        if u.unpriced { "; some replies came from a model without a known price" } else { "" }
+                    )),
+                ))
+            })
             .child(div().flex_none().child(format!("{} messages", e.messages)))
             .child(div().flex_none().w(z(40.)).text_right().child(ui::fmt_ago(now - e.modified)));
         div()
