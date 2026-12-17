@@ -3057,7 +3057,7 @@ impl Workspace {
         }
     }
 
-    /// Ctrl+Alt+F: the find bar of the active session (a diff, preview or Settings over it closes first).
+    /// Ctrl+Shift+H: the find bar of the active session (a diff, preview or Settings over it closes first).
     pub fn find_in_terminal(&mut self, query: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.unsaved(Leave::FindInTerminal(query.clone()), window, cx) {
             return;

@@ -49,7 +49,7 @@ pub struct TerminalView {
     scrolling: bool,
     _autoscroll: Option<Task<()>>,
     drag_at: Point<Pixels>,
-    /// The find bar (Ctrl+Alt+F); None = closed, nothing extra runs.
+    /// The find bar (Ctrl+Shift+H); None = closed, nothing extra runs.
     find: Option<FindBar>,
     _wakeups: Task<()>,
 }
@@ -625,7 +625,7 @@ impl TerminalView {
 
 /// Find in the terminal: the bar's state, scans off the UI thread, stepping through matches.
 impl TerminalView {
-    /// Ctrl+Alt+F: opens the bar (prefilled with `query`, else a one-line selection) or focuses it again.
+    /// Ctrl+Shift+H: opens the bar (prefilled with `query`, else a one-line selection) or focuses it again.
     pub fn open_find(&mut self, query: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.is_none() {
             let prefill = query
