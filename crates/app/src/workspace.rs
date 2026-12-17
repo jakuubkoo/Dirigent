@@ -157,6 +157,8 @@ pub(super) struct SessionOpts {
     pub project: Option<PathBuf>,
     /// `claude --resume <id>` with the project's flags instead of a fresh claude (History).
     pub resume: Option<String>,
+    /// Flags after the project's (a review session's read-only tools).
+    pub args: Vec<String>,
 }
 
 /// What covers the terminal area: a diff, a file preview or Settings. The active session is hidden meanwhile.
@@ -250,6 +252,8 @@ pub enum GitMenu {
     Commit,
     /// The diff header's view menu: unified/split, split style, structural/word.
     DiffView,
+    /// The repo bar's Review…: what a review session looks at.
+    Review,
 }
 
 /// A repo's PR strip: for which branch, the last answer, a lookup running.
@@ -276,6 +280,8 @@ enum Then {
     },
     /// Download and run this release's installer, then quit.
     Update(crate::update::Version),
+    /// A review session for this repo (Changes panel → Review…).
+    Review(PathBuf, crate::review::Scope),
 }
 
 /// What was about to replace or close the open editor when it asked about its unsaved edits.
@@ -1574,7 +1580,10 @@ impl Workspace {
         let prompt = prompt.map(|p| (agent::prompt_file(self.tabs[i].id), p));
         let typed = match opts.resume {
             Some(_) => resume_command(&self.tabs[i]),
-            None => claude_typed(&self.tabs[i], setup, claude, &project.claude_args, prompt),
+            None => {
+                let args: Vec<String> = project.claude_args.iter().chain(&opts.args).cloned().collect();
+                claude_typed(&self.tabs[i], setup, claude, &args, prompt)
+            }
         };
         if let (Some(typed), Some(v)) = (typed, &self.tabs[i].view) {
             // Our shim is first on the session's PATH: claude starts with our hooks. The PTY holds the line until the

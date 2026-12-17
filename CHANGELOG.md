@@ -16,6 +16,10 @@ All notable changes to Dirigent are recorded here. The format follows
   or Godot not running: words from the open file, after three letters. Ctrl+Space opens it any time; Tab or Enter
   takes one, Up/Down moves, Esc closes it.
 - GDScript (`.gd`) syntax colors in the editor, previews and diffs, and Godot file icons.
+- Review… in the Changes panel (#76): pick the staged changes, this agent's files or the whole branch (its commits
+  against the default branch), and a new session "Review: <branch>" starts next to the current one with Claude
+  already reviewing them. Edit, Write and NotebookEdit are off in it; it reports bugs, missed edge cases and
+  missing tests, most severe first, each with file:line and a fix.
 
 ### Added
 - Extra terminals (Ctrl+T) come back after a restart, as many as the session had, in the session's directory.

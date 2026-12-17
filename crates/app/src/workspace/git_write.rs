@@ -375,6 +375,27 @@ impl Workspace {
                 v.push(("commit_pr", pr.into(), "Commit, push, then open the new request"));
                 v
             }
+            GitMenu::Review => {
+                let st = self.repos.status(root);
+                let mut v = Vec::new();
+                if st.is_some_and(|s| s.files.iter().any(|f| f.staged)) {
+                    v.push(("review_staged", "Staged changes".into(), "git diff --cached"));
+                }
+                if agent {
+                    v.push(("review_agent", "This agent's files".into(), "Their uncommitted changes"));
+                }
+                if self.review_base(root).is_some() {
+                    v.push((
+                        "review_branch",
+                        "Whole branch".into(),
+                        "Its commits against the default branch (uncommitted changes left out)",
+                    ));
+                }
+                if v.is_empty() {
+                    v.push(("", "Nothing to review".into(), "Stage changes, or commit on a branch"));
+                }
+                v
+            }
             GitMenu::DiffView => {
                 let Some(Overlay::Diff(d)) = &self.overlay else { return Vec::new() };
                 let (split, narrow, style, structural, why) = d.read(cx).view_state();
@@ -466,8 +487,75 @@ impl Workspace {
             "classic" => self.set_split_style(crate::settings::SplitStyle::Classic, cx),
             "structural" => self.set_diff_engine(crate::settings::DiffEngine::Auto, cx),
             "word" => self.set_diff_engine(crate::settings::DiffEngine::Word, cx),
+            "review_staged" => self.confirm_review(root, crate::review::Scope::Staged, window, cx),
+            "review_agent" => {
+                let files = self.agent_files(&root).into_iter().map(|f| f.path).collect();
+                self.confirm_review(root, crate::review::Scope::Files(files), window, cx)
+            }
+            "review_branch" => {
+                if let Some(base) = self.review_base(&root) {
+                    self.confirm_review(root, crate::review::Scope::Branch(base), window, cx)
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The branch's review base (`origin/main`); None on the default branch itself or without a remote.
+    fn review_base(&self, root: &Path) -> Option<String> {
+        let view = self.prs.get(root)?.view.as_ref()?;
+        let branch = &self.repos.status(root)?.branch;
+        (view.default.as_ref() != Some(branch)).then(|| view.base.clone()).flatten()
+    }
+
+    /// Says what the review session will look at; "Start review" opens it.
+    fn confirm_review(
+        &mut self,
+        root: PathBuf,
+        scope: crate::review::Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::review::Scope;
+        let branch = self.repos.status(&root).map(|s| s.branch.clone()).unwrap_or_default();
+        let title = match &scope {
+            Scope::Staged => "Review the staged changes?".to_string(),
+            Scope::Files(f) => format!("Review this agent's {} files?", f.len()),
+            Scope::Branch(base) => format!("Review {branch} against {base}?"),
+        };
+        self.modal = Some(Modal::Confirm {
+            title,
+            body: format!(
+                "A new session \"Review: {branch}\" opens next to this one with Claude already reviewing. Edit, \
+                 Write and NotebookEdit are off there: it reports findings, the fixing stays here."
+            ),
+            files: Vec::new(),
+            ok: "Start review",
+            danger: false,
+            then: Then::Review(root, scope),
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// A new session next to the active one in which Claude reviews `scope` with read-only tools.
+    pub(super) fn start_review(
+        &mut self,
+        root: PathBuf,
+        scope: crate::review::Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let branch = self.repos.status(&root).map(|s| s.branch.clone()).unwrap_or_default();
+        let opts = SessionOpts {
+            name: Some(format!("Review: {branch}")),
+            claude: Some(true),
+            prompt: Some(crate::review::review_prompt(&scope, &branch)),
+            project: self.tab_group(self.active),
+            args: crate::review::READ_ONLY_ARGS.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        };
+        self.new_session_with(root, opts, window, cx);
     }
 
     /// Whether the commit box's main button commits the agent's files (This agent shown and it has some).
@@ -650,6 +738,7 @@ impl Workspace {
                 }
             }
             Then::Resume { dir, id, project } => self.resume_new(dir, id, project, window, cx),
+            Then::Review(root, scope) => self.start_review(root, scope, window, cx),
             Then::Update(v) => self.install_update(v, cx),
         }
     }
