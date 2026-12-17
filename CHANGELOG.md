@@ -13,6 +13,8 @@ All notable changes to Dirigent are recorded here. The format follows
 - Find in terminal is also on Ctrl+Shift+H: Ctrl+Alt+F is AltGr+F, which types a character on many keyboard layouts.
 - Project defaults keep `--advisor <model>`, `--system-prompt`, `--append-system-prompt` and `--ax-screen-reader`
   when a session is resumed.
+- The project picker and the New session dialog have buttons for their actions (Open, Open with claude, Set up…;
+  Cancel, Create session) next to the keyboard hints.
 
 ### Fixed
 

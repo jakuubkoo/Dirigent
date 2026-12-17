@@ -1157,15 +1157,33 @@ impl Workspace {
             )
             .children(rows)
             .children(general.map(|e| div().text_size(z(text_size::SM)).text_color(t.state.error).child(e)))
-            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(if s.busy {
-                "Creating worktree…"
-            } else if s.create_pending {
-                "Naming the session, then creating it… · Esc cancel"
-            } else if s.focus == Field::Prompt {
-                "Enter new line · Ctrl+Enter create · Tab next field · Esc cancel"
-            } else {
-                "Tab / ↑↓ next field · Space toggles · Enter / Ctrl+Enter create · Esc cancel"
-            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .child(div().flex_1().min_w_0().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                        if s.busy {
+                            "Creating worktree…"
+                        } else if s.create_pending {
+                            "Naming the session, then creating it… · Esc cancel"
+                        } else if s.focus == Field::Prompt {
+                            "Enter new line · Ctrl+Enter create · Tab next field · Esc cancel"
+                        } else {
+                            "Tab / ↑↓ next field · Space toggles · Enter / Ctrl+Enter create · Esc cancel"
+                        },
+                    ))
+                    .child(
+                        ui::button("setup-cancel", "Cancel", false, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                    )
+                    .child({
+                        let ready = !s.busy && !s.create_pending;
+                        ui::button("setup-create", "Create session", true, ready).when(ready, |b| {
+                            b.on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.setup_create(window, cx)))
+                        })
+                    }),
+            )
             .into_any_element()
     }
 
