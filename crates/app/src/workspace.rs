@@ -2780,7 +2780,7 @@ impl Workspace {
         }
         self.modal = Some(Modal::Confirm {
             title: format!("Update Dirigent to {}?", update::show(v)),
-            body: "Dirigent downloads the installer, closes and starts the new version. Your sessions come back, but                    what runs in them stops: Claude offers to resume, a command running in a terminal ends."
+            body: "Dirigent downloads the installer, closes and starts the new version. Your sessions come back, but what runs in them stops: Claude offers to resume, a command running in a terminal ends."
                 .into(),
             files: Vec::new(),
             ok: "Update and restart",
