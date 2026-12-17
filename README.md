@@ -9,6 +9,10 @@ built to stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Win
 **[Features](#features) · [Install](#install) · [Update](#update) · [Uninstall](#uninstall) · [Usage](#usage) ·
 [Shortcuts](#shortcuts) · [State](#state) · [License](#license)**
 
+![Dirigent with four Claude Code sessions: two need you, one is done](docs/screenshots/sessions.png)
+
+More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
+
 ## Features
 
 - **Sessions:** a list grouped by project, agent states (working / needs you / done) with desktop notifications,
