@@ -14,6 +14,8 @@ All notable changes to Dirigent are recorded here. The format follows
   the terminal (Claude Code's task list).
 - Custom title bar (Settings → Layout, on by default on Windows): Dirigent's own bar replaces the system title
   bar, with the window buttons at its right. On Windows, snapping and the window menu work as before.
+- The project picker (Ctrl+Shift+T) lists each project's three newest Claude sessions under it: Enter or a
+  click resumes one (or switches to the tab that has it), like Session history.
 - When Claude Code exits in a session (Ctrl+C, `/exit`), the terminal offers to resume it: Enter types the resume
   command, Esc or typing anything else dismisses the offer.
 - Open files are tabs in the session header, next to the session itself: the session tab goes back to the terminal
