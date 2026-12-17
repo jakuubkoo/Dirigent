@@ -665,8 +665,9 @@ impl Workspace {
             cx.notify();
         }));
         this._subscriptions.push(cx.observe_window_bounds(window, |w, window, cx| {
+            // A minimized window reports no size: keep the last real one.
             let ws = window_state(window);
-            if ws != w.window_state {
+            if ws.is_some() && ws != w.window_state {
                 w.window_state = ws;
                 w.mark_dirty(cx);
             }
@@ -3786,6 +3787,7 @@ fn fmt_remaining(secs: i64) -> String {
     }
 }
 
+/// None while the window has no real size (minimized on Windows: an empty rect minus its frame, `-16 × -8`).
 fn window_state(window: &Window) -> Option<WindowState> {
     let (mode, b) = match window.window_bounds() {
         gpui::WindowBounds::Windowed(b) => (WindowMode::Windowed, b),
@@ -3793,6 +3795,9 @@ fn window_state(window: &Window) -> Option<WindowState> {
         gpui::WindowBounds::Fullscreen(b) => (WindowMode::Fullscreen, b),
     };
     let f = f32::from;
+    if f(b.size.width) < persist::MIN_WINDOW.0 || f(b.size.height) < persist::MIN_WINDOW.1 {
+        return None;
+    }
     Some(WindowState { mode, x: f(b.origin.x), y: f(b.origin.y), w: f(b.size.width), h: f(b.size.height) })
 }
 

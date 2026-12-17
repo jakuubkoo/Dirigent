@@ -126,6 +126,9 @@ pub struct Settings {
     pub hosts: Vec<git::remote::HostRule>,
     /// `appearance.theme`: a built-in theme id or a file name (without `.json`) in `themes/` next to settings.json.
     pub theme: String,
+    /// `appearance.custom_title_bar`: Dirigent's own bar replaces the system title bar (the window buttons move into
+    /// it). Read at startup. Default: on Windows, off elsewhere (Linux keeps its window manager's decorations).
+    pub custom_title_bar: bool,
     /// Sections and keys this build doesn't know (an older or newer build's): written back as they are.
     pub extra: serde_json::Map<String, Value>,
 }
@@ -171,6 +174,7 @@ impl Default for Settings {
             fetch_minutes: 0,
             hosts: Vec::new(),
             theme: crate::theme::DEFAULT.into(),
+            custom_title_bar: cfg!(windows),
             extra: serde_json::Map::new(),
         }
     }
@@ -184,7 +188,7 @@ const KEYS: &[(&str, &[&str])] = &[
     ("diff", &["mode", "split_style", "engine"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
     ("git", &["fetch_minutes", "hosts"]),
-    ("appearance", &["theme"]),
+    ("appearance", &["theme", "custom_title_bar"]),
 ];
 
 impl Settings {
@@ -215,7 +219,7 @@ impl Settings {
                     "right_width": s.layout.right_width,
                 },
                 "git": { "fetch_minutes": s.fetch_minutes, "hosts": hosts_json(&s.hosts) },
-                "appearance": { "theme": s.theme },
+                "appearance": { "theme": s.theme, "custom_title_bar": s.custom_title_bar },
             })
         };
         let (mine, defaults) = (all(self), all(&Settings::default()));
@@ -323,6 +327,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         hosts: parse_hosts(&v["git"]["hosts"], g.notes),
         // Whether the theme exists is checked when it's applied (user themes are files).
         theme: g.get("appearance", "theme", d.theme.clone(), "a theme name", |t: &String| !t.trim().is_empty()),
+        custom_title_bar: g.get("appearance", "custom_title_bar", d.custom_title_bar, "true or false", |_| true),
         extra: serde_json::Map::new(),
         fetch_minutes: g.get(
             "git",
@@ -651,6 +656,7 @@ mod tests {
                 web: Some("https://gitlab.jakuubkoo.me".into()),
             }],
             theme: "paper".into(),
+            custom_title_bar: !cfg!(windows),
             extra: serde_json::Map::new(),
         };
         let p = parse(&s.to_json(), &Settings::default());

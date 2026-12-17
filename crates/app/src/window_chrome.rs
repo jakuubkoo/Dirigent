@@ -1,5 +1,6 @@
-//! Client-side decorations, used only when the platform reports `Decorations::Client` (GNOME Wayland has no
-//! server-side decorations). X11 and KDE keep server decorations and get none of this.
+//! Client-side decorations: when the platform reports `Decorations::Client` (GNOME Wayland has no server-side
+//! decorations, or `appearance.custom_title_bar` asked for them), and on Windows with the custom title bar (its
+//! caption hidden; the OS hit-tests our bar and its edges through `WindowControlArea::Drag`).
 //! No `window.refresh()` here: resize cursors come from plain hitboxes, so mouse movement never repaints.
 
 use crate::theme::z;
@@ -11,8 +12,12 @@ use gpui::{
 use crate::ui::{self, icon};
 
 pub const TITLE_BAR: f32 = crate::theme::height::TITLE_BAR;
+/// Windows with its caption hidden (set once at startup from `appearance.custom_title_bar`).
+pub static WINDOWS_CUSTOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const EDGE: f32 = 5.; // grab width for resizing
 const CORNER: f32 = 12.;
+/// Width of one window button.
+pub const CONTROL_W: f32 = 40.;
 
 pub struct Chrome {
     pub csd: bool,
@@ -22,6 +27,10 @@ pub struct Chrome {
 
 impl Chrome {
     pub fn of(window: &Window) -> Self {
+        if windows_custom() {
+            // The OS keeps the frame and the resize edges.
+            return Self { csd: true, tiling: Tiling::tiled(), border: z(0.) };
+        }
         match window.window_decorations() {
             Decorations::Server => Self { csd: false, tiling: Tiling::default(), border: z(0.) },
             Decorations::Client { tiling } => {
@@ -47,14 +56,20 @@ impl Chrome {
     }
 }
 
-/// Minimize / maximize-restore / close, for the client-side title bar.
+pub fn windows_custom() -> bool {
+    WINDOWS_CUSTOM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Minimize / maximize-restore / close, for the client-side title bar. Plain buttons on Windows too: handed to the
+/// OS as caption buttons, a click on maximize only opened Windows 11's snap flyout (Win+Z still does).
 pub fn window_controls(window: &Window) -> impl IntoElement {
     let t = crate::theme::get();
     let controls = window.window_controls();
     let button = |id: &'static str, glyph: &'static str, hover_bg: gpui::Rgba| {
         div()
             .id(id)
-            .w(z(40.))
+            .occlude() // not part of the Windows drag area
+            .w(z(CONTROL_W))
             .h_full()
             .flex()
             .items_center()
@@ -74,7 +89,7 @@ pub fn window_controls(window: &Window) -> impl IntoElement {
         })
         .when(controls.maximize, |d| {
             let glyph = if window.is_maximized() { icon::RESTORE } else { icon::MAXIMIZE };
-            d.child(button("maximize", glyph, t.bg.hover).on_click(|_, window, _| window.zoom_window()))
+            d.child(button("maximize", glyph, t.bg.hover).on_click(|_, window, _| toggle_maximize(window)))
         })
         .child(button("close", icon::CLOSE, t.danger_hover).on_click(|_, window, cx| {
             // `remove_window` skips the should-close hook: ask about unsaved editor edits here.
@@ -85,6 +100,23 @@ pub fn window_controls(window: &Window) -> impl IntoElement {
             }
             window.remove_window();
         }))
+}
+
+/// Maximize, or restore a maximized window (gpui's `zoom_window` only maximizes on Windows).
+fn toggle_maximize(window: &Window) {
+    #[cfg(windows)]
+    if window.is_maximized() {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(h) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(w) = h.as_raw()
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+            // SAFETY: our own live window's handle.
+            unsafe { ShowWindowAsync(w.hwnd.get() as _, SW_RESTORE) };
+            return;
+        }
+    }
+    window.zoom_window();
 }
 
 /// Invisible strips along the window edges that start a compositor-driven resize. Hidden on tiled edges.

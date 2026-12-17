@@ -162,22 +162,35 @@ fn main() {
         keys::bind(cx);
         // Wayland doesn't let clients place windows: only size + maximized/fullscreen take effect there.
         let window_bounds = match saved.window {
-            Some(w) => {
-                let b = Bounds { origin: point(px(w.x), px(w.y)), size: size(px(w.w.max(400.)), px(w.h.max(300.))) }; // unscaled: the compositor's window size
+            // A size saved while minimized (older builds) opens at the default instead of the minimum.
+            Some(w) if w.w >= persist::MIN_WINDOW.0 && w.h >= persist::MIN_WINDOW.1 => {
+                let b = Bounds { origin: point(px(w.x), px(w.y)), size: size(px(w.w), px(w.h)) }; // unscaled: the compositor's window size
                 match w.mode {
                     persist::WindowMode::Windowed => WindowBounds::Windowed(b),
                     persist::WindowMode::Maximized => WindowBounds::Maximized(b),
                     persist::WindowMode::Fullscreen => WindowBounds::Fullscreen(b),
                 }
             }
-            None => WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(750.)), cx)), // unscaled: window size
+            _ => WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(750.)), cx)), // unscaled: window size
         };
+        // Custom title bar: Windows hides its caption and lets the workspace's bar stand in (hit-tested by the OS,
+        // so snapping and the window menu keep working); Linux asks for client-side decorations. Otherwise
+        // server-side where the platform has them (X11, KDE); GNOME Wayland falls back to client-side anyway and
+        // the workspace draws its own title bar (window_chrome.rs).
+        let custom = loaded.parsed.settings.custom_title_bar;
+        window_chrome::WINDOWS_CUSTOM.store(cfg!(windows) && custom, std::sync::atomic::Ordering::Relaxed);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
-                // Server-side where the platform has them (X11, KDE); GNOME Wayland falls back to client-side and
-                // the workspace draws its own title bar (window_chrome.rs).
-                window_decorations: Some(WindowDecorations::Server),
+                titlebar: Some(gpui::TitlebarOptions {
+                    appears_transparent: cfg!(windows) && custom,
+                    ..Default::default()
+                }),
+                window_decorations: Some(if custom && !cfg!(windows) {
+                    WindowDecorations::Client
+                } else {
+                    WindowDecorations::Server
+                }),
                 window_background: if translucent {
                     WindowBackgroundAppearance::Blurred
                 } else {

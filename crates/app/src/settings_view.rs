@@ -68,6 +68,7 @@ enum Key {
     LeftWidth,
     RightWidth,
     FetchMinutes,
+    CustomTitleBar,
 }
 
 enum Ctl {
@@ -221,6 +222,13 @@ const ITEMS: &[Item] = &[
         desc: "In px at 100 % zoom (100–2000; never narrower than its panels need). Dragging the divider sets it too.",
         ctl: Ctl::Number,
     },
+    Item {
+        key: Key::CustomTitleBar,
+        cat: Cat::Layout,
+        label: "Custom title bar",
+        desc: "Dirigent's own bar replaces the system title bar, with the window buttons at its right. Takes effect after a restart.",
+        ctl: Ctl::Toggle,
+    },
 ];
 
 const DOCKS: Ctl = Ctl::Choice(&["Left", "Right"]);
@@ -265,6 +273,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::LeftWidth => Val::Num(s.layout.left_width as f64),
         Key::RightWidth => Val::Num(s.layout.right_width as f64),
         Key::FetchMinutes => Val::Num(s.fetch_minutes as f64),
+        Key::CustomTitleBar => Val::Bool(s.custom_title_bar),
     }
 }
 
@@ -292,6 +301,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::LeftWidth, Val::Num(n)) => s.layout.set_width(Dock::Left, n as u32),
         (Key::RightWidth, Val::Num(n)) => s.layout.set_width(Dock::Right, n as u32),
         (Key::FetchMinutes, Val::Num(n)) => s.fetch_minutes = n as u32,
+        (Key::CustomTitleBar, Val::Bool(b)) => s.custom_title_bar = b,
         _ => {}
     }
 }

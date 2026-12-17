@@ -288,24 +288,26 @@ impl Workspace {
             .child(div().flex_1().text_size(z(text_size::SM)).font_weight(FontWeight::MEDIUM).child("Dirigent"))
             .child(
                 icon_button("new", icon::PLUS, false)
+                    .occlude() // not a window drag area (Windows custom title bar)
                     .tooltip(tip("New session  Ctrl+Shift+T"))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_new_session(window, cx))),
             )
             .child(
                 icon_button("settings", icon::SETTINGS, self.settings_open())
+                    .occlude()
                     .tooltip(tip("Settings  Ctrl+,"))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_settings(window, cx))),
             )
     }
 
     /// The top bar: the brand at the left, the Command Center box centred in the window. Client-side decorations
-    /// add the window controls and the move / maximize / window-menu handling; server-side ones get the same bar
-    /// without them (the window manager draws its own title above).
+    /// (and the Windows custom title bar) add the window controls and the move / maximize / window-menu handling;
+    /// server-side ones get the same bar without them (the window manager draws its own title above).
     fn title_bar(&self, window: &Window, csd: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         // The box is centred in the whole bar, kept clear of both sides (its own layer has no hitbox, so the bar
         // still drags everywhere else).
-        let controls_w = if csd { 3. * 40. } else { 0. };
+        let controls_w = if csd { 3. * window_chrome::CONTROL_W } else { 0. };
         let reserve = BRAND_W.max(controls_w) + space::SM;
         div()
             .id("title-bar")
@@ -333,7 +335,9 @@ impl Workspace {
                     .px(z(reserve))
                     .child(self.cc_box(cx)),
             )
-            .when(csd, |d| {
+            // Windows: the OS moves, snaps, maximizes on double click and shows the window menu.
+            .when(csd && window_chrome::windows_custom(), |d| d.window_control_area(gpui::WindowControlArea::Drag))
+            .when(csd && !window_chrome::windows_custom(), |d| {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|w, e: &gpui::MouseDownEvent, window, _| {
