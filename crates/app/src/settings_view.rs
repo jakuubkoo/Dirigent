@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    ClickEvent, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Render, WeakEntity, Window,
-    div, prelude::*,
+    ClickEvent, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Render, ScrollHandle,
+    WeakEntity, Window, div, prelude::*,
 };
 
 use crate::git_panel::{segment, segmented};
@@ -397,8 +397,9 @@ fn typed(k: Key) -> bool {
     ITEMS.iter().any(|i| i.key == k && matches!(i.ctl, Ctl::Number | Ctl::Text(_)))
 }
 
-/// A typed text for `k` (`fonts`: the installed families), or what's wrong with it. Empty = the default.
-fn parse_text(k: Key, text: &str, fonts: &[String]) -> Result<String, String> {
+/// A typed text for `k` (`fonts`: the installed families; `mono`: the monospaced ones, empty while still being
+/// measured), or what's wrong with it. Empty = the default.
+fn parse_text(k: Key, text: &str, fonts: &[String], mono: &[String]) -> Result<String, String> {
     let t = text.trim();
     if t.is_empty() {
         return Ok(String::new());
@@ -410,6 +411,9 @@ fn parse_text(k: Key, text: &str, fonts: &[String]) -> Result<String, String> {
         };
     }
     if let Some(f) = fonts.iter().find(|f| f.eq_ignore_ascii_case(t)) {
+        if k == Key::MonoFont && !mono.is_empty() && !mono.contains(f) {
+            return Err(format!("\"{f}\" isn't monospaced, so terminal and diff columns wouldn't line up"));
+        }
         return Ok(f.clone());
     }
     let lower = t.to_lowercase();
@@ -522,6 +526,9 @@ pub struct SettingsView {
     form: Form,
     /// Built-in then user themes (id, theme), refreshed every render.
     themes: Vec<(String, &'static theme::Theme)>,
+    /// The font list under a focused font field.
+    font_scroll: ScrollHandle,
+    mono_started: bool,
 }
 
 /// Which row has keyboard focus and the value being typed there (no gpui: unit-tested).
@@ -534,6 +541,30 @@ struct Form {
     error: Option<(Field, String)>,
     /// Installed font families (read on the first render): what a font field accepts.
     fonts: Vec<String>,
+    /// The monospaced ones among them (measured in the background once Settings opens): the code font's list.
+    mono: Vec<String>,
+    /// A font field's list: filtered by the typed text once something was typed, and its highlighted row.
+    typed: bool,
+    pick: usize,
+}
+
+/// The default family each font field falls back to when empty.
+fn default_font(k: Key) -> &'static str {
+    if k == Key::MonoFont { "JetBrains Mono" } else { "Inter" }
+}
+
+/// Whether `family` draws every character the same width: `i`, `m` and `W` advance alike.
+fn is_monospaced(ts: &gpui::TextSystem, family: &str) -> bool {
+    let id = ts.resolve_font(&gpui::font(family.to_string()));
+    let size = gpui::px(16.); // unscaled: measured, never drawn
+    let w = |c| ts.advance(id, size, c).map(|s| s.width);
+    match (w('i'), w('m'), w('W')) {
+        (Ok(i), Ok(m), Ok(big)) => {
+            let same = |a: gpui::Pixels, b: gpui::Pixels| f32::from((a - b).abs()) < 0.01;
+            same(i, m) && same(i, big)
+        }
+        _ => false,
+    }
 }
 
 impl Focusable for SettingsView {
@@ -551,11 +582,22 @@ impl SettingsView {
             cat: Cat::General,
             form: Form::default(),
             themes: Vec::new(),
+            font_scroll: ScrollHandle::new(),
+            mono_started: false,
         }
     }
 
-    /// Screenshot harness (`DIRIGENT_PERF_SETTINGS`): a category name selects it, anything else is searched.
+    /// Screenshot harness (`DIRIGENT_PERF_SETTINGS`): a category name selects it, `code font` / `interface font`
+    /// also opens that field's font list, anything else is searched.
     pub fn harness(&mut self, what: &str, cx: &mut Context<Self>) {
+        let k = match what {
+            "code font" => Some(Key::MonoFont),
+            "interface font" => Some(Key::UiFont),
+            _ => None,
+        };
+        if let Some(k) = k {
+            let _ = self.form.focus_field(Field::Item(k), &Settings::default(), &[]);
+        }
         match CATS.iter().find(|(_, n)| n.eq_ignore_ascii_case(what)) {
             Some((c, _)) => self.cat = *c,
             None => self.search = LineEdit::new(what),
@@ -667,6 +709,23 @@ impl SettingsView {
             }
             return Some(Apply::Close);
         }
+        // A font field's list: arrows move through it, Enter takes the highlighted family.
+        if let Some(list) = self.form.font_list().filter(|l| !l.is_empty()) {
+            match key {
+                "down" | "up" => {
+                    let n = list.len();
+                    self.form.pick =
+                        if key == "down" { (self.form.pick + 1) % n } else { (self.form.pick + n - 1) % n };
+                    self.font_scroll.scroll_to_item(self.form.pick);
+                    return None;
+                }
+                "enter" => {
+                    let value = list[self.form.pick.min(list.len() - 1)].1.clone();
+                    return self.form.choose(value, s, projects);
+                }
+                _ => {}
+            }
+        }
         // Text: the search field or an edited value.
         let target = if self.form.field == Field::Search { Some(&mut self.search) } else { self.form.edit.as_mut() };
         if let Some(edit) = target {
@@ -674,6 +733,7 @@ impl SettingsView {
                 Edit::Submit if self.form.field != Field::Search => self.form.submit(s, projects),
                 Edit::Changed => {
                     self.form.error = None;
+                    (self.form.typed, self.form.pick) = (true, 0);
                     if self.form.field == Field::Search {
                         self.cat = self.shown(projects).first().copied().unwrap_or(self.cat);
                     }
@@ -714,6 +774,7 @@ impl Form {
     /// Moves keyboard focus; an edit in progress is committed first (or dropped with a note if refused).
     fn focus_field(&mut self, f: Field, s: &Settings, projects: &[Project]) -> Option<Apply> {
         let apply = self.commit(s, projects);
+        (self.typed, self.pick) = (false, 0);
         self.edit = match &f {
             Field::Item(k) if typed(*k) => {
                 let item = ITEMS.iter().find(|i| i.key == *k)?;
@@ -734,7 +795,7 @@ impl Form {
         let edit = self.edit.take()?;
         match self.field.clone() {
             Field::Item(k) if matches!(k, Key::UiFont | Key::MonoFont | Key::Accent) => {
-                match parse_text(k, &edit.text, &self.fonts) {
+                match parse_text(k, &edit.text, &self.fonts, &self.mono) {
                     Ok(t) if Val::Text(t.clone().into()) != get(s, k) => Some(Apply::Settings(k, Val::Text(t.into()))),
                     Ok(_) => None,
                     Err(e) => {
@@ -767,6 +828,33 @@ impl Form {
             }
             Field::Search | Field::Theme => None,
         }
+    }
+
+    /// The focused font field's choices as (label, value): its default first (value empty), then the installed
+    /// families (monospaced ones only for the code font), narrowed by the typed text once the user types.
+    fn font_list(&self) -> Option<Vec<(String, String)>> {
+        let Field::Item(k @ (Key::UiFont | Key::MonoFont)) = self.field else { return None };
+        let edit = self.edit.as_ref()?;
+        let q = if self.typed { edit.text.trim().to_lowercase() } else { String::new() };
+        let fams = if k == Key::MonoFont && !self.mono.is_empty() { &self.mono } else { &self.fonts };
+        let def = default_font(k);
+        let first = (def.to_lowercase().contains(&q)).then(|| (format!("{def} (default)"), String::new()));
+        Some(
+            first
+                .into_iter()
+                .chain(
+                    fams.iter()
+                        .filter(|f| f.as_str() != def && f.to_lowercase().contains(&q))
+                        .map(|f| (f.clone(), f.clone())),
+                )
+                .collect(),
+        )
+    }
+
+    /// A family picked from the font list: applied like a typed one, the field stays focused.
+    fn choose(&mut self, value: String, s: &Settings, projects: &[Project]) -> Option<Apply> {
+        self.edit = Some(LineEdit::new(value));
+        self.submit(s, projects)
     }
 
     /// Enter in a value, or a click anywhere on the page: the typed value is applied and the same field stays
@@ -828,6 +916,23 @@ impl Render for SettingsView {
         let t = theme::get();
         if self.form.fonts.is_empty() {
             self.form.fonts = window.text_system().all_font_names();
+        }
+        if !self.mono_started {
+            // Resolving every family takes a moment: off the UI thread, the code font's list fills in after.
+            self.mono_started = true;
+            let (ts, fonts) = (cx.text_system().clone(), self.form.fonts.clone());
+            cx.spawn(async move |this, cx| {
+                let mono = cx
+                    .background_spawn(
+                        async move { fonts.into_iter().filter(|f| is_monospaced(&ts, f)).collect::<Vec<_>>() },
+                    )
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    v.form.mono = mono;
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         let Some(w) = self.workspace.upgrade() else { return div().into_any_element() };
         let (s, notes, file, projects) = {
@@ -1202,8 +1307,12 @@ impl SettingsView {
                     (Some(e), true) => ui::text_input(e, true, hint),
                     _ => ui::text_input(&LineEdit::new(show(item, val.clone())), false, hint),
                 };
+                // The accent in use: the theme's own while the field is empty.
                 let swatch = (item.key == Key::Accent).then(|| {
+                    let own = val == Val::Text("".into());
                     div()
+                        .id("accent-swatch")
+                        .tooltip(tip(if own { "The theme's own accent" } else { "Your accent" }))
                         .flex_none()
                         .size(z(14.))
                         .rounded(z(radius::SM))
@@ -1211,8 +1320,10 @@ impl SettingsView {
                         .border_color(t.border.strong)
                         .bg(t.accent)
                 });
+                let list = focused.then(|| self.font_list(item.key, &val, view, ws)).flatten();
                 div()
                     .id(item.label)
+                    .relative()
                     .flex()
                     .items_center()
                     .gap(z(space::SM))
@@ -1221,6 +1332,8 @@ impl SettingsView {
                     .cursor_text()
                     .child(div().flex_1().min_w_0().child(shown))
                     .on_click(focus_click(view.clone(), ws.clone(), field.clone()))
+                    // Hangs below the field, over the rows under it.
+                    .children(list.map(|l| div().absolute().left_0().top(gpui::relative(1.)).child(l)))
                     .into_any_element()
             }
         };
@@ -1260,6 +1373,66 @@ impl SettingsView {
                 },
             ))
             .into_any_element()
+    }
+
+    /// The installed fonts under a focused font field, each with a sample in its own face; a click applies it.
+    fn font_list(
+        &self,
+        k: Key,
+        current: &Val,
+        view: &WeakEntity<SettingsView>,
+        ws: &WeakEntity<Workspace>,
+    ) -> Option<gpui::AnyElement> {
+        let t = theme::get();
+        let list = self.form.font_list()?;
+        let pick = self.form.pick.min(list.len().saturating_sub(1));
+        let rows = list.into_iter().enumerate().map(|(i, (label, value))| {
+            let shown = *current == Val::Text(value.clone().into());
+            let face = if value.is_empty() { default_font(k).to_string() } else { value.clone() };
+            let (view, ws) = (view.clone(), ws.clone());
+            div()
+                .id(("font", i))
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .h(z(28.))
+                .px(z(space::SM))
+                .rounded(z(radius::MD))
+                .cursor_pointer()
+                .text_size(z(text_size::SM))
+                .text_color(t.text.primary)
+                .when(i == pick, |d| d.bg(t.bg.selected))
+                .when(i != pick, |d| d.hover(|s| s.bg(t.bg.hover)))
+                // The name stays readable (symbol fonts draw letters as pictures); a sample shows the face.
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(div().flex_none().text_color(t.text.muted).font_family(face).child("Ag 0O il"))
+                .child(div().flex_none().w(z(12.)).when(shown, |d| d.child(ui::icon(icon::CHECK, 12., t.accent))))
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    let value = value.clone();
+                    act(&view, &ws, window, cx, move |v, s, p, _| v.form.choose(value, s, p))
+                })
+        });
+        let measuring = k == Key::MonoFont && self.form.mono.is_empty();
+        let body = div()
+            .id("font-list")
+            .occlude()
+            .mt(z(space::XS))
+            .w(z(320.))
+            .max_h(z(300.))
+            .overflow_y_scroll()
+            .track_scroll(&self.font_scroll)
+            .p(z(space::XS))
+            .bg(t.bg.elevated)
+            .border_1()
+            .border_color(t.border.strong)
+            .rounded(z(radius::LG))
+            .shadow_lg()
+            .children(rows)
+            .when(measuring, |d| d.child(ui::hint("Finding the monospaced fonts…").px(z(space::SM)).py(z(space::XS))))
+            .when(self.form.font_list().is_some_and(|l| l.is_empty()), |d| {
+                d.child(ui::hint("No installed font matches").px(z(space::SM)).py(z(space::XS)))
+            });
+        Some(gpui::deferred(gpui::anchored().snap_to_window().child(body)).with_priority(1).into_any_element())
     }
 
     fn project_card(
@@ -1570,12 +1743,26 @@ mod tests {
         }
         assert!(!typed(Key::Trust));
         let fonts = ["Cascadia Code".to_string(), "Cascadia Mono".to_string(), "Segoe UI".to_string()];
-        assert_eq!(parse_text(Key::MonoFont, " cascadia code ", &fonts), Ok("Cascadia Code".into()));
-        assert_eq!(parse_text(Key::UiFont, "  ", &fonts), Ok(String::new()));
-        let near = parse_text(Key::MonoFont, "cascadia", &fonts).unwrap_err();
+        let mono = fonts[..2].to_vec();
+        assert_eq!(parse_text(Key::MonoFont, " cascadia code ", &fonts, &mono), Ok("Cascadia Code".into()));
+        assert_eq!(parse_text(Key::UiFont, "  ", &fonts, &mono), Ok(String::new()));
+        let near = parse_text(Key::MonoFont, "cascadia", &fonts, &mono).unwrap_err();
         assert!(near.contains("Cascadia Code, Cascadia Mono"), "{near}");
-        assert_eq!(parse_text(Key::Accent, "#FF8800", &fonts), Ok("#ff8800".into()));
-        assert!(parse_text(Key::Accent, "orange", &fonts).is_err());
+        let prop = parse_text(Key::MonoFont, "segoe ui", &fonts, &mono).unwrap_err();
+        assert!(prop.contains("isn't monospaced"), "{prop}");
+        assert_eq!(parse_text(Key::MonoFont, "Segoe UI", &fonts, &[]), Ok("Segoe UI".into()), "not measured yet");
+        assert_eq!(parse_text(Key::UiFont, "Segoe UI", &fonts, &mono), Ok("Segoe UI".into()));
+        assert_eq!(parse_text(Key::Accent, "#FF8800", &fonts, &mono), Ok("#ff8800".into()));
+        assert!(parse_text(Key::Accent, "orange", &fonts, &mono).is_err());
+        // The font list: default first, code font only monospaced, narrowed once typed.
+        let mut form = Form { fonts: fonts.to_vec(), mono, ..Form::default() };
+        let _ = form.focus_field(Field::Item(Key::MonoFont), &Settings::default(), &[]);
+        let labels = |f: &Form| f.font_list().unwrap().into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        assert_eq!(labels(&form), ["JetBrains Mono (default)", "Cascadia Code", "Cascadia Mono"]);
+        (form.edit, form.typed) = (Some(LineEdit::new("mono")), true);
+        assert_eq!(labels(&form), ["JetBrains Mono (default)", "Cascadia Mono"]);
+        let _ = form.focus_field(Field::Item(Key::UiFont), &Settings::default(), &[]);
+        assert_eq!(labels(&form), ["Inter (default)", "Cascadia Code", "Cascadia Mono", "Segoe UI"]);
         assert_eq!(parse_num(Key::FontSize, " 15.5 "), Ok(15.5));
         assert!(parse_num(Key::FontSize, "40").is_err());
         assert!(parse_num(Key::Scrollback, "1.5").is_err());
