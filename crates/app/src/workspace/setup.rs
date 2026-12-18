@@ -1101,14 +1101,7 @@ impl Workspace {
             .text_size(z(text_size::SM))
             // No ring like the inputs: keyboard focus only brightens the label.
             .text_color(if s.focus == Field::Claude { t.text.primary } else { t.text.muted })
-            .child(
-                div()
-                    .size(z(12.))
-                    .rounded(z(3.))
-                    .border_1()
-                    .border_color(if s.claude { t.accent } else { t.border.strong })
-                    .when(s.claude, |d| d.bg(t.accent)),
-            )
+            .child(ui::check_box(s.claude))
             .child("Start claude")
             .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(if s.worktree {
                 "after the project's setup command, if any"
@@ -1137,10 +1130,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(
                 div()
                     .flex()
@@ -1199,15 +1193,7 @@ impl Workspace {
                 .gap(z(space::SM))
                 .cursor_pointer()
                 .text_size(z(text_size::SM))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(z(12.))
-                        .rounded(z(3.))
-                        .border_1()
-                        .border_color(if on { t.accent } else { t.border.strong })
-                        .when(on, |d| d.bg(t.accent)),
-                )
+                .child(ui::check_box(on))
                 .child(text)
         };
         let state_line = match &c.state {
@@ -1246,10 +1232,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(div().flex().items_center().gap(z(space::SM)).child(ui::icon(icon::BRANCH, 15., t.accent)).child(
                 div().font_weight(FontWeight::SEMIBOLD).child(if c.tab.is_some() {
                     "Close the last session in this worktree"
@@ -1427,10 +1414,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(
                 div()
                     .flex()

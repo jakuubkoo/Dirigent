@@ -6,6 +6,14 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);
+  on/off settings are switches; checkboxes show a tick; buttons highlight on hover and show a press;
+  segmented choices (Unified/Split, Card/Row…) mark the picked one as a raised pill; the selected session row has
+  a hairline border and project groups a fainter divider. The new session picker is as tall as its list and stays
+  put at the top while you type.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

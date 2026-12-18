@@ -449,6 +449,8 @@ pub mod radius {
     pub const SM: f32 = 4.;
     pub const MD: f32 = 6.;
     pub const LG: f32 = 8.;
+    /// Dialogs.
+    pub const XL: f32 = 10.;
 }
 
 /// Spacing scale (px).

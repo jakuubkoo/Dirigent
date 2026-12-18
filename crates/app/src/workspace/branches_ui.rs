@@ -224,10 +224,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(search)
             .child(div().flex_1().min_h_0().flex().flex_col().child(list).children(
                 note.map(|s| div().p(z(space::LG)).text_size(z(text_size::SM)).text_color(t.text.dim).child(s)),

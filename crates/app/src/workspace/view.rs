@@ -175,7 +175,7 @@ impl Render for Workspace {
                     .children(right),
             )
             .child(self.status_bar(cx))
-            .children(self.modal_view(window, cx))
+            .children(self.modal_view(window, cx).map(|m| self.modal_layer(m)))
             .children(self.menu_view(cx))
             .children(self.cc_view(window, cx))
             .when(chrome.csd, |d| d.children(window_chrome::resize_handles(chrome.tiling)))
@@ -447,7 +447,7 @@ impl Workspace {
             });
             // Groups are separated by a hairline; the header carries the project's color.
             if gi > 0 {
-                items.push(div().h(z(1.)).mx(z(space::MD)).mt(z(space::MD)).bg(t.border.strong).into_any_element());
+                items.push(div().h(z(1.)).mx(z(space::MD)).mt(z(space::MD)).bg(t.border.subtle).into_any_element());
             }
             let dot = key.as_ref().map(|r| div().flex_none().size(z(8.)).rounded_full().bg(self.project_color(r)));
             items.push(
@@ -753,7 +753,10 @@ impl Workspace {
             .gap(z(space::XXS))
             .rounded(z(radius::MD))
             .cursor_pointer()
-            .when(active, |d| d.bg(t.bg.selected))
+            // A hairline on every row (transparent unless active): selecting one never shifts its text.
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(active, |d| d.bg(t.bg.selected).border_color(t.border.subtle))
             .when(!active, |d| d.hover(|s| s.bg(t.bg.hover)))
             .when(!active && crate::perf::forced_hover() == Some(i), |d| d.bg(t.bg.hover))
             .children(bar.map(|c| div().absolute().left_0().top(z(6.)).bottom(z(6.)).w(z(3.)).rounded_full().bg(c)))
@@ -1243,6 +1246,12 @@ impl Workspace {
             })
     }
 
+    /// An open modal over the window, on the dimming.
+    fn modal_layer(&self, modal: gpui::AnyElement) -> impl IntoElement + use<> {
+        let t = theme::get();
+        div().absolute().size_full().child(div().absolute().size_full().bg(t.bg.scrim)).child(modal)
+    }
+
     fn modal_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let t = theme::get();
         let card = || {
@@ -1253,14 +1262,15 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap(z(space::MD))
-                .rounded(z(radius::LG))
+                .rounded(z(radius::XL))
                 .bg(t.bg.elevated)
                 .border_1()
                 .border_color(t.border.strong)
+                .shadow_lg()
         };
-        // `occlude`: clicks never reach (and focus) what is under the modal.
-        let scrim =
-            || div().absolute().size_full().occlude().flex().justify_center().items_start().pt(z(120.)).bg(t.bg.scrim);
+        // `occlude`: clicks never reach (and focus) what is under the modal. The dimming is drawn by `render`
+        // (`modal_layer`), so it can fade while the card rises.
+        let scrim = || div().absolute().size_full().occlude().flex().justify_center().items_start().pt(z(120.));
         if let Some(Modal::Confirm { title, body, files, ok, danger, then }) = &self.modal {
             let (ok, danger) = (*ok, *danger);
             let glyph = if danger {
@@ -1364,8 +1374,9 @@ impl Workspace {
                     .occlude()
                     .flex()
                     .justify_center()
-                    .items_center()
-                    .bg(t.bg.scrim)
+                    // Top-anchored: the card grows and shrinks with its rows while typing, its top stays put.
+                    .items_start()
+                    .pt(z(96.))
                     .child(self.picker_view(p, window, cx))
                     .into_any_element(),
             ),
@@ -1416,7 +1427,7 @@ impl Workspace {
                                         .cursor_pointer()
                                         .text_size(z(text_size::SM))
                                         .text_color(if d.focus == 0 { t.text.primary } else { t.text.muted })
-                                        .child(div().size(z(12.)).rounded(z(3.)).border_1().border_color(if auto { t.accent } else { t.border.strong }).when(auto, |d| d.bg(t.accent)))
+                                        .child(ui::check_box(auto))
                                         .child("Start claude in new sessions")
                                         .on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
                                             if let Some(Modal::ProjectDefaults(d)) = &mut w.modal {

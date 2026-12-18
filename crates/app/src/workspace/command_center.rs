@@ -384,6 +384,7 @@ impl Workspace {
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .text_color(t.text.primary)
             .text_size(z(text_size::MD))
             .child(input)

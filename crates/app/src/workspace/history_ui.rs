@@ -294,10 +294,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(
                 div()
                     .flex()

@@ -7,6 +7,7 @@ use gpui::{
     fill, point, prelude::FluentBuilder as _, size, svg,
 };
 
+use gpui::ElementId;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -242,14 +243,38 @@ impl Render for Tip {
         div()
             .px_2()
             .py_1()
-            .rounded(z(radius::LG))
+            .rounded(z(radius::MD))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_md()
             .text_size(z(text_size::XS))
             .text_color(t.text.primary)
             .children(self.0.lines().map(|l| div().child(l.to_string())))
     }
+}
+
+/// An on/off switch (28 × 16 px); the caller adds `on_click`.
+pub fn switch(_id: impl Into<ElementId>, on: bool) -> impl IntoElement {
+    let t = theme::get();
+    div()
+        .flex_none()
+        .relative()
+        .w(z(28.))
+        .h(z(16.))
+        .rounded_full()
+        .bg(if on { t.accent } else { t.bg.selected })
+        .border_1()
+        .border_color(if on { t.accent } else { t.border.strong })
+        .child(
+            div()
+                .absolute()
+                .top(z(2.))
+                .size(z(10.))
+                .rounded_full()
+                .bg(if on { t.text.on_accent } else { t.text.muted })
+                .left(z(if on { 14. } else { 2. })),
+        )
 }
 
 /// A one-line text input (caret only when focused, placeholder when empty).
@@ -516,23 +541,29 @@ pub fn button(id: &'static str, label: &'static str, primary: bool, enabled: boo
         .py(z(space::XS))
         .rounded(z(radius::MD))
         .text_size(z(text_size::SM))
-        .when(primary && enabled, |d| d.bg(t.accent).text_color(t.text.on_accent))
+        .when(primary && enabled, |d| {
+            d.bg(t.accent).text_color(t.text.on_accent).hover(|s| s.opacity(0.9)).active(|s| s.opacity(0.8))
+        })
         .when(!primary || !enabled, |d| d.border_1().border_color(t.border.strong).text_color(t.text.primary))
+        .when(!primary && enabled, |d| d.hover(|s| s.bg(t.bg.hover)).active(|s| s.bg(t.bg.selected)))
         .when(!enabled, |d| d.text_color(t.text.faint).cursor_not_allowed())
-        .when(enabled, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)))
+        .when(enabled, |d| d.cursor_pointer())
         .child(label)
 }
 
-/// A checkbox's box (12 px; filled with the accent when on).
+/// A checkbox's box (12 px; filled with the accent and ticked when on).
 pub fn check_box(on: bool) -> Div {
     let t = theme::get();
     div()
         .flex_none()
         .size(z(12.))
+        .flex()
+        .items_center()
+        .justify_center()
         .rounded(z(3.))
         .border_1()
         .border_color(if on { t.accent } else { t.border.strong })
-        .when(on, |d| d.bg(t.accent))
+        .when(on, |d| d.bg(t.accent).child(icon(icon::CHECK, 9., t.text.on_accent)))
 }
 
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {

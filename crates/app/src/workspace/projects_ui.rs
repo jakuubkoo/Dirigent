@@ -744,6 +744,7 @@ impl Workspace {
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .text_size(z(text_size::SM))
             .max_w(z(340.))
             .children(items.into_iter().enumerate().map(|(n, (action, label, hint))| {
@@ -805,8 +806,11 @@ impl Workspace {
     /// The picker card: search row, project/directory list, hints.
     pub(super) fn picker_view(&self, p: &Picker, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme::get();
-        let h = (window.viewport_size().height - z(160.)).min(z(560.)).max(z(240.));
         let path_mode = projects::is_path_query(&p.edit.text);
+        // As tall as its rows (a short list, a short card), up to 560 px or the window.
+        let chrome = 2. * space::LG + 36. + 2. * space::MD + 32. + if p.error.is_some() { 24. } else { 0. };
+        let rows = (p.rows.len().max(2) as f32) * ROW_H;
+        let h = (window.viewport_size().height - z(160.)).min(z(560.)).min(z(chrome + rows)).max(z(200.));
         let toggle = div()
             .id("picker-claude")
             .flex_none()
@@ -816,14 +820,7 @@ impl Workspace {
             .cursor_pointer()
             .text_size(z(text_size::XS))
             .text_color(if p.claude { t.text.primary } else { t.text.muted })
-            .child(
-                div()
-                    .size(z(11.))
-                    .rounded(z(3.))
-                    .border_1()
-                    .border_color(if p.claude { t.accent } else { t.border.strong })
-                    .when(p.claude, |d| d.bg(t.accent)),
-            )
+            .child(ui::check_box(p.claude))
             .child("Start claude")
             .tooltip(ui::tip("Start claude in the new session (Ctrl+Shift+C; Shift+Enter for once)"))
             .on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
@@ -897,10 +894,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(search)
             .child(div().flex_1().min_h_0().flex().flex_col().child(list).children(empty))
             .children(p.error.clone().map(|e| div().text_size(z(text_size::SM)).text_color(t.state.error).child(e)))
