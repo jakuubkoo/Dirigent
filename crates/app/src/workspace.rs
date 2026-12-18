@@ -950,6 +950,20 @@ impl Workspace {
             .detach();
         }
 
+        if let Ok(spec) = std::env::var("DIRIGENT_PERF_SEARCH") {
+            // Screenshot harness: `<ms>:<query>` shows the Search panel with that query after `ms` milliseconds.
+            let (ms, query) = spec.split_once(':').unwrap_or((&spec, ""));
+            let (ms, query) = (ms.parse().unwrap_or(1000), query.to_string());
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update_in(cx, |w, _, cx| {
+                    w.set_panel_tab(Panel::Search, cx);
+                    w.search_panel.update(cx, |p, cx| p.set_text(&query, cx));
+                });
+            })
+            .detach();
+        }
+
         if let Ok(spec) = std::env::var("DIRIGENT_PERF_HISTORY") {
             // Screenshot harness: `<ms>[:enter|:picker][,…]` (ms since start) opens History of the active session's
             // project, presses Enter in it (or in the picker), or opens the picker for History.
@@ -994,11 +1008,12 @@ impl Workspace {
                     let at = gpui::point(window.viewport_size().width - z(280.), z(110.));
                     match what.as_str() {
                         "branches" => w.open_branches(window, cx),
-                        "more" => w.open_git_menu(root, GitMenu::More, at, cx),
+                        "more" => w.open_git_menu(root, GitMenu::More, at, None, cx),
                         "commit" => w.open_git_menu(
                             root,
                             GitMenu::Commit,
                             gpui::point(at.x, window.viewport_size().height - z(140.)),
+                            None,
                             cx,
                         ),
                         s if s.starts_with("switch:") => {
@@ -1009,6 +1024,7 @@ impl Workspace {
                             root,
                             GitMenu::DiffView,
                             gpui::point(window.viewport_size().width - z(620.), z(90.)),
+                            None,
                             cx,
                         ),
                         _ => {}
@@ -1200,9 +1216,11 @@ impl Workspace {
         let right = z(self.dock_taken(Dock::Right));
         let m = &self.metrics;
         let chrome = Chrome::of(window);
-        let w = vp.width - side - right - z(PADDING) - chrome.horizontal();
-        // Slim session header above the terminal and the status bar below everything.
-        let bars = z(crate::theme::height::HEADER + crate::theme::height::STATUS_BAR);
+        // The main card: a 1 px border all round, a gap below it and its bottom padding (see `view.rs`).
+        let (card_w, card_h) = (2., 2. + space::XS + radius::LG);
+        let w = vp.width - side - right - z(PADDING + card_w) - chrome.horizontal();
+        // Session header above the terminal and the status bar below everything.
+        let bars = z(crate::theme::height::SESSION_HEADER + card_h + crate::theme::height::STATUS_BAR);
         // Server-side decorations: the Command Center's slim bar sits above the main area.
         let bars = if chrome.csd { bars } else { bars + z(crate::theme::height::TITLE_BAR) };
         let h = vp.height - z(PADDING) - chrome.vertical() - bars;

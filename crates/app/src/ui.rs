@@ -9,6 +9,9 @@ use gpui::{
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{Animation, AnimationExt as _, ElementId, SpringAnimation, SpringConfig};
 
 use crate::line_edit::LineEdit;
 use crate::text_area::TextArea;
@@ -242,17 +245,64 @@ pub struct Tip(SharedString);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = theme::get();
-        div()
+        let tip = div()
             .px_2()
             .py_1()
-            .rounded(z(radius::LG))
+            .rounded(z(radius::MD))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_md()
             .text_size(z(text_size::XS))
             .text_color(t.text.primary)
-            .children(self.0.lines().map(|l| div().child(l.to_string())))
+            .children(self.0.lines().map(|l| div().child(l.to_string())));
+        // A new view per tooltip: it fades in each time one shows.
+        fade_in(tip, "tip", motion::FAST)
     }
+}
+
+/// Motion: short one-shot animations only, so the window goes idle again at once (never `repeat`: no frames while
+/// nothing changes). `App::reduce_motion` skips them.
+pub mod motion {
+    use std::time::Duration;
+    /// Tooltips, menus, toasts.
+    pub const FAST: Duration = Duration::from_millis(110);
+    /// Dialogs and palettes.
+    pub const BASE: Duration = Duration::from_millis(150);
+}
+
+/// Fades `el` in over `dur` when it first mounts (its `id` is the animation's state: a new id starts it again).
+pub fn fade_in<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    dur: Duration,
+) -> gpui::AnimationElement<E> {
+    el.with_animation(id, Animation::new(dur).with_easing(gpui::ease_out_quint()), |el, d| el.opacity(d))
+}
+
+/// An on/off switch (28 × 16 px); the knob springs across when the value changes. `id` keeps its motion between
+/// renders; the caller adds `on_click`.
+pub fn switch(id: impl Into<ElementId>, on: bool) -> impl IntoElement {
+    let t = theme::get();
+    let spring = SpringAnimation::new(SpringConfig::new(520., 38., 1.)).to(on).with_epsilon(0.01);
+    div()
+        .flex_none()
+        .relative()
+        .w(z(28.))
+        .h(z(16.))
+        .rounded_full()
+        .bg(if on { t.accent } else { t.bg.selected })
+        .border_1()
+        .border_color(if on { t.accent } else { t.border.strong })
+        .child(
+            div()
+                .absolute()
+                .top(z(2.))
+                .size(z(10.))
+                .rounded_full()
+                .bg(if on { t.text.on_accent } else { t.text.muted })
+                .with_spring(id, spring, |el, phase| el.left(z(phase.interpolate_clamped(2., 14.)))),
+        )
 }
 
 /// A one-line text input (caret only when focused, placeholder when empty).
@@ -519,23 +569,38 @@ pub fn button(id: &'static str, label: &'static str, primary: bool, enabled: boo
         .py(z(space::XS))
         .rounded(z(radius::MD))
         .text_size(z(text_size::SM))
-        .when(primary && enabled, |d| d.bg(t.accent).text_color(t.text.on_accent))
+        .when(primary && enabled, |d| {
+            d.bg(t.accent).text_color(t.text.on_accent).hover(|s| s.opacity(0.9)).active(|s| s.opacity(0.8))
+        })
         .when(!primary || !enabled, |d| d.border_1().border_color(t.border.strong).text_color(t.text.primary))
+        .when(!primary && enabled, |d| d.hover(|s| s.bg(t.bg.hover)).active(|s| s.bg(t.bg.selected)))
         .when(!enabled, |d| d.text_color(t.text.faint).cursor_not_allowed())
-        .when(enabled, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)))
+        .when(enabled, |d| d.cursor_pointer())
         .child(label)
 }
 
-/// A checkbox's box (12 px; filled with the accent when on).
+/// A checkbox's box (12 px; filled with the accent and ticked when on).
 pub fn check_box(on: bool) -> Div {
     let t = theme::get();
     div()
         .flex_none()
         .size(z(12.))
+        .flex()
+        .items_center()
+        .justify_center()
         .rounded(z(3.))
         .border_1()
         .border_color(if on { t.accent } else { t.border.strong })
-        .when(on, |d| d.bg(t.accent))
+        .when(on, |d| d.bg(t.accent).child(icon(icon::CHECK, 9., t.text.on_accent)))
+}
+
+/// Where a button was painted, for a dropdown that hangs below it: put the probe in the button (which must be
+/// `relative`) and read the cell in its click handler. Both come from the same frame.
+pub type Painted = Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>;
+pub fn bounds_probe() -> (Painted, impl IntoElement) {
+    let cell: Painted = Rc::default();
+    let set = cell.clone();
+    (cell, gpui::canvas(move |b, _, _| set.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
 }
 
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
@@ -597,9 +662,9 @@ pub fn overlay_header() -> Div {
         .gap(z(crate::theme::space::MD))
         .h(z(crate::theme::height::HEADER))
         .px(z(crate::theme::space::LG))
-        .bg(t.bg.elevated)
+        // No fill: it sits on the main area's rounded card, whose corners would show a square header's.
         .border_b_1()
-        .border_color(t.border.strong)
+        .border_color(t.border.subtle)
         .text_size(z(text_size::SM))
 }
 

@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use crate::text_area::{Key, TextArea};
-use crate::theme::{self, MONO_FONT, radius, space, text_size, z};
+use crate::theme::{self, radius, space, text_size, z};
 use crate::ui::{self, icon, tip};
 use crate::workspace::Workspace;
 
@@ -156,16 +156,13 @@ impl Render for CommitBox {
         .track_focus(&self.focus)
         .key_context("CommitBox")
         .on_key_down(cx.listener(Self::key))
-        .font_family(MONO_FONT)
         .when(empty && !focused, |d| {
             d.child(
-                div()
-                    .absolute()
-                    .top(z(space::SM))
-                    .left(z(space::MD))
-                    .font_family(theme::UI_FONT)
-                    .text_color(t.text.faint)
-                    .child(if self.amend { "Amended message" } else { "Message (Ctrl+Enter commits)" }),
+                div().absolute().top(z(space::SM)).left(z(space::MD)).text_color(t.text.faint).child(if self.amend {
+                    "Amended message"
+                } else {
+                    "Message (Ctrl+Enter commits)"
+                }),
             )
         });
         let p = &self.props;
@@ -174,15 +171,13 @@ impl Render for CommitBox {
         let root = self.root.clone();
         let generating = self.generating;
         let scope_agent = p.scope_agent;
-        // ✦ in the message box: a message for exactly what the main button commits.
+        // ✦ next to Amend (it sat over the text in the box): a message for exactly what the main button commits.
         let generate = {
             let (root, ws) = (root.clone(), ws.clone());
             div()
                 .id("generate")
-                .absolute()
-                .top(z(space::XS))
-                .right(z(space::XS))
-                .p(z(space::XXS))
+                .flex_none()
+                .p(z(space::XS))
                 .rounded(z(radius::SM))
                 .when(!generating, |d| d.cursor_pointer().hover(|s| s.bg(t.bg.hover)))
                 .when(generating, |d| d.cursor_not_allowed())
@@ -198,7 +193,6 @@ impl Render for CommitBox {
                     }
                 })
         };
-        let editor = editor.child(generate);
         let label = match (scope_agent, self.amend) {
             (true, false) => {
                 format!("Commit agent's {} file{}…", p.agent_files.unwrap_or(0), plural(p.agent_files.unwrap_or(0)))
@@ -213,10 +207,14 @@ impl Render for CommitBox {
         let more_ok = self.message().is_some() && !p.busy;
         let (r1, r2, r3) = (root.clone(), root.clone(), root);
         let (w1, w2, w3) = (ws.clone(), ws.clone(), ws);
+        // The ▾ menu hangs from the whole split button (it flips above when the panel's bottom is near).
+        let (split_at, split_probe) = ui::bounds_probe();
         let split = div()
+            .relative()
+            .child(split_probe)
             .flex_none()
             .flex()
-            .h(z(24.))
+            .h(z(26.))
             .rounded(z(radius::MD))
             .overflow_hidden()
             .text_size(z(text_size::SM))
@@ -255,9 +253,9 @@ impl Render for CommitBox {
                     .tooltip(tip("Commit & push, commit, push & create PR, commit the agent's files"))
                     .on_click(move |ev: &ClickEvent, _, cx| {
                         if more_ok {
-                            let at = ev.position();
+                            let (at, below) = (ev.position(), split_at.get());
                             let _ = w2.update(cx, |w, cx| {
-                                w.open_git_menu(r2.clone(), crate::workspace::GitMenu::Commit, at, cx)
+                                w.open_git_menu(r2.clone(), crate::workspace::GitMenu::Commit, at, below, cx)
                             });
                         }
                     }),
@@ -282,6 +280,7 @@ impl Render for CommitBox {
                         let _ = w3.update(cx, |w, cx| w.toggle_amend(r3.clone(), cx));
                     }),
             )
+            .child(generate)
             .child(div().flex_1())
             .child(split);
         div().flex().flex_col().gap(z(space::SM)).px(z(space::MD)).py(z(space::MD)).child(editor).child(row)

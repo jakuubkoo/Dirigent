@@ -1161,7 +1161,7 @@ impl SettingsView {
                     .rounded(z(radius::SM))
                     .cursor_pointer()
                     .when(focused, |d| d.border_1().border_color(t.accent))
-                    .child(ui::check_box(on))
+                    .child(ui::switch("switch", on))
                     .on_click(move |_: &ClickEvent, window, cx| {
                         let k = item.key;
                         act(&view, &ws, window, cx, |v, s, p, _| {

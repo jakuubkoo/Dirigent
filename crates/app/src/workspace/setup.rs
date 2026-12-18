@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{AnyElement, ClickEvent, FontWeight, SharedString, TextLayout, deferred, div};
+use gpui::{AnyElement, ClickEvent, FontWeight, MouseButton, SharedString, TextLayout, deferred, div};
 
 use super::*;
 use crate::projects::{self, PREFIXES};
@@ -973,6 +973,9 @@ impl Workspace {
                 .border_1()
                 .border_color(t.border.strong)
                 .shadow_md()
+                // Presses inside never reach the card (which closes the list).
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children((0..PREFIXES.len()).map(|i| {
                     div()
                         .id(("prefix", i))
@@ -982,7 +985,7 @@ impl Workspace {
                         .cursor_pointer()
                         .font_family(MONO_FONT)
                         .text_size(z(text_size::SM))
-                        .when(i == s.prefix, |d| d.bg(t.bg.selected_focus))
+                        .when(i == s.prefix, |d| d.bg(t.bg.selected))
                         .hover(|d| d.bg(t.bg.hover))
                         .child(prefix_label(i))
                         .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
@@ -1014,6 +1017,7 @@ impl Workspace {
                         .child(prefix_label(s.prefix))
                         .child(ui::icon(icon::CHEVRON_DOWN, 12., t.text.dim))
                         .tooltip(ui::tip("Branch prefix (remembered for this project) · ←/→ or Space"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()) // its click toggles
                         .on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             if let Some(Modal::Setup(s)) = &mut w.modal {
@@ -1058,7 +1062,7 @@ impl Workspace {
                         .cursor_pointer()
                         .font_family(MONO_FONT)
                         .text_size(z(text_size::XS))
-                        .when(sel, |d| d.bg(t.bg.selected_focus))
+                        .when(sel, |d| d.bg(t.bg.selected))
                         .hover(|d| d.bg(t.bg.hover))
                         .child(ui::icon(icon::BRANCH, 11., t.text.dim))
                         .child(b.clone())
@@ -1101,14 +1105,7 @@ impl Workspace {
             .text_size(z(text_size::SM))
             // No ring like the inputs: keyboard focus only brightens the label.
             .text_color(if s.focus == Field::Claude { t.text.primary } else { t.text.muted })
-            .child(
-                div()
-                    .size(z(12.))
-                    .rounded(z(3.))
-                    .border_1()
-                    .border_color(if s.claude { t.accent } else { t.border.strong })
-                    .when(s.claude, |d| d.bg(t.accent)),
-            )
+            .child(ui::check_box(s.claude))
             .child("Start claude")
             .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(if s.worktree {
                 "after the project's setup command, if any"
@@ -1137,10 +1134,24 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .occlude()
+            // A press anywhere else in the dialog closes the prefix list.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|w, _, _, cx| {
+                    if let Some(Modal::Setup(s)) = &mut w.modal
+                        && s.prefix_open
+                    {
+                        s.prefix_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(
                 div()
                     .flex()
@@ -1199,15 +1210,7 @@ impl Workspace {
                 .gap(z(space::SM))
                 .cursor_pointer()
                 .text_size(z(text_size::SM))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(z(12.))
-                        .rounded(z(3.))
-                        .border_1()
-                        .border_color(if on { t.accent } else { t.border.strong })
-                        .when(on, |d| d.bg(t.accent)),
-                )
+                .child(ui::check_box(on))
                 .child(text)
         };
         let state_line = match &c.state {
@@ -1246,10 +1249,12 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .occlude()
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(div().flex().items_center().gap(z(space::SM)).child(ui::icon(icon::BRANCH, 15., t.accent)).child(
                 div().font_weight(FontWeight::SEMIBOLD).child(if c.tab.is_some() {
                     "Close the last session in this worktree"
@@ -1355,7 +1360,7 @@ impl Workspace {
                         .px(z(space::MD))
                         .py(z(space::SM))
                         .rounded(z(radius::MD))
-                        .when(i == l.sel, |d| d.bg(t.bg.selected_focus))
+                        .when(i == l.sel, |d| d.bg(t.bg.selected))
                         .child(ui::icon(icon::BRANCH, 13., if w.main { t.accent } else { t.text.dim }))
                         .child(
                             div()
@@ -1427,10 +1432,12 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .occlude()
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(
                 div()
                     .flex()

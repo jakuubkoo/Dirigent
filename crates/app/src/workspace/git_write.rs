@@ -303,15 +303,19 @@ impl Workspace {
         }
     }
 
-    /// The ⋯ / Commit ▾ dropdown of the Changes panel at `at`.
+    /// The ⋯ / Commit ▾ dropdown of the Changes panel: below its button when its bounds are known, else at `at`.
     pub fn open_git_menu(
         &mut self,
         root: PathBuf,
         kind: GitMenu,
         at: gpui::Point<gpui::Pixels>,
+        below: Option<gpui::Bounds<gpui::Pixels>>,
         cx: &mut Context<Self>,
     ) {
         self.open_menu(root, projects_ui::MenuKind::Git(kind), at, cx);
+        if let Some(m) = &mut self.menu {
+            m.target = below;
+        }
     }
 
     pub(super) fn git_menu_items(&self, root: &Path, kind: GitMenu, cx: &gpui::App) -> Vec<projects_ui::Item> {

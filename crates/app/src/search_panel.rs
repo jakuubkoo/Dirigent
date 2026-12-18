@@ -15,8 +15,8 @@ use gpui::{
 
 use crate::line_edit::{Edit, LineEdit};
 use crate::scrollbar::{self, scrollbar};
-use crate::theme::{self, MONO_FONT, height, space, text_size, z};
-use crate::ui::{self, icon};
+use crate::theme::{self, height, radius, space, text_size, z};
+use crate::ui;
 use crate::workspace::Workspace;
 
 /// Typing pause before a search starts.
@@ -270,29 +270,32 @@ impl Render for SearchPanel {
                     .map(|ix| {
                         let (f, hit) = p.rows[ix];
                         let file = &p.results[f];
-                        let row = div()
-                            .id(ix)
-                            .w_full()
-                            .h(lh)
+                        // An inset rounded highlight (like the other lists); hits sit under the file name, not
+                        // under its icon, so each file reads as one block.
+                        let body = div()
+                            .size_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(z(space::SM))
-                            .px(z(space::MD))
+                            .px(z(space::SM))
+                            .rounded(z(radius::MD))
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .cursor_pointer()
                             .when(ix == sel, |d| d.bg(t.bg.selected))
-                            .hover(|s| s.bg(t.bg.hover))
-                            .on_click(cx.listener(move |p, _: &ClickEvent, window, cx| {
-                                p.sel = ix;
-                                p.open(ix, window, cx);
-                            }));
-                        match hit {
+                            .when(ix != sel, |d| d.group_hover("search-row", |s| s.bg(t.bg.hover)));
+                        let body = match hit {
                             None => {
                                 let (dir, name) =
                                     file.rel.rsplit_once('/').map_or(("", file.rel.as_str()), |(d, n)| (d, n));
-                                row.child(ui::icon(icon::FILE, 12., t.text.dim))
-                                    .child(div().flex_none().text_color(t.text.primary).child(name.to_string()))
+                                body.child(ui::icon(ui::file_icon(name), 14., ui::file_color(name)))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text.primary)
+                                            .child(name.to_string()),
+                                    )
                                     .child(
                                         div()
                                             .min_w_0()
@@ -305,31 +308,53 @@ impl Render for SearchPanel {
                                         div()
                                             .ml_auto()
                                             .flex_none()
+                                            .px(z(space::SM))
+                                            .rounded_full()
+                                            .bg(t.bg.hover)
                                             .text_size(z(text_size::XS))
-                                            .text_color(t.text.dim)
+                                            .text_color(t.text.muted)
                                             .child(file.hits.len().to_string()),
                                     )
-                                    .into_any_element()
                             }
                             Some(h) => {
                                 let h = &file.hits[h];
                                 let hl = HighlightStyle {
                                     background_color: Some(t.search_match.into()),
                                     color: Some(t.text.primary.into()),
+                                    font_weight: Some(gpui::FontWeight::SEMIBOLD),
                                     ..Default::default()
                                 };
-                                row.pl(z(space::XL))
-                                    .font_family(MONO_FONT)
-                                    .child(div().flex_none().text_color(t.text.dim).child(h.line.to_string()))
+                                let (text, range) = excerpt(&h.text, h.range.clone());
+                                body.pl(z(space::SM + 14. + space::SM))
                                     .child(
-                                        div().min_w_0().text_color(t.text.muted).child(
-                                            StyledText::new(SharedString::from(h.text.trim_start().to_string()))
-                                                .with_highlights(trimmed(&h.text, h.range.clone()).map(|r| (r, hl))),
+                                        div()
+                                            .flex_none()
+                                            .min_w(z(28.))
+                                            .text_size(z(text_size::XS))
+                                            .text_color(t.text.faint)
+                                            .child(h.line.to_string()),
+                                    )
+                                    .child(
+                                        div().min_w_0().truncate().text_color(t.text.muted).child(
+                                            StyledText::new(SharedString::from(text))
+                                                .with_highlights(range.map(|r| (r, hl))),
                                         ),
                                     )
-                                    .into_any_element()
                             }
-                        }
+                        };
+                        div()
+                            .id(ix)
+                            .group("search-row")
+                            .w_full()
+                            .h(lh)
+                            .px(z(space::XS))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |p, _: &ClickEvent, window, cx| {
+                                p.sel = ix;
+                                p.open(ix, window, cx);
+                            }))
+                            .child(body)
+                            .into_any_element()
                     })
                     .collect()
             }),
@@ -352,8 +377,38 @@ impl Render for SearchPanel {
     }
 }
 
-/// The match range after the line's leading whitespace is trimmed for display.
-fn trimmed(text: &str, r: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
-    let cut = text.len() - text.trim_start().len();
-    (r.start >= cut).then(|| r.start - cut..r.end - cut)
+/// What a hit row shows: the line without its indentation and, when the match sits far in, cut to start a little
+/// before it ("…" in front), so the match is on screen in a narrow panel. Returns the text and the match's range in
+/// it.
+fn excerpt(text: &str, r: std::ops::Range<usize>) -> (String, Option<std::ops::Range<usize>>) {
+    const LEAD: usize = 16;
+    let indent = text.len() - text.trim_start().len();
+    let mut cut = indent.min(r.start);
+    let before = text[cut..r.start.min(text.len())].chars().count();
+    if before > LEAD {
+        // Keep LEAD characters before the match.
+        cut = text[..r.start].char_indices().rev().nth(LEAD - 1).map_or(cut, |(i, _)| i);
+    }
+    let prefix = if cut > indent { "…" } else { "" };
+    let shown = format!("{prefix}{}", &text[cut..]);
+    let range =
+        (r.start >= cut && r.end <= text.len()).then(|| r.start - cut + prefix.len()..r.end - cut + prefix.len());
+    (shown, range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::excerpt;
+
+    #[test]
+    fn excerpt_keeps_the_match_in_view() {
+        assert_eq!(excerpt("    let gp = 1;", 8..10), ("let gp = 1;".into(), Some(4..6)));
+        let line = "Signed-By: /etc/apt/keyrings/dirigent.gpg";
+        let (shown, r) = excerpt(line, 38..41);
+        assert!(shown.starts_with('…') && shown.ends_with("dirigent.gpg"));
+        assert_eq!(&shown[r.unwrap()], "gpg");
+        // Multi-byte text before the match: cut on a character boundary.
+        let (shown, r) = excerpt("ěščřžýáíéůúěščřžýáíé match", 41..46);
+        assert_eq!(&shown[r.unwrap()], "match");
+    }
 }
