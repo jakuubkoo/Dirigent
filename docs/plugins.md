@@ -31,6 +31,6 @@ the folder. Remove a plugin by deleting its folder. After editing a plugin by ha
 | `id` | Unique id, `owner.name` by convention. Defaults to the folder's name. |
 | `name`, `version`, `description` | Shown on the plugin's card. |
 | `themes` | Theme files, relative to the plugin's folder. Same format as `themes/*.json`: any token left out comes from the default theme. A theme's id (`appearance.theme`) is `<plugin id>/<file name without .json>`, e.g. `you.dusk/dusk`. |
-| `icons` | A file extension or a whole file name (case ignored) → an SVG, relative to the plugin's folder. A whole name wins over an extension. The SVG keeps its own colors. Files without an icon keep the built-in one. |
+| `icons` | A file extension or a whole file name (case ignored) → an SVG, relative to the plugin's folder. A whole name wins over an extension; a dot file's extension is its name after the dot (`gitignore` for `.gitignore`). The SVG keeps its own colors. Files without an icon keep the built-in one. |
 
 Problems (a missing file, invalid JSON) show on the plugin's card in Settings → Plugins.

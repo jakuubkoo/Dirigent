@@ -133,12 +133,12 @@ pub fn set_icons(plugins: &[Plugin], disabled: &[String]) {
     *ICONS.write().unwrap() = (!all.is_empty()).then(|| Arc::new(all));
 }
 
-/// A plugin's SVG for a file name: by the whole name first (`Dockerfile`, `Cargo.toml`), then by extension.
+/// A plugin's SVG for a file name: by the whole name first (`Dockerfile`, `Cargo.toml`), then by what follows the
+/// last dot (`rs`; `gitignore` for `.gitignore`).
 pub fn icon(name: &str) -> Option<PathBuf> {
     let map = ICONS.read().unwrap().clone()?;
     let lower = name.to_lowercase();
-    let ext = Path::new(&lower).extension().map(|e| e.to_string_lossy().into_owned());
-    map.get(&lower).or_else(|| map.get(ext.as_deref()?)).cloned()
+    map.get(&lower).or_else(|| map.get(lower.rsplit_once('.')?.1)).cloned()
 }
 
 /// `git clone --depth 1 <url>` into `dir/<repo name>`; the folder's name, or git's error.
@@ -204,6 +204,7 @@ mod tests {
         set_icons(&all, &[]);
         assert_eq!(icon("main.RS"), Some(p.join("icons/rust.svg")));
         assert_eq!(icon("main.py"), None);
+        assert_eq!(icon(".rs"), Some(p.join("icons/rust.svg")), "a dot file: the name after the dot");
         set_icons(&all, &["acme.dusk".into()]);
         assert_eq!(icon("main.rs"), None);
         let _ = std::fs::remove_dir_all(&d);
