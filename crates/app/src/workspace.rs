@@ -422,6 +422,9 @@ pub struct Workspace {
     pub(crate) plugins: Vec<crate::plugins::Plugin>,
     /// The last plugin install's outcome, for Settings → Plugins.
     pub(crate) plugin_status: Option<Result<String, String>>,
+    /// The website's plugin catalog: None until Settings → Plugins first asks (then while it loads).
+    pub(crate) plugin_catalog: Option<Result<Vec<crate::plugins::Entry>, String>>,
+    catalog_loading: bool,
     /// The file isn't valid JSON: the next UI change keeps it as `.bad-<time>` before writing.
     settings_broken: bool,
     pub(crate) settings_path: PathBuf,
@@ -587,6 +590,8 @@ impl Workspace {
             user_themes: loaded.themes,
             plugins: loaded.plugins,
             plugin_status: None,
+            plugin_catalog: None,
+            catalog_loading: false,
             settings_broken: loaded.parsed.broken,
             settings_path,
             settings_text: loaded.text,
@@ -3127,6 +3132,39 @@ impl Workspace {
             let result = cx.background_executor().spawn(async move { crate::plugins::install(&dir, &url) }).await;
             let _ = this.update(cx, |w, cx| {
                 w.plugin_status = Some(result.map(|name| format!("Installed plugins/{name}")));
+                w.reload_plugins(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads the website's catalog (once at a time), off the UI thread.
+    pub(crate) fn fetch_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.catalog_loading {
+            return;
+        }
+        self.catalog_loading = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { crate::plugins::fetch_catalog() }).await;
+            let _ = this.update(cx, |w, cx| {
+                w.catalog_loading = false;
+                w.plugin_catalog = Some(result);
+                w.sync_settings_view(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Installs (or updates) a catalog plugin, off the UI thread.
+    pub(crate) fn install_from_catalog(&mut self, e: crate::plugins::Entry, cx: &mut Context<Self>) {
+        let dir = crate::plugins::dir(&self.settings_path);
+        self.plugin_status = Some(Ok(format!("Installing {}…", e.name)));
+        self.sync_settings_view(cx);
+        cx.spawn(async move |this, cx| {
+            let name = e.name.clone();
+            let result = cx.background_executor().spawn(async move { crate::plugins::install_entry(&dir, &e) }).await;
+            let _ = this.update(cx, |w, cx| {
+                w.plugin_status = Some(result.map(|_| format!("Installed {name}")));
                 w.reload_plugins(cx);
             });
         })

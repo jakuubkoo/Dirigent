@@ -165,6 +165,97 @@ pub fn install(dir: &Path, url: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// The website's catalog (built by `scripts/build-plugin-site.py`); `DIRIGENT_PLUGIN_CATALOG` points elsewhere (a
+/// `file://` URL for a local build).
+pub fn catalog_url() -> String {
+    std::env::var("DIRIGENT_PLUGIN_CATALOG")
+        .unwrap_or_else(|_| "https://jakuubkoo.github.io/Dirigent/plugins/catalog.json".into())
+}
+
+/// A plugin the catalog offers.
+#[derive(Deserialize, Clone)]
+pub struct Entry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    /// Its folder in `plugins/`.
+    pub folder: String,
+    /// Its bundle, relative to the catalog.
+    pub bundle: String,
+    #[serde(default)]
+    pub themes: Vec<String>,
+    #[serde(default)]
+    pub icons: usize,
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+    plugins: Vec<Entry>,
+}
+
+/// A plugin as the website serves it: its files as text, by path in its folder.
+#[derive(Deserialize)]
+struct Bundle {
+    files: HashMap<String, String>,
+}
+
+fn get(url: &str) -> Result<Vec<u8>, String> {
+    let out = crate::update::curl().arg("--compressed").arg(url).output().map_err(|e| format!("curl: {e}"))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
+/// The catalog's plugins. Blocking (curl): off the UI thread.
+pub fn fetch_catalog() -> Result<Vec<Entry>, String> {
+    let body = get(&catalog_url())?;
+    serde_json::from_slice::<Catalog>(&body).map(|c| c.plugins).map_err(|e| format!("catalog.json: {e}"))
+}
+
+/// Downloads `e`'s bundle into `dir/<folder>`, replacing an older version of the same plugin. Blocking.
+pub fn install_entry(dir: &Path, e: &Entry) -> Result<String, String> {
+    let url = catalog_url();
+    let base = url.rsplit_once('/').map_or("", |(b, _)| b);
+    let bundle: Bundle =
+        serde_json::from_slice(&get(&format!("{base}/{}", e.bundle))?).map_err(|err| format!("{}: {err}", e.bundle))?;
+    write_bundle(dir, &e.folder, &e.id, &bundle.files)?;
+    Ok(e.folder.clone())
+}
+
+/// One plain name or relative path inside the plugin: no `..`, no root, no drive.
+fn plain(rel: &str) -> bool {
+    !rel.is_empty() && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn write_bundle(dir: &Path, folder: &str, id: &str, files: &HashMap<String, String>) -> Result<(), String> {
+    if !plain(folder) || folder.contains(['/', '\\']) || folder.starts_with('.') {
+        return Err(format!("odd folder name {folder:?}"));
+    }
+    if let Some(bad) = files.keys().find(|k| !plain(k)) {
+        return Err(format!("odd file path {bad:?}"));
+    }
+    if !files.contains_key(MANIFEST) {
+        return Err(format!("the bundle has no {MANIFEST}"));
+    }
+    let to = dir.join(folder);
+    if to.join(MANIFEST).is_file() && read(&to).id != id {
+        return Err(format!("plugins/{folder} holds another plugin: rename it first"));
+    }
+    // Written beside it, then swapped in: a failed download leaves the old version whole.
+    let tmp = dir.join(format!(".{folder}.new"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for (rel, text) in files {
+        let p = tmp.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap_or(&tmp)).map_err(|e| e.to_string())?;
+        std::fs::write(&p, text).map_err(|e| format!("{rel}: {e}"))?;
+    }
+    if to.exists() {
+        std::fs::remove_dir_all(&to).map_err(|e| format!("plugins/{folder}: {e}"))?;
+    }
+    std::fs::rename(&tmp, &to).map_err(|e| format!("plugins/{folder}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +298,31 @@ mod tests {
         assert_eq!(icon(".rs"), Some(p.join("icons/rust.svg")), "a dot file: the name after the dot");
         set_icons(&all, &["acme.dusk".into()]);
         assert_eq!(icon("main.rs"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bundles_write_inside_their_folder() {
+        let d = std::env::temp_dir().join(format!("dirigent-bundles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let files = |extra: &str| {
+            HashMap::from([
+                (MANIFEST.to_string(), r#"{"id": "acme.dusk"}"#.to_string()),
+                (extra.to_string(), "<svg/>".to_string()),
+            ])
+        };
+        write_bundle(&d, "dusk", "acme.dusk", &files("icons/a.svg")).unwrap();
+        assert!(d.join("dusk/icons/a.svg").is_file());
+        write_bundle(&d, "dusk", "acme.dusk", &files("icons/b.svg")).unwrap();
+        assert!(!d.join("dusk/icons/a.svg").exists(), "an update replaces the folder");
+        assert!(d.join("dusk/icons/b.svg").is_file());
+        for (folder, rel) in
+            [("dusk", "../x.svg"), ("dusk", "/x.svg"), ("..", "a.svg"), ("a/b", "a.svg"), (".x", "a.svg")]
+        {
+            assert!(write_bundle(&d, folder, "acme.dusk", &files(rel)).is_err(), "{folder} {rel}");
+        }
+        assert!(!d.join("x.svg").exists());
+        assert!(write_bundle(&d, "dusk", "someone.else", &files("a.svg")).is_err(), "another plugin's folder");
         let _ = std::fs::remove_dir_all(&d);
     }
 

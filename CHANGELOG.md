@@ -13,6 +13,8 @@ All notable changes to Dirigent are recorded here. The format follows
   in [docs/plugins.md](docs/plugins.md).
 - File Icons (Atom), a plugin in `plugins/file-icons`: the file icons and colours of Atom's file-icons package for
   about 3,500 file names and extensions.
+- A plugin catalog on the website (Plugins page) and in Settings → Plugins → Available: Install or Update with one
+  click.
 
 ## [0.6.0] - 2026-12-17
 

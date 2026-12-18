@@ -420,6 +420,7 @@ enum Apply {
     ResetLayout,
     Close,
     InstallPlugin(String),
+    InstallFromCatalog(crate::plugins::Entry),
     /// Switches the plugin with this id on or off.
     TogglePlugin(String),
     ReloadPlugins,
@@ -742,7 +743,12 @@ fn act(
     match apply {
         None => {}
         Some(Apply::InstallPlugin(url)) => w.update(cx, |w, cx| w.install_plugin(url, cx)),
-        Some(Apply::ReloadPlugins) => w.update(cx, |w, cx| w.reload_plugins(cx)),
+        Some(Apply::InstallFromCatalog(e)) => w.update(cx, |w, cx| w.install_from_catalog(e, cx)),
+        Some(Apply::ReloadPlugins) => w.update(cx, |w, cx| {
+            w.reload_plugins(cx);
+            w.plugin_catalog = None;
+            w.fetch_catalog(cx);
+        }),
         Some(Apply::TogglePlugin(id)) => w.update(cx, |w, cx| {
             w.change_settings(
                 |s| match s.plugins_disabled.iter().position(|d| *d == id) {
@@ -883,7 +889,16 @@ impl Render for SettingsView {
                     .into_any_element(),
             );
             match c {
-                Cat::Plugins => rows.extend(self.plugins_section(&w, &file, &s, &view, &ws, cx)),
+                Cat::Plugins => {
+                    if w.read(cx).plugin_catalog.is_none() {
+                        let ws = ws.clone();
+                        cx.defer(move |cx| {
+                            let _ = ws.update(cx, |w, cx| w.fetch_catalog(cx));
+                        });
+                    }
+                    rows.extend(self.plugins_section(&w, &file, &s, &view, &ws, cx));
+                    rows.extend(Self::catalog_section(&w, &view, &ws, cx));
+                }
                 Cat::Projects => {
                     let list = self.projects_of(&projects, &q);
                     if list.is_empty() {
@@ -1077,7 +1092,7 @@ impl SettingsView {
                 }))
                 .child(
                     ui::button("plugin-reload", "Reload", false, true)
-                        .tooltip(tip("Read the plugins folder again (after you edit or add one by hand)"))
+                        .tooltip(tip("Read the plugins folder and the website's catalog again"))
                         .on_click(move |_: &ClickEvent, window, cx| {
                             act(&view_r, &ws_r, window, cx, |_, _, _, _| Some(Apply::ReloadPlugins))
                         }),
@@ -1174,6 +1189,111 @@ impl SettingsView {
                                 act(&view_t, &ws_t, window, cx, |_, _, _, _| Some(Apply::TogglePlugin(id)))
                             }),
                     )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    /// Settings → Plugins → Available: the website's catalog, each with Install, Update or Installed.
+    fn catalog_section(
+        w: &gpui::Entity<Workspace>,
+        view: &WeakEntity<SettingsView>,
+        ws: &WeakEntity<Workspace>,
+        cx: &gpui::App,
+    ) -> Vec<gpui::AnyElement> {
+        let t = theme::get();
+        let (catalog, installed) = {
+            let w = w.read(cx);
+            let installed: Vec<(String, String)> =
+                w.plugins.iter().map(|p| (p.id.clone(), p.version.clone())).collect();
+            (w.plugin_catalog.clone(), installed)
+        };
+        let mut rows = vec![
+            div()
+                .pt(z(space::LG))
+                .pb(z(space::XS))
+                .text_size(z(text_size::SM))
+                .font_weight(FontWeight::MEDIUM)
+                .child("Available")
+                .into_any_element(),
+        ];
+        let entries = match catalog {
+            None => {
+                rows.push(ui::note("Loading the catalog…").px_0().into_any_element());
+                return rows;
+            }
+            Some(Err(e)) => {
+                rows.push(
+                    div()
+                        .text_size(z(text_size::XS))
+                        .text_color(t.state.error)
+                        .child(format!("Couldn't load the catalog ({}): {e}", crate::plugins::catalog_url()))
+                        .into_any_element(),
+                );
+                return rows;
+            }
+            Some(Ok(entries)) => entries,
+        };
+        if entries.is_empty() {
+            rows.push(ui::note("The catalog is empty.").px_0().into_any_element());
+        }
+        for e in entries {
+            let have = installed.iter().find(|(id, _)| *id == e.id).map(|(_, v)| v.clone());
+            let (label, enabled) = match &have {
+                None => ("Install", true),
+                Some(v) if *v != e.version => ("Update", true),
+                Some(_) => ("Installed", false),
+            };
+            let what = [
+                (!e.themes.is_empty()).then(|| format!("Themes: {}", e.themes.join(", "))),
+                (e.icons > 0).then(|| format!("{} file icons", e.icons)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let (view, ws, entry) = (view.clone(), ws.clone(), e.clone());
+            rows.push(
+                div()
+                    .id(gpui::ElementId::Name(format!("catalog-{}", e.id).into()))
+                    .my(z(space::SM))
+                    .p(z(space::LG))
+                    .flex()
+                    .items_start()
+                    .gap(z(space::LG))
+                    .rounded(z(radius::LG))
+                    .border_1()
+                    .border_color(t.border.subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(z(space::XXS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(z(space::SM))
+                                    .child(
+                                        div().text_size(z(text_size::SM)).font_weight(FontWeight::MEDIUM).child(e.name),
+                                    )
+                                    .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(e.version))
+                                    .child(div().text_size(z(text_size::XS)).text_color(t.text.faint).child(e.id)),
+                            )
+                            .when(!e.description.is_empty(), |d| {
+                                d.child(div().text_size(z(text_size::SM)).text_color(t.text.muted).child(e.description))
+                            })
+                            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(what)),
+                    )
+                    .child(ui::button("catalog-get", label, enabled, enabled).when(enabled, |d| {
+                        d.on_click(move |_: &ClickEvent, window, cx| {
+                            let entry = entry.clone();
+                            act(&view, &ws, window, cx, |_, _, _, _| Some(Apply::InstallFromCatalog(entry)))
+                        })
+                    }))
                     .into_any_element(),
             );
         }
