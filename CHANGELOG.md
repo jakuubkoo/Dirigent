@@ -11,6 +11,8 @@ All notable changes to Dirigent are recorded here. The format follows
 - Plugins: Settings → Plugins installs one from a git URL or lists the folders in `plugins/` next to settings.json.
   A plugin adds themes and file icons (SVGs by extension or file name), and each can be switched off. The format is
   in [docs/plugins.md](docs/plugins.md).
+- File Icons (Atom), a plugin in `plugins/file-icons`: the file icons and colours of Atom's file-icons package for
+  about 3,500 file names and extensions.
 
 ## [0.6.0] - 2026-12-17
 
