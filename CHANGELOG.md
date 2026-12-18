@@ -11,6 +11,19 @@ All notable changes to Dirigent are recorded here. The format follows
 - Session history shows what each session would have cost at API prices (#74), "≈ $0.42" next to its message
   count, with its tokens in the tooltip. Counted from Claude's own transcripts, so no network call; a subscription
   isn't billed per token, so it's an estimate of how heavy a session was.
+- Image viewer in the file preview (#75): PNG, JPEG, GIF, WebP, SVG, BMP, ICO and TIFF open as a picture, fitted to
+  the pane (never above 100 %) on a checkerboard. Click the picture for its actual size and again to fit; Ctrl+= /
+  Ctrl+- / Ctrl+0 or Ctrl+wheel zoom, and the bar under it has the same buttons, the size in pixels and the file size.
+  An SVG switches to its text (and back) with **Show source** in the header.
+- The diff of a changed image shows both versions side by side (HEAD and the working tree), with their sizes.
+- Markdown files open rendered (#75): headings, lists and task lists, quotes, tables, code blocks with syntax colors,
+  pictures next to the file and the HTML READMEs use for centered titles and logos. Web links open in the browser,
+  links to files open them in the preview. **Show source** switches to the editor; a search hit, or a `file:line`
+  clicked in the terminal, opens the text at that line.
+- CSV and TSV files open as a table (#75): a sticky header, numeric columns aligned right, the delimiter (comma,
+  semicolon or tab) guessed, quoted cells with line breaks; Shift+wheel scrolls sideways. **Show source** for the text.
+- PDF viewer (#75), page by page: the page fitted to the pane, the same zoom as pictures, PgUp / PgDn or the bar's
+  arrows for the other pages. Rendered on the CPU by hayro (pure Rust, no PDFium), one page at a time.
 
 ## [0.6.0] - 2026-12-17
 

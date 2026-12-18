@@ -2,8 +2,11 @@
 //! editor for text files (state in `editor.rs`). Both are cached entities; the workspace owns the tree state and pushes it in. Handlers that call into
 //! the workspace are plain closures with a weak handle, never `cx.listener` (the workspace updates these views back).
 
+use std::cell::Cell;
+use std::io::Read as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -12,7 +15,7 @@ use git::text::FileText;
 use gpui::{
     Bounds, ClickEvent, ClipboardItem, Context, FocusHandle, Focusable, HighlightStyle, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent, ScrollStrategy, SharedString, StyledText, Task,
-    UniformListScrollHandle, WeakEntity, Window, canvas, div, fill, prelude::*, size, uniform_list,
+    UniformListScrollHandle, WeakEntity, Window, canvas, div, fill, prelude::*, px, size, uniform_list,
 };
 use ropey::Rope;
 
@@ -284,7 +287,28 @@ impl Render for FilesPanel {
 /// Text read off the UI thread for the preview.
 pub enum Content {
     Binary,
-    Lines { lines: Arc<Vec<SharedString>>, truncated: bool },
+    /// A picture (`image_format` knows its extension).
+    Image(Arc<gpui::Image>),
+    /// Markdown, rendered.
+    Markdown(Arc<Vec<crate::markdown::Block>>),
+    /// A PDF: its bytes, page count (0: unreadable), the page shown and its picture (None: it failed to render).
+    Pdf {
+        data: Arc<Vec<u8>>,
+        pages: usize,
+        page: usize,
+        image: Option<Arc<gpui::Image>>,
+    },
+    /// CSV / TSV: the cells (newlines shown as ↵), each column's width in characters and whether it holds only
+    /// numbers (right-aligned), rows cut off.
+    Table {
+        rows: Arc<Vec<Vec<SharedString>>>,
+        widths: Arc<Vec<(usize, bool)>>,
+        truncated: bool,
+    },
+    Lines {
+        lines: Arc<Vec<SharedString>>,
+        truncated: bool,
+    },
 }
 
 /// Syntax spans per shown line (display byte ranges, `syntax::Class` ids).
@@ -315,6 +339,226 @@ impl Content {
     }
 }
 
+/// A picture laid out in a scrollable, tinted pane: its size and the scale it's shown at.
+pub struct Picture {
+    pub area: gpui::Stateful<gpui::Div>,
+    /// The picture's own size (None until gpui has decoded it, or when it can't).
+    pub natural: Option<(f32, f32)>,
+    pub scale: f32,
+}
+
+/// Lays out `image` at `zoom` (a factor of its own size), or fitted into the pane (never above 100 %) when None, on a
+/// checkerboard. `pane` holds the pane's size from the last paint; a new size notifies `owner` to lay it out again.
+#[allow(clippy::too_many_arguments)]
+pub fn picture(
+    id: &'static str,
+    image: Arc<gpui::Image>,
+    // Pixels per point: 2 for a picture rendered at twice its size (a PDF page); an SVG is known by its format.
+    hidpi: bool,
+    pane: &Rc<Cell<gpui::Size<Pixels>>>,
+    zoom: Option<f32>,
+    owner: gpui::EntityId,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> Picture {
+    let t = theme::get();
+    // gpui rasterizes an SVG at twice its size (sharp up to 200 %): its own size is half the pixels.
+    let density = if hidpi || image.format() == gpui::ImageFormat::Svg { gpui::SMOOTH_SVG_SCALE_FACTOR } else { 1. };
+    let natural = image.clone().use_render_image(window, cx).map(|r| {
+        let s = r.size(0);
+        ((s.width.0.max(1) as f32 / density).round(), (s.height.0.max(1) as f32 / density).round())
+    });
+    let size = pane.get();
+    let fit = natural.map_or(1., |(w, h)| {
+        if size.width > Pixels::ZERO && size.height > Pixels::ZERO {
+            // A margin around a fitted picture, like the diff's padding.
+            let room = |p: Pixels| (f32::from(p) - 2. * f32::from(z(space::LG))).max(1.);
+            (room(size.width) / w).min(room(size.height) / h).min(1.)
+        } else {
+            1.
+        }
+    });
+    let scale = zoom.unwrap_or(fit);
+    let img = gpui::img(image)
+        .size_full()
+        .object_fit(gpui::ObjectFit::Contain)
+        .with_fallback(|| ui::note("Couldn't show this image").into_any_element());
+    let shown = match natural {
+        // Not decoded yet (or not decodable): gpui shows the fallback or nothing until it is.
+        None => div().size_full().child(img),
+        Some((w, h)) => div()
+            .flex_none()
+            .w(px(w * scale)) // unscaled: the picture's own pixels at its zoom, not UI sizes
+            .h(px(h * scale)) // unscaled: as above
+            // Behind transparent pixels: a checkerboard of the pane's own tint.
+            .bg(gpui::checkerboard(t.bg.hover, f32::from(z(8.))))
+            .border_1()
+            .border_color(t.border.subtle)
+            .child(img),
+    };
+    let pane = pane.clone();
+    let area = div()
+        .id(id)
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .overflow_scroll()
+        .bg(t.bg.panel)
+        // `m_auto`, not justify/items center: a picture bigger than the pane must start at its edge, or the overflow
+        // on the left and top can't be scrolled to.
+        .child(div().min_w_full().min_h_full().flex().p(z(space::LG)).child(shown.m_auto()))
+        // The pane's size for "fit": measured at paint, a new size lays the picture out again.
+        .child(
+            canvas(
+                move |bounds, _, cx| {
+                    if pane.get() != bounds.size {
+                        pane.set(bounds.size);
+                        cx.notify(owner);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        );
+    Picture { area, natural, scale }
+}
+
+pub fn is_pdf(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Blocking: page `index` of a PDF as a picture at twice its size (sharp up to 200 %, like an SVG), and the page
+/// count. None: not a PDF hayro can read (encrypted, damaged). The page's picture is None when it didn't render.
+pub fn render_pdf(data: &Arc<Vec<u8>>, index: usize) -> Option<(usize, Option<Arc<gpui::Image>>)> {
+    use hayro::hayro_interpret::InterpreterSettings;
+    use hayro::{PixmapSettings, RenderCache, RenderSettings};
+    // A hostile file must not take the app down: hayro is young, a panic in it is a page that doesn't render.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pdf = hayro::hayro_syntax::Pdf::new(data.clone()).ok()?;
+        let pages = pdf.pages();
+        let image = pages.get(index).and_then(|page| {
+            let (w, h) = page.render_dimensions();
+            // Pixmap sides are u16, and a huge page would take gigabytes: at most 8192 px a side and 32 Mpx.
+            let scale = 2f32.min(8192. / w.max(h).max(1.)).min((32e6 / (w * h).max(1.)).sqrt());
+            let settings = PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            };
+            let pixmap = hayro::render(
+                page,
+                &RenderCache::new(),
+                &InterpreterSettings::default(),
+                &RenderSettings::default(),
+                &settings,
+            );
+            let png = pixmap.into_png().ok()?;
+            Some(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)))
+        });
+        Some((pages.len(), image))
+    }))
+    .ok()
+    .flatten()
+}
+
+/// Files with a rendered view besides their text, and the header button that switches to it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Alt {
+    Svg,
+    Table,
+    Markdown,
+}
+
+impl Alt {
+    pub fn of(path: &Path) -> Option<Self> {
+        if image_format(path) == Some(gpui::ImageFormat::Svg) {
+            Some(Self::Svg)
+        } else if crate::table::is_table(path) {
+            Some(Self::Table)
+        } else if crate::markdown::is_markdown(path) {
+            Some(Self::Markdown)
+        } else {
+            None
+        }
+    }
+
+    /// The button's label when the text shows.
+    fn view(self) -> &'static str {
+        match self {
+            Self::Svg => "Show image",
+            Self::Table => "Show table",
+            Self::Markdown => "Show preview",
+        }
+    }
+}
+
+/// Columns are at most this many characters wide (longer cells are cut).
+const MAX_COLUMN_CHARS: usize = 40;
+
+fn table_content(path: &Path, text: &str) -> Content {
+    let t = crate::table::parse(text, crate::table::delimiter(path, text));
+    let mut widths: Vec<usize> = Vec::new();
+    let rows: Vec<Vec<SharedString>> = t
+        .rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .enumerate()
+                .map(|(i, cell)| {
+                    let cell = cell.trim_end_matches(['\r', '\n']).replace("\r\n", "\n").replace('\n', " ↵ ");
+                    if widths.len() <= i {
+                        widths.resize(i + 1, 1);
+                    }
+                    widths[i] = widths[i].max(cell.chars().count().min(MAX_COLUMN_CHARS));
+                    SharedString::from(cell)
+                })
+                .collect()
+        })
+        .collect();
+    // A column of numbers (below the header, empty cells aside) reads better right-aligned.
+    let numeric = |i: usize| {
+        let mut cells = rows.iter().skip(1).filter_map(|r| r.get(i)).filter(|c| !c.is_empty()).peekable();
+        cells.peek().is_some() && cells.all(|c| c.replace(',', ".").parse::<f64>().is_ok())
+    };
+    let widths = widths.iter().enumerate().map(|(i, &w)| (w, numeric(i))).collect();
+    Content::Table { rows: Arc::new(rows), widths: Arc::new(widths), truncated: t.truncated }
+}
+
+/// "512 B", "14.2 KB", "3.1 MB".
+pub fn fmt_bytes(n: usize) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KB", n as f32 / 1024.),
+        _ => format!("{:.1} MB", n as f32 / 1_048_576.),
+    }
+}
+
+/// The format of a file the preview shows as a picture, from its extension.
+pub fn image_format(path: &Path) -> Option<gpui::ImageFormat> {
+    use gpui::ImageFormat as F;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => F::Png,
+        "jpg" | "jpeg" => F::Jpeg,
+        "gif" => F::Gif,
+        "webp" => F::Webp,
+        "svg" => F::Svg,
+        "bmp" => F::Bmp,
+        "ico" => F::Ico,
+        "tif" | "tiff" => F::Tiff,
+        _ => return None,
+    })
+}
+
+/// Bigger images aren't decoded: "too large".
+pub const MAX_IMAGE_BYTES: u64 = 64 << 20;
+
+/// Image zoom steps (Ctrl+= / Ctrl+- / Ctrl+wheel) and their limits, as a factor of the image's own size.
+const ZOOM_STEP: f32 = 1.25;
+const ZOOM_MIN: f32 = 0.05;
+const ZOOM_MAX: f32 = 32.;
+
 /// What a file holds, read off the UI thread.
 pub enum Loaded {
     /// Editable text, and the hash of the bytes it came from.
@@ -324,9 +568,46 @@ pub enum Loaded {
 }
 
 impl Loaded {
-    /// Blocking: run off the UI thread.
-    pub fn read(path: &Path) -> std::io::Result<Self> {
+    /// Blocking: run off the UI thread. `source`: a file with a rendered view (`Alt`) as its text.
+    pub fn read(path: &Path, source: bool) -> std::io::Result<Self> {
+        if let Some(format) = image_format(path).filter(|f| !(source && *f == gpui::ImageFormat::Svg)) {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                return Ok(Self::View { content: Content::Binary, raw: None, why: ReadOnly::TooLarge });
+            }
+            let content = Content::Image(Arc::new(gpui::Image::from_bytes(format, bytes)));
+            return Ok(Self::View { content, raw: None, why: ReadOnly::Image });
+        }
+        if is_pdf(path) {
+            let mut data = Vec::new();
+            std::fs::File::open(path)?.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut data)?;
+            if data.len() as u64 > MAX_IMAGE_BYTES {
+                return Ok(Self::View { content: Content::Binary, raw: None, why: ReadOnly::TooLarge });
+            }
+            let data = Arc::new(data);
+            let (pages, image) = render_pdf(&data, 0).unwrap_or((0, None));
+            return Ok(Self::View {
+                content: Content::Pdf { data, pages, page: 0, image },
+                raw: None,
+                why: ReadOnly::Pdf,
+            });
+        }
         let bytes = git::text::read_capped(path)?;
+        if !source && crate::table::is_table(path) && !bytes[..bytes.len().min(8192)].contains(&0) {
+            let cut = bytes.len() > git::text::MAX_FILE_BYTES;
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(git::text::MAX_FILE_BYTES)]);
+            let mut content = table_content(path, &text);
+            if let Content::Table { truncated, .. } = &mut content {
+                *truncated |= cut;
+            }
+            return Ok(Self::View { content, raw: None, why: ReadOnly::Table });
+        }
+        if !source && crate::markdown::is_markdown(path) && !bytes[..bytes.len().min(8192)].contains(&0) {
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(git::text::MAX_FILE_BYTES)]);
+            let blocks = crate::markdown::parse(&text);
+            return Ok(Self::View { content: Content::Markdown(Arc::new(blocks)), raw: None, why: ReadOnly::Preview });
+        }
         Ok(match editor::load(&bytes) {
             Ok((rope, format)) => Self::Edit { hash: editor::hash(&bytes), rope, format },
             Err(why) => {
@@ -409,6 +690,18 @@ pub struct FileView {
     mark: Option<(usize, SharedString)>,
     /// The word completion popup (editor only): its words, the chosen one, where the typed part starts.
     completion: Option<Completion>,
+    /// A file with a rendered view (`Alt`) shown as its text instead.
+    pub source: bool,
+    /// Image zoom as a factor of the image's own size; None fits it into the pane (never above 100 %).
+    zoom: Option<f32>,
+    /// The image pane's size at the last paint, and the scale the image was shown at (for zoom steps from "fit").
+    pane: Rc<Cell<gpui::Size<Pixels>>>,
+    shown: Cell<f32>,
+    /// The table view's horizontal scroll.
+    table_x: Pixels,
+    /// The PDF page being rendered (`pdf_page`), and its number: a newer request wins.
+    pdf_gen: u64,
+    _pdf: Task<()>,
 }
 
 struct Completion {
@@ -468,6 +761,13 @@ impl FileView {
             go_to: None,
             mark: None,
             completion: None,
+            source: false,
+            zoom: None,
+            pane: Default::default(),
+            shown: Cell::new(1.),
+            table_x: Pixels::ZERO,
+            pdf_gen: 0,
+            _pdf: Task::ready(()),
         }
     }
 
@@ -481,6 +781,12 @@ impl FileView {
     /// Shows 1-based `line` near the top (a few lines of context above it), now or once the content has loaded.
     /// In the editor the cursor goes there too.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        // A line means the text: a rendered view (Markdown, table, SVG) switches to its source first.
+        if !self.source && Alt::of(&self.path).is_some() {
+            self.go_to = Some(line);
+            self.toggle_source(cx);
+            return;
+        }
         if let Some(e) = &mut self.editor {
             let l = line.saturating_sub(1);
             let at = e.buf.pos(l, 0);
@@ -506,6 +812,69 @@ impl FileView {
 
     pub fn editable(&self) -> bool {
         self.editor.is_some()
+    }
+
+    /// Ctrl+= / Ctrl+- (`dir`), Ctrl+0 (None) on a shown image: zooms it and returns true; false when no image shows.
+    pub fn zoom_image(&mut self, dir: Option<i32>, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.content, Some(Content::Image(_) | Content::Pdf { image: Some(_), .. }))
+            || self.editor.is_some()
+        {
+            return false;
+        }
+        self.zoom = dir.map(|d| {
+            let at = self.zoom.unwrap_or(self.shown.get());
+            (at * ZOOM_STEP.powi(d.signum())).clamp(ZOOM_MIN, ZOOM_MAX)
+        });
+        cx.notify();
+        true
+    }
+
+    /// Shows page `to` (0-based) of the PDF shown; out of range does nothing. Rendered off the UI thread; a later
+    /// call wins.
+    pub fn pdf_page(&mut self, to: usize, cx: &mut Context<Self>) {
+        let Some(Content::Pdf { data, pages, .. }) = &self.content else { return };
+        if to >= *pages || self.editor.is_some() {
+            return;
+        }
+        let data = data.clone();
+        self.pdf_gen += 1;
+        let generation = self.pdf_gen;
+        self._pdf = cx.spawn(async move |this, cx| {
+            let d = data.clone();
+            let rendered = cx.background_executor().spawn(async move { render_pdf(&d, to) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.pdf_gen != generation {
+                    return;
+                }
+                if let Some(Content::Pdf { data: now, page, image, .. }) = &mut v.content
+                    && Arc::ptr_eq(now, &data)
+                {
+                    if let Some(old) = image.take() {
+                        old.remove_asset(cx);
+                    }
+                    *page = to;
+                    *image = rendered.and_then(|(_, i)| i);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// Switch between the rendered view and the text (an editor), unless the text has unsaved edits.
+    fn toggle_source(&mut self, cx: &mut Context<Self>) {
+        if self.dirty() {
+            return;
+        }
+        self.source = !self.source;
+        self.editor = None;
+        self.content = None;
+        self.colors = None;
+        // After this update: the workspace reads this view while loading.
+        let ws = self.workspace.clone();
+        cx.defer(move |cx| {
+            let _ = ws.update(cx, |w, cx| w.load_overlay(cx));
+        });
+        cx.notify();
     }
 
     /// Unsaved edits.
@@ -546,6 +915,10 @@ impl FileView {
             Some(c) => {
                 let same = match (&self.content, &c) {
                     (Some(Content::Binary), Content::Binary) => true,
+                    (Some(Content::Image(a)), Content::Image(b)) => a.id() == b.id(),
+                    (Some(Content::Table { rows: a, .. }), Content::Table { rows: b, .. }) => a == b,
+                    (Some(Content::Markdown(a)), Content::Markdown(b)) => a == b,
+                    (Some(Content::Pdf { data: a, .. }), Content::Pdf { data: b, .. }) => a == b,
                     (Some(Content::Lines { lines: a, truncated: ta }), Content::Lines { lines: b, truncated: tb }) => {
                         a == b && ta == tb
                     }
@@ -553,6 +926,10 @@ impl FileView {
                 };
                 if same && change == self.change && !self.failed {
                     return;
+                }
+                // Free the old picture's decoded frames (gpui keeps them until asked).
+                if let Some(Content::Image(old) | Content::Pdf { image: Some(old), .. }) = self.content.take() {
+                    old.remove_asset(cx);
                 }
                 self.content = Some(c);
                 self.colors = None;
@@ -1447,6 +1824,7 @@ impl Render for FileView {
                 self.change.as_ref().map(|c| div().flex_none().text_size(z(text_size::XS)).child(line_counts(c.lines))),
             )
             .children(self.read_only.map(|r| ui::pill(r.label())))
+            .children(self.source_toggle(cx))
             .children(show_diff)
             .child(ui::hint(hint));
         let body = if let Some(e) = &self.editor {
@@ -1489,7 +1867,7 @@ impl Render for FileView {
                     .into_any_element()
             }
         } else {
-            self.read_only_body(cx)
+            self.read_only_body(window, cx)
         };
         let banner = self.banner(cx);
         div()
@@ -1532,6 +1910,19 @@ impl Render for FileView {
                         // Its file tab (Ctrl+Shift+W stays the session's).
                         let id = me.entity_id();
                         let _ = ws.update(cx, |w, cx| w.close_file(id, window, cx));
+                        cx.stop_propagation();
+                    } else if matches!(ks.key.as_str(), "pageup" | "pagedown")
+                        && !ks.modifiers.modified()
+                        && me
+                            .update(cx, |v, cx| {
+                                let Some(Content::Pdf { page, .. }) = &v.content else { return false };
+                                let to = if ks.key == "pageup" { page.wrapping_sub(1) } else { page + 1 };
+                                v.pdf_page(to, cx);
+                                true
+                            })
+                            .unwrap_or(false)
+                    {
+                        // A PDF: the previous / next page.
                         cx.stop_propagation();
                     } else if me.update(cx, |v, cx| v.editor_key(ks, cx)).unwrap_or(false) {
                         cx.stop_propagation();
@@ -1665,11 +2056,281 @@ impl FileView {
         )
     }
 
-    fn read_only_body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// The header button of a file with a rendered view (SVG, CSV): its text instead, and back.
+    fn source_toggle(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let alt = Alt::of(&self.path)?;
+        let t = theme::get();
+        let dirty = self.dirty();
+        Some(
+            div()
+                .id("svg-source")
+                .flex_none()
+                .px(z(space::MD))
+                .py(z(space::XXS))
+                .rounded(z(radius::SM))
+                .bg(t.bg.selected)
+                .text_size(z(text_size::XS))
+                .when(!dirty, |d| d.cursor_pointer().hover(|s| s.bg(t.bg.hover)))
+                .when(dirty, |d| d.opacity(0.5).cursor(gpui::CursorStyle::OperationNotAllowed))
+                .when(dirty, |d| d.tooltip(tip("Save or undo your edits first")))
+                .child(if self.source { alt.view() } else { "Show source" })
+                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.toggle_source(cx))),
+        )
+    }
+
+    /// Markdown, rendered: a readable column, scrolled as a whole.
+    fn markdown_body(&self, blocks: Arc<Vec<crate::markdown::Block>>) -> gpui::AnyElement {
+        let t = theme::get();
+        let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut draw = crate::markdown::Draw::new(dir, self.workspace.clone(), self.font_size);
+        div()
+            .id("markdown")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(t.bg.base)
+            .child(
+                div()
+                    .max_w(z(860.))
+                    .mx_auto()
+                    .px(z(32.))
+                    .py(z(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(z(space::LG))
+                    .text_size(z(14.))
+                    .line_height(gpui::relative(1.6))
+                    .text_color(t.text.muted)
+                    .children(draw.blocks(&blocks)),
+            )
+            .into_any_element()
+    }
+
+    /// CSV / TSV as a table: the first row as a sticky header, columns as wide as their longest cell (capped), the
+    /// wheel scrolls rows, Shift+wheel (or a horizontal wheel) columns.
+    fn table_body(
+        &self,
+        rows: Arc<Vec<Vec<SharedString>>>,
+        widths: Arc<Vec<(usize, bool)>>,
+        truncated: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = theme::get();
+        let (lh, cw, x) = (self.line_height, self.cell_width, self.table_x);
+        let pad = z(space::MD);
+        let col_w: Arc<Vec<(Pixels, bool)>> =
+            Arc::new(widths.iter().map(|&(n, num)| (cw * n as f32 + pad * 2., num)).collect());
+        let total: Pixels = col_w.iter().fold(Pixels::ZERO, |a, c| a + c.0);
+        let row_el = {
+            let col_w = col_w.clone();
+            move |cells: &[SharedString], header: bool| {
+                let t = theme::get();
+                div().flex().h(lh).ml(-x).pl(pad).children(col_w.iter().enumerate().map(|(i, &(w, num))| {
+                    div()
+                        .flex_none()
+                        .w(w)
+                        .px(pad)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .when(num, |d| d.text_right())
+                        .border_r_1()
+                        .border_color(t.border.subtle)
+                        .when(header, |d| d.text_color(t.text.primary).font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(cells.get(i).cloned().unwrap_or_default())
+                }))
+            }
+        };
+        let header = row_el(&rows[0], true);
+        let body_rows = rows.len() - 1 + truncated as usize;
+        let list = uniform_list("table-rows", body_rows, {
+            let (rows, row_el) = (rows.clone(), row_el.clone());
+            move |range, _, _| {
+                let t = theme::get();
+                range
+                    .map(|ix| match rows.get(ix + 1) {
+                        Some(r) => row_el(r, false)
+                            .when(ix % 2 == 1, |d| d.bg(t.bg.hover.opacity(0.35)))
+                            .text_color(t.diff.context),
+                        None => div()
+                            .h(lh)
+                            .px(pad)
+                            .text_color(t.state.needs_you)
+                            .child("… table truncated (too large to show; Show source has the rest)"),
+                    })
+                    .collect::<Vec<_>>()
+            }
+        })
+        .track_scroll(&self.scroll)
+        .size_full();
+        let max_x = total;
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .font_family(MONO_FONT)
+            .font_features(gpui::FontFeatures::disable_ligatures())
+            .text_size(self.font_size)
+            .line_height(lh)
+            .overflow_hidden()
+            .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| {
+                let d = ev.delta.pixel_delta(lh);
+                let dx = if d.x == Pixels::ZERO && ev.modifiers.shift { d.y } else { d.x };
+                if dx != Pixels::ZERO {
+                    v.table_x = (v.table_x - dx).clamp(Pixels::ZERO, max_x);
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .bg(t.bg.elevated)
+                    .border_b_1()
+                    .border_color(t.border.strong)
+                    .overflow_hidden()
+                    .child(header),
+            )
+            .child(div().relative().flex_1().min_h_0().overflow_hidden().child(list).child(scrollbar(
+                self.scroll.clone(),
+                self.drag.clone(),
+                cx.entity_id(),
+            )))
+            .into_any_element()
+    }
+
+    /// A picture on a tinted pane, fitted (never above 100 %) or zoomed and scrollable, with a zoom bar under it.
+    /// A picture with its zoom bar; `pdf`: a PDF's page, page count and file size (page buttons instead of the size
+    /// in pixels).
+    fn image_body(
+        &self,
+        image: Arc<gpui::Image>,
+        pdf: Option<(usize, usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = theme::get();
+        let bytes = pdf.map_or(image.bytes().len(), |(_, _, b)| b);
+        let Picture { area, natural, scale } =
+            picture("image-pane", image, pdf.is_some(), &self.pane, self.zoom, cx.entity_id(), window, cx);
+        self.shown.set(scale);
+        let area = area
+            .cursor_pointer()
+            // Click: actual size; again: fit.
+            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                v.zoom = if v.zoom.is_some() { None } else { Some(1.) };
+                cx.notify();
+            }))
+            // Ctrl+wheel zooms; the plain wheel scrolls a zoomed picture.
+            .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
+                if !(ev.modifiers.control || ev.modifiers.platform) {
+                    return;
+                }
+                let dy = f32::from(ev.delta.pixel_delta(z(16.)).y);
+                if dy != 0. {
+                    v.zoom_image(Some(if dy > 0. { 1 } else { -1 }), cx);
+                    cx.stop_propagation();
+                }
+            }));
+        let pct = (scale * 100.).round() as u32;
+        let tool = |id: &'static str, path: &'static str, tip_text: &'static str, enabled: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .p(z(space::XXS))
+                .rounded(z(radius::SM))
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(t.bg.hover)))
+                .when(!enabled, |d| d.opacity(0.4).cursor(gpui::CursorStyle::OperationNotAllowed))
+                .tooltip(tip(tip_text))
+                .child(ui::icon(path, 14., t.text.muted))
+        };
+        let bar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(z(space::LG))
+            .px(z(space::LG))
+            .py(z(space::XS))
+            .border_t_1()
+            .border_color(t.border.subtle)
+            .bg(t.bg.base)
+            .text_size(z(text_size::XS))
+            .text_color(t.text.dim)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::XXS))
+                    .child(tool("zoom-out", icon::ZOOM_OUT, "Zoom out (Ctrl+-)", scale > ZOOM_MIN).on_click(
+                        cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.zoom_image(Some(-1), cx);
+                        }),
+                    ))
+                    .child(tool("zoom-fit", icon::RESTART, "Fit to view (Ctrl+0)", self.zoom.is_some()).on_click(
+                        cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.zoom_image(None, cx);
+                        }),
+                    ))
+                    .child(tool("zoom-in", icon::ZOOM_IN, "Zoom in (Ctrl+=)", scale < ZOOM_MAX).on_click(cx.listener(
+                        |v, _: &ClickEvent, _, cx| {
+                            v.zoom_image(Some(1), cx);
+                        },
+                    )))
+                    .child(
+                        div()
+                            .id("zoom-actual")
+                            .ml(z(space::XXS))
+                            .px(z(space::XS))
+                            .rounded(z(radius::SM))
+                            .when(pct != 100, |d| d.cursor_pointer().hover(|s| s.bg(t.bg.hover)))
+                            .tooltip(tip("Actual size"))
+                            .child(format!("{pct} %"))
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                                v.zoom = Some(1.);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(pdf, |bar, (page, pages, _)| {
+                bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(z(space::XXS))
+                        .child(tool("pdf-prev", icon::CHEVRON_LEFT, "Previous page (PgUp)", page > 0).on_click(
+                            cx.listener(move |v, _: &ClickEvent, _, cx| v.pdf_page(page.wrapping_sub(1), cx)),
+                        ))
+                        .child(div().child(format!("Page {} / {pages}", page + 1)))
+                        .child(
+                            tool("pdf-next", icon::CHEVRON_RIGHT, "Next page (PgDn)", page + 1 < pages)
+                                .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.pdf_page(page + 1, cx))),
+                        ),
+                )
+            })
+            .when(pdf.is_none(), |bar| bar.children(natural.map(|(w, h)| div().child(format!("{w} × {h}")))))
+            .child(div().child(fmt_bytes(bytes)));
+        div().flex().flex_col().flex_1().min_h_0().child(area).child(bar).into_any_element()
+    }
+
+    fn read_only_body(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
         match (&self.content, self.failed) {
             (_, true) => ui::note("Couldn't read the file").text_color(t.state.error).into_any_element(),
             (None, _) => ui::note("Loading…").into_any_element(),
+            (Some(Content::Image(image)), _) => self.image_body(image.clone(), None, window, cx),
+            (Some(Content::Pdf { pages: 0, .. }), _) => {
+                ui::note("Couldn't read this PDF (encrypted or damaged)").into_any_element()
+            }
+            (Some(Content::Pdf { data, pages, page, image }), _) => match image {
+                Some(image) => self.image_body(image.clone(), Some((*page, *pages, data.len())), window, cx),
+                None => ui::note(format!("Couldn't render page {} of this PDF", page + 1)).into_any_element(),
+            },
+            (Some(Content::Markdown(blocks)), _) => self.markdown_body(blocks.clone()),
+            (Some(Content::Table { rows, .. }), _) if rows.is_empty() => ui::note("Empty file").into_any_element(),
+            (Some(Content::Table { rows, widths, truncated }), _) => {
+                self.table_body(rows.clone(), widths.clone(), *truncated, cx)
+            }
             (Some(Content::Binary), _) => ui::note("Binary file").into_any_element(),
             (Some(Content::Lines { lines, .. }), _) if lines.is_empty() => ui::note("Empty file").into_any_element(),
             (Some(Content::Lines { lines, truncated }), _) => {
@@ -1751,5 +2412,29 @@ impl FileView {
                     .into_any_element()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_garbage_is_none() {
+        assert!(is_pdf(Path::new("a/Spec.PDF")) && !is_pdf(Path::new("a.txt")));
+        assert!(render_pdf(&Arc::new(b"%PDF-1.7\ngarbage".to_vec()), 0).is_none());
+        assert!(render_pdf(&Arc::new(Vec::new()), 0).is_none());
+    }
+
+    #[test]
+    fn images_by_extension_and_sizes() {
+        assert_eq!(image_format(Path::new("a/Logo.PNG")), Some(gpui::ImageFormat::Png));
+        assert_eq!(image_format(Path::new("x.jpeg")), Some(gpui::ImageFormat::Jpeg));
+        assert_eq!(image_format(Path::new("icon.svg")), Some(gpui::ImageFormat::Svg));
+        assert_eq!(image_format(Path::new("main.rs")), None);
+        assert_eq!(image_format(Path::new("png")), None);
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(1536), "1.5 KB");
+        assert_eq!(fmt_bytes(3 << 20), "3.0 MB");
     }
 }

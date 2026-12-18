@@ -18,9 +18,12 @@ pub mod icon {
     pub const CHECK: &str = "icons/check.svg";
     pub const TRASH: &str = "icons/trash-2.svg";
     pub const EDIT: &str = "icons/pencil.svg";
+    pub const ZOOM_IN: &str = "icons/zoom-in.svg";
+    pub const ZOOM_OUT: &str = "icons/zoom-out.svg";
     pub const PULL_REQUEST: &str = "icons/git-pull-request.svg";
     pub const EXTERNAL: &str = "icons/external-link.svg";
     pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
+    pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
     pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
     pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
     pub const PLUS: &str = "icons/plus.svg";

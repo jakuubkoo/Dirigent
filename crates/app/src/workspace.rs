@@ -3197,6 +3197,13 @@ impl Workspace {
     /// (1 px steps, 8–32, Ctrl+0 the default). Anywhere else: the UI zoom, 10 % steps, 50–200 %.
     pub(crate) fn zoom(&mut self, dir: Option<i32>, window: &Window, cx: &mut Context<Self>) {
         crate::perf::event_with(|| format!("zoom {dir:?}"));
+        // A shown image zooms itself.
+        if let Some(Overlay::File(v)) = &self.overlay
+            && v.read(cx).focus_handle(cx).contains_focused(window, cx)
+            && v.update(cx, |v, cx| v.zoom_image(dir, cx))
+        {
+            return;
+        }
         if self.terminals().iter().any(|v| v.read(cx).focus_handle(cx).contains_focused(window, cx)) {
             return self.change_settings(|s| s.font_size = s.font_step(dir), cx);
         }
@@ -3279,7 +3286,7 @@ impl Workspace {
     }
 
     /// Opens a file's preview over the terminal; with `toggle`, the open one closes instead.
-    fn open_file(&mut self, path: PathBuf, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_file(&mut self, path: PathBuf, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Overlay::File(f)) = &self.overlay
             && f.read(cx).path == path
         {
@@ -3522,7 +3529,7 @@ impl Workspace {
     }
 
     /// (Re-)reads the open diff or file off the UI thread.
-    fn load_overlay(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_overlay(&mut self, cx: &mut Context<Self>) {
         let generation = self.overlay_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let (current, current2) = (self.overlay_gen.clone(), self.overlay_gen.clone());
         self.overlay_cancel.store(1, Ordering::Relaxed);
@@ -3541,6 +3548,21 @@ impl Workspace {
                     .status(&root)
                     .and_then(|s| s.files.iter().find(|f| f.path == old.path).cloned())
                     .unwrap_or(old);
+                // An image: its two versions instead of a text diff.
+                if crate::files_panel::image_format(Path::new(&file.path)).is_some() {
+                    self._overlay_task = Some(cx.spawn(async move |_, cx| {
+                        let f = file.clone();
+                        let (before, after) = cx
+                            .background_executor()
+                            .spawn(async move { crate::git_panel::image_versions(&repo, &f) })
+                            .await;
+                        if current2.load(Ordering::Relaxed) != generation {
+                            return;
+                        }
+                        view.update(cx, |v, cx| v.set_images(before, after, file, cx));
+                    }));
+                    return;
+                }
                 let read_file = file.clone();
                 let syn_file = file.clone();
                 let syn_repo = repo.clone();
@@ -3652,9 +3674,9 @@ impl Workspace {
                 }));
             }
             Some(Overlay::File(view)) => {
-                let (path, repo, editing) = {
+                let (path, repo, editing, source) = {
                     let v = view.read(cx);
-                    (v.path.clone(), v.repo.clone(), v.editable())
+                    (v.path.clone(), v.repo.clone(), v.editable(), v.source)
                 };
                 let change = repo.as_ref().and_then(|root| {
                     let rel = path.strip_prefix(root).ok()?.to_str()?.to_string();
@@ -3668,7 +3690,7 @@ impl Workspace {
                 self._overlay_task = Some(cx.spawn(async move |_, cx| {
                     let started = Instant::now();
                     let lang = syntax::detect(&path);
-                    let read = cx.background_executor().spawn(async move { Loaded::read(&path).ok() }).await;
+                    let read = cx.background_executor().spawn(async move { Loaded::read(&path, source).ok() }).await;
                     if current2.load(Ordering::Relaxed) != generation {
                         return;
                     }
