@@ -75,6 +75,9 @@ pub(super) struct Menu {
     pub root: PathBuf,
     pub kind: MenuKind,
     pub at: Point<Pixels>,
+    /// A button's bounds: the menu hangs below it, right edges aligned (above when there's no room), instead of
+    /// at the pointer, where it covered its own button.
+    pub target: Option<gpui::Bounds<Pixels>>,
     /// The keyboard selection (index into `menu_items`); the mouse only hovers.
     pub sel: Option<usize>,
 }
@@ -431,7 +434,7 @@ impl Workspace {
     }
 
     pub(super) fn open_menu(&mut self, root: PathBuf, kind: MenuKind, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some(Menu { root, kind, at, sel: None });
+        self.menu = Some(Menu { root, kind, at, target: None, sel: None });
         cx.notify();
     }
 
@@ -458,13 +461,19 @@ impl Workspace {
         });
         // Focus stays where it is: the root's capture-phase `modal_key` gets the keys anyway, and Esc returns to the
         // terminal untouched (no cursor repaint).
-        self.menu = Some(Menu { root: t.cwd.clone(), kind: MenuKind::Session(t.id), at, sel: keyboard.then_some(0) });
+        self.menu = Some(Menu {
+            root: t.cwd.clone(),
+            kind: MenuKind::Session(t.id),
+            at,
+            target: None,
+            sel: keyboard.then_some(0),
+        });
         cx.notify();
     }
 
     /// Right click in a terminal (Shift+right click while its app takes the mouse): Copy / Paste / Select all.
     pub fn open_terminal_menu(&mut self, view_id: EntityId, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some(Menu { root: PathBuf::new(), kind: MenuKind::Terminal(view_id), at, sel: None });
+        self.menu = Some(Menu { root: PathBuf::new(), kind: MenuKind::Terminal(view_id), at, target: None, sel: None });
         cx.notify();
     }
 
@@ -632,7 +641,10 @@ impl Workspace {
         }
         match action {
             // The palette opens where the menu was.
-            "color" => self.menu = Some(Menu { root, kind: MenuKind::ProjectColor, at: menu.at, sel: None }),
+            "color" => {
+                self.menu =
+                    Some(Menu { root, kind: MenuKind::ProjectColor, at: menu.at, target: menu.target, sel: None })
+            }
             "setup" => self.open_setup(root, window, cx),
             "worktrees" => self.open_worktrees(root, window, cx),
             "history" => self.open_history(root, window, cx),
@@ -740,36 +752,52 @@ impl Workspace {
             .occlude()
             .min_w(z(200.))
             .py(z(space::XS))
-            .rounded(z(radius::MD))
+            .rounded(z(radius::LG))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .text_size(z(text_size::SM))
             .max_w(z(340.))
+            // One line per item. The hint says what kind it is: a mark of the current choice is a tick, a shortcut
+            // sits on the right, an explanation is the row's tooltip. An item without an action is a disabled note.
             .children(items.into_iter().enumerate().map(|(n, (action, label, hint))| {
+                let current = matches!(hint, "current" | "Shown now");
+                let shortcut = hint.starts_with("Ctrl");
+                let disabled = action.is_empty();
                 div()
-                    .id(action)
+                    .id(if disabled { "menu-note" } else { action })
+                    .mx(z(space::XS))
+                    .px(z(space::SM))
+                    .h(z(26.))
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .rounded(z(radius::SM))
                     .when(sel == Some(n), |d| d.bg(t.bg.hover))
-                    .px(z(space::MD))
-                    .py(z(space::XS))
-                    .cursor_pointer()
-                    .text_color(if action == "remove" { t.state.error } else { t.text.primary })
-                    .hover(|s| s.bg(t.bg.hover))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(z(space::SM))
-                            .children(swatch(action))
-                            .child(label)
-                            .when(menu.kind == MenuKind::ProjectColor && !hint.is_empty(), |d| {
-                                d.child(ui::icon(ui::icon::CHECK, 12., t.accent))
-                            }),
-                    )
-                    .when(!hint.is_empty() && menu.kind != MenuKind::ProjectColor, |d| {
-                        d.child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(hint))
+                    .when(disabled, |d| d.text_color(t.text.faint).cursor_not_allowed())
+                    .when(!disabled, |d| {
+                        d.cursor_pointer()
+                            .text_color(if action == "remove" { t.state.error } else { t.text.primary })
+                            .hover(|s| s.bg(t.bg.hover))
+                            .on_click(
+                                cx.listener(move |w, _: &ClickEvent, window, cx| w.menu_action(action, window, cx)),
+                            )
                     })
-                    .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.menu_action(action, window, cx)))
+                    .children(swatch(action))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(current, |d| d.child(ui::icon(ui::icon::CHECK, 12., t.accent)))
+                    .when(shortcut, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .pl(z(space::LG))
+                                .text_size(z(text_size::XS))
+                                .text_color(t.text.dim)
+                                .child(hint),
+                        )
+                    })
+                    .when(!hint.is_empty() && !current && !shortcut, |d| d.tooltip(ui::tip(hint)))
             }));
         Some(
             div()
@@ -797,7 +825,18 @@ impl Workspace {
                         cx.notify();
                     }),
                 )
-                .child(deferred(anchored().position(menu.at).snap_to_window().child(card)).with_priority(1))
+                .child(
+                    deferred(match menu.target {
+                        Some(b) => anchored()
+                            .anchor(gpui::Anchor::TopRight)
+                            .attach(b, gpui::Anchor::BottomRight)
+                            .offset(gpui::point(z(0.), z(space::XS)))
+                            .snap_to_window()
+                            .child(card),
+                        None => anchored().position(menu.at).snap_to_window().child(card),
+                    })
+                    .with_priority(1),
+                )
                 .into_any_element(),
         )
     }
@@ -805,8 +844,9 @@ impl Workspace {
     /// The picker card: search row, project/directory list, hints.
     pub(super) fn picker_view(&self, p: &Picker, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme::get();
-        let h = (window.viewport_size().height - z(160.)).min(z(560.)).max(z(240.));
         let path_mode = projects::is_path_query(&p.edit.text);
+        let chrome = 2. * space::LG + 36. + 2. * space::MD + 32. + if p.error.is_some() { 24. } else { 0. };
+        let h = palette_height(window, chrome, p.rows.len());
         let toggle = div()
             .id("picker-claude")
             .flex_none()
@@ -816,14 +856,7 @@ impl Workspace {
             .cursor_pointer()
             .text_size(z(text_size::XS))
             .text_color(if p.claude { t.text.primary } else { t.text.muted })
-            .child(
-                div()
-                    .size(z(11.))
-                    .rounded(z(3.))
-                    .border_1()
-                    .border_color(if p.claude { t.accent } else { t.border.strong })
-                    .when(p.claude, |d| d.bg(t.accent)),
-            )
+            .child(ui::check_box(p.claude))
             .child("Start claude")
             .tooltip(ui::tip("Start claude in the new session (Ctrl+Shift+C; Shift+Enter for once)"))
             .on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
@@ -897,10 +930,12 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .occlude()
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(search)
             .child(div().flex_1().min_h_0().flex().flex_col().child(list).children(empty))
             .children(p.error.clone().map(|e| div().text_size(z(text_size::SM)).text_color(t.state.error).child(e)))
@@ -950,8 +985,16 @@ fn wsl_root(distro: &str) -> String {
     format!(r"\\wsl.localhost\{distro}\")
 }
 
-/// One height for every picker row (a uniform list): a project on one line, its sessions below it.
-const ROW_H: f32 = 32.;
+/// One height for every picker row (a uniform list): a project on one line, its sessions below it. The branch
+/// switcher's rows too: the palettes look and behave as one.
+pub(super) const ROW_H: f32 = 32.;
+
+/// A palette (the new session picker, the branch switcher) is as tall as its rows, a short list a short card, up to
+/// 560 px or the window. `chrome`: everything but the rows.
+pub(super) fn palette_height(window: &Window, chrome: f32, rows: usize) -> Pixels {
+    let rows = (rows.max(2) as f32) * ROW_H;
+    (window.viewport_size().height - z(160.)).min(z(560.)).min(z(chrome + rows)).max(z(160.))
+}
 
 fn picker_row(p: &Picker, i: usize, now: i64, cx: &mut Context<Workspace>) -> AnyElement {
     let t = theme::get();
@@ -966,7 +1009,7 @@ fn picker_row(p: &Picker, i: usize, now: i64, cx: &mut Context<Workspace>) -> An
         .px(z(space::MD))
         .rounded(z(radius::MD))
         .cursor_pointer()
-        .when(selected, |d| d.bg(t.bg.selected_focus))
+        .when(selected, |d| d.bg(t.bg.selected))
         .when(!selected, |d| d.hover(|s| s.bg(t.bg.hover)))
         .on_mouse_move(cx.listener(move |w, _: &MouseMoveEvent, _, cx| {
             if let Some(Modal::Picker(p)) = &mut w.modal

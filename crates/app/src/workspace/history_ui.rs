@@ -303,10 +303,12 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
-            .rounded(z(radius::LG))
+            .occlude()
+            .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
             .border_color(t.border.strong)
+            .shadow_lg()
             .child(
                 div()
                     .flex()
@@ -425,7 +427,7 @@ impl Workspace {
             .px(z(space::MD))
             .rounded(z(radius::MD))
             .cursor_pointer()
-            .when(i == h.sel, |d| d.bg(t.bg.selected_focus))
+            .when(i == h.sel, |d| d.bg(t.bg.selected))
             .on_mouse_move(cx.listener(move |w, _: &MouseMoveEvent, _, cx| {
                 if let Some(Modal::History(h)) = &mut w.modal
                     && h.sel != i

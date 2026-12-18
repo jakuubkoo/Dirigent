@@ -156,7 +156,13 @@ fn main() {
         }
     }
     let translucent = blur::decide(std::env::var("DIRIGENT_BLUR").ok().as_deref(), blur::wayland_globals);
-    theme::set(theme::resolve(&loaded.parsed.settings.theme, &loaded.themes).0);
+    let s = &loaded.parsed.settings;
+    theme::set_modern(s.modern_look);
+    theme::set(theme::with_accent(
+        theme::resolve(theme::theme_id(&s.theme, s.modern_look), &loaded.themes).0,
+        &s.accent,
+    ));
+    theme::set_fonts(&s.ui_font, &s.mono_font);
     loaded.parsed.notes.extend(theme::notes(&loaded.themes, &loaded.parsed.settings.theme));
     gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         // Toasts are shown under this AppUserModelID (gpui registers its display name under HKCU on the first one).

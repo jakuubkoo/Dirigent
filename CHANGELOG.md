@@ -24,6 +24,55 @@ All notable changes to Dirigent are recorded here. The format follows
   semicolon or tab) guessed, quoted cells with line breaks; Shift+wheel scrolls sideways. **Show source** for the text.
 - PDF viewer (#75), page by page: the page fitted to the pane, the same zoom as pictures, PgUp / PgDn or the bar's
   arrows for the other pages. Rendered on the CPU by hayro (pure Rust, no PDFium), one page at a time.
+- Settings → Appearance (#73): an accent color (`#rrggbb`) over the theme's, the interface font and the code font
+  (terminals, editor, diffs), any installed font by name. They apply at once; a misspelled font name is refused
+  with the installed names that come close.
+- Settings → Appearance → **Modern look** (on by default) switches between the new look below (the floating main
+  card, pill tabs, quieter rules) and the flat, ruled layout with accent-lined tabs and the earlier Dirigent Dark
+  palette. The earlier palette is also a theme of its own, Dirigent Classic.
+- Four more built-in themes in Settings → Appearance: Midnight (deep blue), Forest (green), Plum (violet) and Sand
+  (a warm light one). Like the others, every text and mark color passes the contrast checks.
+### Fixed
+
+- A click outside a dialog (setup, branches, history, worktrees, confirmations, the new session picker) closes it,
+  like Esc; so does a click elsewhere in the setup dialog for the open branch-prefix list. Menus and Quick Open
+  already did.
+
+### Changed
+
+- The main area floats as a rounded card next to the panels, with no rules between the title bar, the panels and the
+  status bar; tabs above the terminal (session, extra terminals, open files) are pills instead of an accent line.
+  The line under the session header meets the panels' tab bars, the terminal text starts in line with the header
+  above it, the panel tabs drop their accent underline, the active session row its accent bar (a session waiting on
+  you keeps its bar), and the changed-file count sits next to the Changes icon.
+- Dirigent Dark (the default theme) has crisper text and deeper panels: near-white primary text with clearly
+  quieter secondary and dim text, darker side panels around a slightly lighter main card, and the terminal on the
+  card's own colour. Every pair still passes the contrast checks.
+- Session groups read as section labels: the project name a step smaller and quieter than the sessions under it,
+  and groups set apart by space instead of a rule.
+- The changes list is calmer: the open file is an inset rounded highlight (like the session rows) instead of a
+  bar from edge to edge, an empty stage checkbox shows only on hover, and list rows are 2 px taller (24 px).
+- The Changes panel: its dropdowns (⋯, Review, Commit ▾, the diff's view menu) hang below their button, right
+  edges aligned, instead of at the pointer over the buttons; menu items are one line each (a tick marks the current
+  choice, shortcuts sit on the right, explanations moved to tooltips, an item that can't run is greyed out). Review
+  is an icon button, so the branch name gets the room. The commit message uses the UI font and the ✦ button sits
+  next to Amend instead of over the text.
+- The branch switcher is as tall as its list, opens where the new session picker does, and says on its own line
+  that uncommitted changes come along. The keyboard highlight in the picker, branch switcher, history and setup
+  lists is the neutral selection instead of dark blue.
+- Search results read as blocks: the file's own icon and name with a match count, hits indented under it with dim
+  line numbers, the line in the UI font and cut to start just before the match when it sits far in (so it's on
+  screen), the match in bold.
+- The diff header shows the file name first and its folder dimmed after it (the folder shortens first), and a chip
+  only for staged changes.
+- A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);
+  on/off settings are switches; checkboxes show a tick; buttons highlight on hover and show a press;
+  segmented choices (Unified/Split, Card/Row…) mark the picked one as a raised pill; the selected session row has
+  a hairline border and project groups a fainter divider. The new session picker is as tall as its list and stays
+  put at the top while you type.
+- Small motion: dialogs fade in and settle into place, menus, Quick Open, tooltips and status-bar messages fade in,
+  and switches slide. Each is a single short animation (110–150 ms) that stops by itself, so an idle window stays
+  idle; the system's reduce-motion setting turns them off.
 
 ## [0.6.0] - 2026-12-17
 

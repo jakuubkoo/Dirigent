@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    ClickEvent, Context, DragMoveEvent, FontWeight, IntoElement, MouseButton, MouseDownEvent, Render, SharedString,
-    StyleRefinement, Transformation, Window, canvas, div, percentage,
+    AnimationExt as _, ClickEvent, Context, DragMoveEvent, FontWeight, IntoElement, MouseButton, MouseDownEvent,
+    Render, SharedString, StyleRefinement, Transformation, Window, canvas, div, percentage,
 };
 
 use super::*;
@@ -23,6 +23,7 @@ impl Render for Workspace {
         self.schedule_resize(window, cx);
         self.arm_minute_timer(cx);
         let t = theme::get();
+        let modern = theme::modern();
         let chrome = Chrome::of(window);
 
         let main = match (&self.overlay, self.tabs.get(self.active)) {
@@ -161,23 +162,44 @@ impl Render for Workspace {
                     .w_full()
                     .children(left)
                     .child(
+                        // Modern look: the main area floats as a rounded card on the panels' background (no rules
+                        // between regions). `grid_size` counts its border and padding: keep the two in step.
                         div()
-                            .flex()
-                            .flex_col()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .bg(t.bg.base)
-                            // Diff and preview belong to the session; Settings fills the main area from the top.
-                            .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
-                            .child(div().flex_1().min_h_0().overflow_hidden().child(main)),
+                            .when(modern, |d| d.pb(z(space::XS)).bg(self.panel_bg()))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(t.bg.base)
+                                    .when(modern, |d| {
+                                        d.rounded(z(radius::LG))
+                                            .border_1()
+                                            .border_color(t.border.subtle)
+                                            // Clear of the rounded bottom corners: views paint square backgrounds.
+                                            .pb(z(radius::LG))
+                                    })
+                                    .overflow_hidden()
+                                    // Diff and preview belong to the session; Settings fills the main area from the top.
+                                    .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
+                                    .child(div().flex_1().min_h_0().overflow_hidden().child(main)),
+                            ),
                     )
                     .children(right),
             )
             .child(self.status_bar(cx))
-            .children(self.modal_view(window, cx))
-            .children(self.menu_view(cx))
-            .children(self.cc_view(window, cx))
+            .children(self.modal_view(window, cx).map(|m| self.modal_layer(m)))
+            .children(
+                self.menu_view(cx)
+                    .map(|m| ui::fade_in(div().absolute().size_full().child(m), "menu-in", ui::motion::FAST)),
+            )
+            .children(
+                self.cc_view(window, cx)
+                    .map(|m| ui::fade_in(div().absolute().size_full().child(m), "cc-in", ui::motion::FAST)),
+            )
             .when(chrome.csd, |d| d.children(window_chrome::resize_handles(chrome.tiling)))
     }
 }
@@ -201,8 +223,30 @@ fn divider<D: Clone + 'static>(id: &'static str, drag: D) -> impl IntoElement {
         .cursor_col_resize()
         .bg(t.bg.panel)
         .hover(|s| s.bg(t.bg.hover))
-        .child(div().w(z(1.)).h_full().bg(t.border.subtle))
+        .when(!theme::modern(), |d| d.child(div().w(z(1.)).h_full().bg(t.border.subtle)))
         .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost))
+}
+
+/// A header tab as a pill: the shown one filled, the others plain until hovered.
+fn tab_pill(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
+    let t = theme::get();
+    if !theme::modern() {
+        // Classic: like VS Code, the shown tab joins the view below, an accent line on top.
+        return d
+            .h_full()
+            .border_t_2()
+            .when(active, |d| d.bg(t.bg.base).border_color(t.accent).text_color(t.text.primary))
+            .when(!active, |d| {
+                d.text_color(t.text.muted)
+                    .border_color(gpui::transparent_black())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg.hover))
+            });
+    }
+    d.h(z(height::HEADER - 2. * space::XS))
+        .rounded(z(radius::MD))
+        .when(active, |d| d.bg(t.bg.selected).text_color(t.text.primary))
+        .when(!active, |d| d.text_color(t.text.muted).cursor_pointer().hover(|s| s.bg(t.bg.hover)))
 }
 
 /// A square icon button in the title bar: never starts a window move.
@@ -322,8 +366,7 @@ impl Workspace {
             .w_full()
             .h(z(height::TITLE_BAR))
             .bg(t.bg.panel)
-            .border_b_1()
-            .border_color(t.border.strong)
+            .when(!theme::modern(), |d| d.border_b_1().border_color(t.border.strong))
             .child(self.brand(cx))
             .child(div().flex_1())
             .when(csd, |d| d.child(window_chrome::window_controls(window)))
@@ -445,8 +488,9 @@ impl Workspace {
                         },
                     )))
             });
-            // Groups are separated by a hairline; the header carries the project's color.
-            if gi > 0 {
+            // Modern: groups are separated by space; classic: by a hairline. The header carries the project's color.
+            let modern = theme::modern();
+            if gi > 0 && !modern {
                 items.push(div().h(z(1.)).mx(z(space::MD)).mt(z(space::MD)).bg(t.border.strong).into_any_element());
             }
             let dot = key.as_ref().map(|r| div().flex_none().size(z(8.)).rounded_full().bg(self.project_color(r)));
@@ -459,13 +503,14 @@ impl Workspace {
                     .items_center()
                     .gap(z(space::SM))
                     .h(z(height::GROUP_HEADER))
-                    .mt(z(space::MD))
+                    .mt(z(if gi > 0 && modern { space::XL } else { space::MD }))
                     .px(z(space::MD))
                     .mx(z(space::SM))
                     .rounded(z(radius::MD))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg.hover))
-                    .text_size(z(text_size::MD))
+                    // Modern: a section label, a step smaller and quieter than the sessions under it.
+                    .text_size(z(if modern { text_size::SM } else { text_size::MD }))
                     .child(ui::icon(if collapsed { icon::CHEVRON_RIGHT } else { icon::CHEVRON_DOWN }, 12., t.text.dim))
                     .group(gname.clone())
                     .children(dot)
@@ -475,8 +520,8 @@ impl Workspace {
                             .flex_shrink_0()
                             .max_w(gpui::relative(0.6))
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text.primary)
+                            .font_weight(if modern { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD })
+                            .text_color(if modern { t.text.muted } else { t.text.primary })
                             .child(name),
                     )
                     .when(pinned, |d| d.child(div().flex_none().child(ui::icon(icon::PIN, 10., t.text.dim))))
@@ -707,9 +752,10 @@ impl Workspace {
                 }))
                 .into_any_element()
         };
+        // A session waiting on you gets a bar; classic also marks the active one with the accent.
         let bar = if needs_you {
             Some(t.state.needs_you)
-        } else if active {
+        } else if active && !theme::modern() {
             Some(t.accent)
         } else {
             None
@@ -753,7 +799,10 @@ impl Workspace {
             .gap(z(space::XXS))
             .rounded(z(radius::MD))
             .cursor_pointer()
-            .when(active, |d| d.bg(t.bg.selected))
+            // A hairline on every row (transparent unless active): selecting one never shifts its text.
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(active, |d| d.bg(t.bg.selected).border_color(t.border.subtle))
             .when(!active, |d| d.hover(|s| s.bg(t.bg.hover)))
             .when(!active && crate::perf::forced_hover() == Some(i), |d| d.bg(t.bg.hover))
             .children(bar.map(|c| div().absolute().left_0().top(z(6.)).bottom(z(6.)).w(z(3.)).rounded_full().bg(c)))
@@ -820,7 +869,7 @@ impl Workspace {
     fn session_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         let Some(tab) = self.tabs.get(self.active) else {
-            return div().h(z(height::HEADER)).flex_none().bg(t.bg.elevated);
+            return div().h(z(height::session_header())).flex_none().when(!theme::modern(), |d| d.bg(t.bg.elevated));
         };
         let name: SharedString = self.tab_title(self.active).into();
         let agent = self.agent(self.active);
@@ -858,15 +907,9 @@ impl Workspace {
             ))
             .tooltip(tip(name))
             .when(has_files, |d| {
-                d.px(z(space::LG)).border_t_2().when(on_terminal, |d| d.bg(t.bg.base).border_color(t.accent)).when(
-                    !on_terminal,
-                    |d| {
-                        d.border_color(gpui::transparent_black())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_overlay(window, cx)))
-                    },
-                )
+                tab_pill(d.px(z(space::MD)).ml(z(space::XS)), on_terminal).when(!on_terminal, |d| {
+                    d.on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_overlay(window, cx)))
+                })
             });
         let mut files = self.term_tab_list(shown, cx);
         files.extend(self.file_tab_list(shown, cx));
@@ -876,10 +919,22 @@ impl Workspace {
             .tooltip(tip("New terminal  Ctrl+T"))
             .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.new_terminal(window, cx)));
         ui::overlay_header()
+            .h(z(height::session_header()))
             .when(has_files, |d| d.pl(z(0.)).gap(z(0.)))
             .child(session)
             .when(has_files, |d| {
-                d.child(div().id("file-tabs").flex().h_full().min_w_0().overflow_x_scroll().children(files))
+                d.child(
+                    div()
+                        .id("file-tabs")
+                        .flex()
+                        .items_center()
+                        .gap(z(space::XXS))
+                        .pl(z(space::XXS))
+                        .h_full()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .children(files),
+                )
             })
             .child(div().flex_none().px(z(space::XS)).child(plus))
             .children(state.map(|(label, color)| {
@@ -947,17 +1002,9 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(z(space::SM))
-                    .h_full()
                     .pl(z(space::MD))
                     .pr(z(space::SM))
-                    .border_t_2()
-                    .when(active, |d| d.bg(t.bg.base).border_color(t.accent).text_color(t.text.primary))
-                    .when(!active, |d| {
-                        d.text_color(t.text.muted)
-                            .border_color(gpui::transparent_black())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                    })
+                    .map(|d| tab_pill(d, active))
                     .child(ui::icon(icon::TERMINAL, 13., t.text.dim))
                     .child(format!("Terminal {}", n + 2))
                     .child(
@@ -1006,18 +1053,9 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(z(space::SM))
-                    .h_full()
                     .pl(z(space::MD))
                     .pr(z(space::SM))
-                    // Like VS Code: the shown tab joins the editor below, an accent line on top.
-                    .border_t_2()
-                    .when(active, |d| d.bg(t.bg.base).border_color(t.accent).text_color(t.text.primary))
-                    .when(!active, |d| {
-                        d.text_color(t.text.muted)
-                            .border_color(gpui::transparent_black())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                    })
+                    .map(|d| tab_pill(d, active))
                     .child(ui::icon(glyph, 13., glyph_color))
                     .child(div().max_w(z(200.)).truncate().child(name))
                     .child(
@@ -1074,9 +1112,12 @@ impl Workspace {
                 div()
                     .flex()
                     .items_center()
+                    .gap(z(space::XXS))
                     .h_full()
-                    .border_b_2()
-                    .border_color(if active { t.accent } else { gpui::transparent_black().into() })
+                    // Classic: the shown panel's icon is underlined with the accent.
+                    .when(!theme::modern(), |d| {
+                        d.border_b_2().border_color(if active { t.accent } else { gpui::transparent_black().into() })
+                    })
                     .child(
                         square_button(SharedString::from(hint), glyph, active)
                             .tooltip(tip(hint))
@@ -1099,6 +1140,16 @@ impl Workspace {
                                 cx.new(|_| RowGhost(label.into()))
                             }),
                     )
+                    // The changed-file count belongs to the Changes icon, not the end of the row.
+                    .when(p == Panel::Changes && changes > 0, |d| {
+                        d.child(
+                            div()
+                                .pr(z(space::XS))
+                                .text_size(z(text_size::XS))
+                                .text_color(t.text.dim)
+                                .child(changes.to_string()),
+                        )
+                    })
             })
             .collect();
         div()
@@ -1108,13 +1159,15 @@ impl Workspace {
             .gap(z(space::XS))
             .h(z(height::TAB_BAR))
             .px(z(space::MD))
-            .bg(t.bg.elevated)
             .border_b_1()
-            .border_color(t.border.strong)
-            .children(tabs)
-            .when(changes > 0, |d| {
-                d.child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(changes.to_string()))
+            .map(|d| {
+                if theme::modern() {
+                    d.border_color(t.border.subtle)
+                } else {
+                    d.bg(t.bg.elevated).border_color(t.border.strong)
+                }
             })
+            .children(tabs)
             .child(div().flex_1())
             .child(
                 square_button(
@@ -1165,13 +1218,16 @@ impl Workspace {
             .h(z(height::STATUS_BAR))
             .px(z(space::LG))
             .bg(t.bg.panel)
-            .border_t_1()
-            .border_color(t.border.strong)
+            .when(!theme::modern(), |d| d.border_t_1().border_color(t.border.strong))
             .text_size(z(text_size::XS))
             .children(limit("5h", five))
             .children(limit("Week", seven))
             .child(div().flex_1())
-            .children(self.flash.as_ref().map(|(text, _)| div().text_color(t.text.primary).child(text.clone())))
+            .children(self.flash.as_ref().map(|(text, _)| {
+                // Keyed by the text: a new message fades in again.
+                let id = gpui::ElementId::Name(format!("flash-{text}").into());
+                ui::fade_in(div().text_color(t.text.primary).child(text.clone()), id, ui::motion::FAST)
+            }))
             .when(!self.settings_notes.is_empty(), |d| {
                 let n = self.settings_notes.len();
                 d.child(
@@ -1243,6 +1299,23 @@ impl Workspace {
             })
     }
 
+    /// An open modal over the window: the dimming fades in and the dialog rises 6 px into place (one-shot, so
+    /// the window is idle again after `motion::BASE`). Keyed by the modal's kind: a different dialog animates again.
+    fn modal_layer(&self, modal: gpui::AnyElement) -> impl IntoElement + use<> {
+        let t = theme::get();
+        let kind = self.modal.as_ref().map(std::mem::discriminant);
+        let id = |part: &str| gpui::ElementId::Name(format!("modal-{part}-{kind:?}").into());
+        div()
+            .absolute()
+            .size_full()
+            .child(ui::fade_in(div().absolute().size_full().bg(t.bg.scrim), id("scrim"), ui::motion::BASE))
+            .child(div().absolute().size_full().child(modal).with_animation(
+                id("card"),
+                gpui::Animation::new(ui::motion::BASE).with_easing(gpui::ease_out_quint()),
+                |d, v| d.opacity(v).top(z(6. * (1. - v))),
+            ))
+    }
+
     fn modal_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let t = theme::get();
         let card = || {
@@ -1253,14 +1326,27 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap(z(space::MD))
-                .rounded(z(radius::LG))
+                .occlude()
+                .rounded(z(radius::XL))
                 .bg(t.bg.elevated)
                 .border_1()
                 .border_color(t.border.strong)
+                .shadow_lg()
         };
-        // `occlude`: clicks never reach (and focus) what is under the modal.
-        let scrim =
-            || div().absolute().size_full().occlude().flex().justify_center().items_start().pt(z(120.)).bg(t.bg.scrim);
+        // `occlude`: clicks never reach (and focus) what is under the modal. The dimming is drawn by `render`
+        // (`modal_layer`), so it can fade while the card rises.
+        // A press on the dimming (outside the card, which occludes it) closes the dialog, like Esc.
+        let scrim = || {
+            div()
+                .absolute()
+                .size_full()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(z(120.))
+                .on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| w.close_modal(window, cx)))
+        };
         if let Some(Modal::Confirm { title, body, files, ok, danger, then }) = &self.modal {
             let (ok, danger) = (*ok, *danger);
             let glyph = if danger {
@@ -1364,8 +1450,10 @@ impl Workspace {
                     .occlude()
                     .flex()
                     .justify_center()
-                    .items_center()
-                    .bg(t.bg.scrim)
+                    // Top-anchored: the card grows and shrinks with its rows while typing, its top stays put.
+                    .items_start()
+                    .pt(z(96.))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| w.close_modal(window, cx)))
                     .child(self.picker_view(p, window, cx))
                     .into_any_element(),
             ),
@@ -1416,7 +1504,7 @@ impl Workspace {
                                         .cursor_pointer()
                                         .text_size(z(text_size::SM))
                                         .text_color(if d.focus == 0 { t.text.primary } else { t.text.muted })
-                                        .child(div().size(z(12.)).rounded(z(3.)).border_1().border_color(if auto { t.accent } else { t.border.strong }).when(auto, |d| d.bg(t.accent)))
+                                        .child(ui::check_box(auto))
                                         .child("Start claude in new sessions")
                                         .on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
                                             if let Some(Modal::ProjectDefaults(d)) = &mut w.modal {
@@ -1443,7 +1531,10 @@ impl Workspace {
             Some(Modal::Setup(s)) => Some(scrim().child(self.setup_view(s, window, cx)).into_any_element()),
             Some(Modal::CloseWorktree(c)) => Some(scrim().child(self.close_wt_view(c, cx)).into_any_element()),
             Some(Modal::Worktrees(l)) => Some(scrim().child(self.worktrees_view(l, cx)).into_any_element()),
-            Some(Modal::Branches(b)) => Some(scrim().child(self.branches_view(b, window, cx)).into_any_element()),
+            // Top-anchored like the picker: the palettes sit in one place.
+            Some(Modal::Branches(b)) => {
+                Some(scrim().items_start().pt(z(96.)).child(self.branches_view(b, window, cx)).into_any_element())
+            }
             Some(Modal::History(h)) => Some(scrim().child(self.history_view(h, window, cx)).into_any_element()),
             _ => None,
         }
