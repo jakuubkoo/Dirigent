@@ -55,6 +55,12 @@ pub struct TerminalView {
     /// rubout of readline, zsh, fish, vim and Claude Code (^H deletes one character there). A Windows shell keeps
     /// ^H, which ConPTY hands on as Ctrl+Backspace (PSReadLine deletes a word).
     pub(crate) unix: bool,
+    /// The program in the terminal's foreground (`Session::foreground_name`), looked at on each wakeup: the name an
+    /// extra terminal's tab shows.
+    pub(crate) proc_name: Option<String>,
+    /// One more look shortly after output: a program that starts silently (`sleep`) is in front only after the
+    /// shell's echo of its command line.
+    _name_check: Option<Task<()>>,
     _wakeups: Task<()>,
 }
 
@@ -125,7 +131,7 @@ impl TerminalView {
         // unread flip, which repaints just the sidebar. Channel closed = shell exited.
         let wakeups = cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
-                let Ok((visible, moved, id)) = this.update(cx, |this, cx| {
+                let Ok((visible, moved, id, renamed)) = this.update(cx, |this, cx| {
                     let visible = this.session.is_visible();
                     crate::perf::event(if visible { "wakeup (visible)" } else { "wakeup (unread flip)" });
                     let copied = this.session.clipboard.lock().unwrap().take();
@@ -142,20 +148,38 @@ impl TerminalView {
                         }
                         cx.notify();
                     }
-                    (visible, this.session.take_cwd_change(), cx.entity_id())
+                    let renamed = this.refresh_proc_name();
+                    this.check_name_soon(cx);
+                    (visible, this.session.take_cwd_change(), cx.entity_id(), renamed)
                 }) else {
                     return;
                 };
                 if let Some(dir) = moved {
                     let _ = ws.update(cx, |w, cx| w.shell_cwd_changed(id, dir, cx));
-                } else if !visible {
+                } else if !visible || renamed {
                     let _ = ws.update(cx, |_, cx| cx.notify());
                 }
             }
-            let _ = this.update(cx, |_, cx| cx.notify());
-            let _ = ws.update(cx, |_, cx| cx.notify());
+            let Ok(id) = this.update(cx, |this, cx| {
+                this.proc_name = None;
+                cx.notify();
+                cx.entity_id()
+            }) else {
+                return;
+            };
+            // The shell exited (Ctrl+D, `exit`): the workspace closes its tab.
+            let Ok(window) = ws.update(cx, |w, cx| {
+                cx.notify();
+                w.window
+            }) else {
+                return;
+            };
+            let _ = cx.update_window(window, |_, window, cx| {
+                let _ = ws.update(cx, |w, cx| w.shell_exited(id, window, cx));
+            });
         });
         let grid = session.size();
+        let proc_name = session.foreground_name();
         Self {
             unix: cfg!(unix),
             session,
@@ -174,8 +198,30 @@ impl TerminalView {
             _autoscroll: None,
             drag_at: Point::default(),
             find: None,
+            proc_name,
+            _name_check: None,
             _wakeups: wakeups,
         }
+    }
+
+    fn check_name_soon(&mut self, cx: &mut Context<Self>) {
+        let ws = self.workspace.clone();
+        self._name_check = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            if this.update(cx, |this, _| this.refresh_proc_name()).unwrap_or(false) {
+                let _ = ws.update(cx, |_, cx| cx.notify());
+            }
+        }));
+    }
+
+    /// Looks at the foreground program again; true when its name changed.
+    fn refresh_proc_name(&mut self) -> bool {
+        let name = self.session.foreground_name();
+        if name == self.proc_name {
+            return false;
+        }
+        self.proc_name = name;
+        true
     }
 
     pub fn banner(&self) -> Option<&Banner> {

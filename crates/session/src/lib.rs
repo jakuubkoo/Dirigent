@@ -372,6 +372,23 @@ impl Session {
     pub fn pid(&self) -> Option<u32> {
         self.child.lock().unwrap().as_ref()?.process_id()
     }
+
+    /// The name of the program in the terminal's foreground (the shell at its prompt, else what it runs: `vim`,
+    /// `htop`, ...). None once the shell exited, and where it can't be read (off Linux).
+    pub fn foreground_name(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.is_exited() {
+                return None;
+            }
+            let pid = self.master.lock().unwrap().as_ref()?.process_group_leader()?;
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+            let name = comm.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
 }
 
 impl Drop for Session {
@@ -505,6 +522,18 @@ mod tests {
         });
         assert_eq!(s.take_cwd_change(), Some(PathBuf::from("/var")), "the repeated /tmp was not a change");
         assert_eq!(s.take_cwd_change(), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn foreground_name_follows_the_running_program() {
+        // Job control on: sh puts `sleep` in its own process group, the one in front.
+        let s = Session::spawn_command(sh("set -m; sleep 30"), Path::new("/"), SIZE).unwrap();
+        wait_until("sleep in front", || s.foreground_name().as_deref() == Some("sleep"));
+        drop(s);
+        let s = Session::spawn_command(sh("exit 0"), Path::new("/"), SIZE).unwrap();
+        wait_until("exit", || s.is_exited());
+        assert_eq!(s.foreground_name(), None);
     }
 
     #[test]
