@@ -16,6 +16,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 - The main area floats as a rounded card next to the panels, with no rules between the title bar, the panels and the
   status bar; tabs above the terminal (session, extra terminals, open files) are pills instead of an accent line.
+- The diff header shows the file name first and its folder dimmed after it (the folder shortens first), and a chip
+  only for staged changes.
 - A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);
   on/off settings are switches; checkboxes show a tick; buttons highlight on hover and show a press;
   segmented choices (Unified/Split, Card/Row…) mark the picked one as a raised pill; the selected session row has

@@ -2002,17 +2002,22 @@ impl Render for DiffView {
         let name = f.path.rsplit_once('/').map_or(f.path.as_str(), |(_, n)| n);
         let header = ui::overlay_header()
             .child(ui::icon(ui::file_icon(name), 14., theme::git_kind(f.kind)))
-            .child(div().min_w_0().truncate().text_color(t.text.primary).child(match &f.orig {
-                Some(o) => format!("{o} → {}", f.path),
-                None => f.path.clone(),
+            // The file name first, its directory after it in dim: the directory gives up its width first.
+            .child(shrink(div().min_w_0().truncate().text_color(t.text.primary), 1.).child(match &f.orig {
+                Some(o) => format!("{o} → {name}"),
+                None => name.to_string(),
+            }))
+            .children(f.path.rsplit_once('/').map(|(dir, _)| {
+                shrink(div().min_w_0().truncate().text_size(z(text_size::XS)).text_color(t.text.dim), 10_000.)
+                    .child(format!("{dir}/"))
             }))
             .child(div().text_size(z(text_size::XS)).child(line_counts(f.lines)))
-            .child(ui::pill(match (f.staged, f.unstaged) {
-                (true, true) => "staged + unstaged",
-                (true, false) => "staged",
-                _ if f.kind == '?' => "untracked",
-                _ => "unstaged",
-            }))
+            // Only staging gets a chip: unstaged is the usual state, and untracked shows in the icon's colour.
+            .children(match (f.staged, f.unstaged) {
+                (true, true) => Some(ui::pill("staged + unstaged")),
+                (true, false) => Some(ui::pill("staged")),
+                _ => None,
+            })
             .child(div().flex_1())
             .child(self.header_actions());
         let body = match (self.shown(), self.failed) {
