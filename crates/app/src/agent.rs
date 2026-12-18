@@ -54,6 +54,8 @@ pub struct Agent {
     pub unseen: bool,
     pub model: Option<String>,
     pub context_pct: Option<u8>,
+    /// What the Claude session cost so far at API prices, by Claude Code's own count (statusLine).
+    pub cost_usd: Option<f64>,
     /// Last Claude Code session id seen in this tab (SessionStart; changes on /clear, /resume, /branch).
     pub session_id: Option<String>,
     /// Arguments of the last `claude` started in this tab (from the shim).
@@ -218,7 +220,7 @@ impl Board {
                     }
                 }
             }
-            Kind::Status { model, context_pct, five_hour, seven_day, session_name, session_id } => {
+            Kind::Status { model, context_pct, five_hour, seven_day, session_name, session_id, cost_usd } => {
                 self.status_check.seen = true;
                 if let Some(text) = session_name {
                     let session = session_id.or_else(|| agent.session_id.clone());
@@ -236,6 +238,9 @@ impl Board {
                 }
                 if let Some(p) = context_pct {
                     agent.context_pct = Some(p.round().clamp(0., 100.) as u8);
+                }
+                if cost_usd.is_some() {
+                    agent.cost_usd = cost_usd;
                 }
                 self.five_hour = five_hour.or(self.five_hour);
                 self.seven_day = seven_day.or(self.seven_day);
@@ -924,6 +929,7 @@ mod tests {
                 seven_day: None,
                 session_name: None,
                 session_id: None,
+                cost_usd: None,
             },
         }
     }
