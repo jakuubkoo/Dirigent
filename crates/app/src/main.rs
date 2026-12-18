@@ -23,6 +23,7 @@ mod markdown;
 mod notify;
 mod perf;
 mod persist;
+mod plugins;
 mod pr;
 mod projects;
 mod quick_open;
@@ -155,6 +156,7 @@ fn main() {
             Err(e) => eprintln!("dirigent: couldn't write {}: {e}", settings_path.display()),
         }
     }
+    plugins::set_icons(&loaded.plugins, &loaded.parsed.settings.plugins_disabled);
     let translucent = blur::decide(std::env::var("DIRIGENT_BLUR").ok().as_deref(), blur::wayland_globals);
     let s = &loaded.parsed.settings;
     theme::set_modern(s.modern_look);

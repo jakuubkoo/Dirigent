@@ -281,7 +281,8 @@ pub fn set(t: &'static Theme) {
     session::set_reported_colors(rgb8(t.terminal.fg), rgb8(t.terminal.bg));
 }
 
-/// A theme file from `<settings dir>/themes/`.
+/// A theme file from `<settings dir>/themes/` or from a plugin.
+#[derive(Clone)]
 pub struct User {
     /// The file name without `.json`: what `appearance.theme` names.
     pub id: String,

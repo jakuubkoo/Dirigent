@@ -141,6 +141,8 @@ pub struct Settings {
     pub fetch_minutes: u32,
     /// `git.hosts`: remote hosts whose forge / web UI the name doesn't give away (sorted by host). Hand-edited.
     pub hosts: Vec<git::remote::HostRule>,
+    /// `plugins.disabled`: ids of installed plugins switched off in Settings → Plugins.
+    pub plugins_disabled: Vec<String>,
     /// `appearance.theme`: a built-in theme id or a file name (without `.json`) in `themes/` next to settings.json.
     pub theme: String,
     /// `appearance.custom_title_bar`: Dirigent's own bar replaces the system title bar (the window buttons move into
@@ -213,6 +215,7 @@ impl Default for Settings {
             layout: Layout::default(),
             fetch_minutes: 0,
             hosts: Vec::new(),
+            plugins_disabled: Vec::new(),
             theme: crate::theme::DEFAULT.into(),
             custom_title_bar: cfg!(windows),
             ui_font: String::new(),
@@ -226,6 +229,7 @@ impl Default for Settings {
 
 /// Every key: (section, key). Anything else in the file gets an "unknown" note.
 const KEYS: &[(&str, &[&str])] = &[
+    ("plugins", &["disabled"]),
     ("general", &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates"]),
     ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal"]),
     ("notifications", &["needs_you", "done", "sound"]),
@@ -241,6 +245,7 @@ impl Settings {
     pub fn to_json(&self) -> String {
         let all = |s: &Settings| {
             json!({
+                "plugins": { "disabled": s.plugins_disabled },
                 "general": {
                     "trust_auto_accept": s.trust_auto_accept,
                     "name_with_claude": s.name_with_claude,
@@ -390,6 +395,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             Layout { sessions, files, changes, search, left_width, right_width }
         },
         hosts: parse_hosts(&v["git"]["hosts"], g.notes),
+        plugins_disabled: g.get("plugins", "disabled", d.plugins_disabled.clone(), "a list of plugin ids", |_| true),
         // Whether the theme exists is checked when it's applied (user themes are files).
         theme: g.get("appearance", "theme", d.theme.clone(), "a theme name", |t: &String| !t.trim().is_empty()),
         custom_title_bar: g.get("appearance", "custom_title_bar", d.custom_title_bar, "true or false", |_| true),
@@ -579,8 +585,11 @@ fn in_runtime_dir(p: &Path, runtime: &Path) -> bool {
 pub struct Loaded {
     pub parsed: Parsed,
     pub text: Option<String>,
-    /// `themes_dir`'s files (read here: before the window, like the rest).
+    /// `themes_dir`'s files (read here: before the window, like the rest), then the enabled plugins' themes (ids
+    /// with a `/`).
     pub themes: Vec<crate::theme::User>,
+    /// `plugins/`'s plugins.
+    pub plugins: Vec<crate::plugins::Plugin>,
 }
 
 /// Startup. No settings file yet → the preferences an older state file still holds (diff mode/style/engine,
@@ -603,7 +612,10 @@ pub fn load(path: &Path, state_path: &Path) -> Loaded {
         }
         Err(e) => (broken(&Settings::default(), format!("settings.json: {e}")), None),
     };
-    Loaded { parsed, text, themes }
+    // ponytail: themes and plugins are read on every settings reload (a few small files); cache if it shows.
+    let plugins = crate::plugins::load(&crate::plugins::dir(path));
+    let themes = crate::plugins::themes(&themes, &plugins, &parsed.settings.plugins_disabled);
+    Loaded { parsed, text, themes, plugins }
 }
 
 /// Dock widths used to live in the state file (`sidebar.width`, `git_panel.width`): a settings file without a
@@ -707,6 +719,7 @@ mod tests {
             plus_opens: PlusOpens::Claude,
             check_updates: false,
             ui_zoom: 130,
+            plugins_disabled: vec!["acme.dusk".into()],
             font_size: 15.,
             scrollback: 500,
             shell: Shell::GitBash,

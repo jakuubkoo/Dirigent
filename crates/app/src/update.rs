@@ -49,7 +49,7 @@ fn from_redirect(location: &str) -> Option<Version> {
     parse(location.trim().rsplit_once("/releases/tag/v")?.1)
 }
 
-fn curl() -> std::process::Command {
+pub(crate) fn curl() -> std::process::Command {
     let mut c = git::cmd(if cfg!(windows) { "curl.exe" } else { "curl" });
     c.args(["--silent", "--show-error", "--fail", "--max-time", "60"]);
     c.args(["--user-agent", concat!("Dirigent/", env!("CARGO_PKG_VERSION"))]);

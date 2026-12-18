@@ -163,7 +163,7 @@ impl FilesPanel {
                 Some(c) => ui::icon(c, 12., t.text.dim).into_any_element(),
                 None => div().flex_none().w(z(12.)).into_any_element(),
             })
-            .child(ui::icon(file_icon, 14., icon_color))
+            .child(ui::file_glyph(if e.is_dir { "" } else { &e.name }, 14., ui::icon(file_icon, 14., icon_color)))
             .child(div().min_w_0().truncate().text_color(color).child(e.name.clone()))
             .when(e.is_dir && d.marks.dirs.contains(&e.path), |d| {
                 d.child(div().flex_none().size(z(5.)).rounded_full().bg(t.git.modified))
@@ -1816,7 +1816,7 @@ impl Render for FileView {
             None => "Ctrl+W close tab · Esc terminal",
         };
         let header = ui::overlay_header()
-            .child(ui::icon(ui::file_icon(&name), 14., icon_color))
+            .child(ui::file_glyph(&name, 14., ui::icon(ui::file_icon(&name), 14., icon_color)))
             .child(div().min_w_0().truncate().text_color(t.text.primary).child(rel(&self.path, self.base.as_deref())))
             // Unsaved edits: a dot after the name.
             .when(dirty, |d| d.child(div().flex_none().size(z(7.)).rounded_full().bg(t.text.primary)))

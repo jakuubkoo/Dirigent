@@ -37,6 +37,8 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
 - **Layout:** two docks around the terminal; Sessions, Files, Changes and Search go in either one (drag a tab to the
   other dock, or right click it). Settings → Layout sets docks and widths, and resets them.
 - **Settings:** a searchable page (Ctrl+,) over `settings.json`; hand edits of the file apply live.
+- **Plugins:** themes and file icons from a folder or a git URL (Settings → Plugins), see
+  [docs/plugins.md](docs/plugins.md).
 - **From the terminal:** `dirigent .` opens a session in the running app (single instance).
 
 ## Install

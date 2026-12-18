@@ -1260,7 +1260,7 @@ impl Workspace {
                     .pl(z(space::MD))
                     .pr(z(space::SM))
                     .map(|d| tab_pill(d, active))
-                    .child(ui::icon(glyph, 13., glyph_color))
+                    .child(ui::file_glyph(&name, 13., ui::icon(glyph, 13., glyph_color)))
                     .child(div().max_w(z(200.)).truncate().child(name))
                     .child(
                         div()

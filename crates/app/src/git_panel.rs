@@ -332,7 +332,7 @@ impl GitPanel {
             .when(selected, |d| d.bg(t.bg.selected))
             .when(!selected, |d| d.group_hover("git-row", |s| s.bg(t.bg.hover)))
             .child(check)
-            .child(ui::icon(ui::file_icon(&name), 14., kind_color))
+            .child(ui::file_glyph(&name, 14., ui::icon(ui::file_icon(&name), 14., kind_color)))
             // Name and directory share what's left; counts never shrink. The directory truncates first.
             .child(shrink(div().min_w_0().truncate().text_color(t.text.primary), 1.).child(name))
             .child(
@@ -2132,7 +2132,7 @@ impl Render for DiffView {
         let f = &self.file;
         let name = f.path.rsplit_once('/').map_or(f.path.as_str(), |(_, n)| n);
         let header = ui::overlay_header()
-            .child(ui::icon(ui::file_icon(name), 14., theme::git_kind(f.kind)))
+            .child(ui::file_glyph(name, 14., ui::icon(ui::file_icon(name), 14., theme::git_kind(f.kind))))
             // The file name first, its directory after it in dim: the directory gives up its width first.
             .child(shrink(div().min_w_0().truncate().text_color(t.text.primary), 1.).child(match &f.orig {
                 Some(o) => format!("{o} → {name}"),
