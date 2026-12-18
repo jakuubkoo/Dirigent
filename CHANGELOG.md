@@ -22,6 +22,8 @@ All notable changes to Dirigent are recorded here. The format follows
 - Dirigent Dark (the default theme) has crisper text and deeper panels: near-white primary text with clearly
   quieter secondary and dim text, darker side panels around a slightly lighter main card, and the terminal on the
   card's own colour. Every pair still passes the contrast checks.
+- Session groups read as section labels: the project name a step smaller and quieter than the sessions under it,
+  and groups set apart by space instead of a rule.
 - The diff header shows the file name first and its folder dimmed after it (the folder shortens first), and a chip
   only for staged changes.
 - A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);

@@ -465,10 +465,7 @@ impl Workspace {
                         },
                     )))
             });
-            // Groups are separated by a hairline; the header carries the project's color.
-            if gi > 0 {
-                items.push(div().h(z(1.)).mx(z(space::MD)).mt(z(space::MD)).bg(t.border.subtle).into_any_element());
-            }
+            // Groups are separated by space, not rules; the header carries the project's color.
             let dot = key.as_ref().map(|r| div().flex_none().size(z(8.)).rounded_full().bg(self.project_color(r)));
             items.push(
                 div()
@@ -479,13 +476,14 @@ impl Workspace {
                     .items_center()
                     .gap(z(space::SM))
                     .h(z(height::GROUP_HEADER))
-                    .mt(z(space::MD))
+                    .mt(z(if gi > 0 { space::XL } else { space::MD }))
                     .px(z(space::MD))
                     .mx(z(space::SM))
                     .rounded(z(radius::MD))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg.hover))
-                    .text_size(z(text_size::MD))
+                    // A section label: a step smaller and quieter than the sessions under it.
+                    .text_size(z(text_size::SM))
                     .child(ui::icon(if collapsed { icon::CHEVRON_RIGHT } else { icon::CHEVRON_DOWN }, 12., t.text.dim))
                     .group(gname.clone())
                     .children(dot)
@@ -495,8 +493,8 @@ impl Workspace {
                             .flex_shrink_0()
                             .max_w(gpui::relative(0.6))
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text.primary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text.muted)
                             .child(name),
                     )
                     .when(pinned, |d| d.child(div().flex_none().child(ui::icon(icon::PIN, 10., t.text.dim))))
