@@ -34,6 +34,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - The branch switcher is as tall as its list, opens where the new session picker does, and says on its own line
   that uncommitted changes come along. The keyboard highlight in the picker, branch switcher, history and setup
   lists is the neutral selection instead of dark blue.
+- Search results read as blocks: the file's own icon and name with a match count, hits indented under it with dim
+  line numbers, the line in the UI font and cut to start just before the match when it sits far in (so it's on
+  screen), the match in bold.
 - The diff header shows the file name first and its folder dimmed after it (the folder shortens first), and a chip
   only for staged changes.
 - A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);

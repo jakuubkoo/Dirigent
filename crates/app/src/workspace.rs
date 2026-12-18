@@ -950,6 +950,20 @@ impl Workspace {
             .detach();
         }
 
+        if let Ok(spec) = std::env::var("DIRIGENT_PERF_SEARCH") {
+            // Screenshot harness: `<ms>:<query>` shows the Search panel with that query after `ms` milliseconds.
+            let (ms, query) = spec.split_once(':').unwrap_or((&spec, ""));
+            let (ms, query) = (ms.parse().unwrap_or(1000), query.to_string());
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update_in(cx, |w, _, cx| {
+                    w.set_panel_tab(Panel::Search, cx);
+                    w.search_panel.update(cx, |p, cx| p.set_text(&query, cx));
+                });
+            })
+            .detach();
+        }
+
         if let Ok(spec) = std::env::var("DIRIGENT_PERF_HISTORY") {
             // Screenshot harness: `<ms>[:enter|:picker][,…]` (ms since start) opens History of the active session's
             // project, presses Enter in it (or in the picker), or opens the picker for History.
