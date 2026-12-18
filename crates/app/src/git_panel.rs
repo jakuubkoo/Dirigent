@@ -279,6 +279,8 @@ impl GitPanel {
                 .flex_none()
                 .p(z(2.))
                 .cursor_pointer()
+                // An empty box shows on hover only (and on the open file): a column of them is noise.
+                .when(state == ui::Check::Off && !selected, |d| d.invisible().group_hover("git-row", |s| s.visible()))
                 .child(ui::checkbox(state))
                 .tooltip(tip(match state {
                     ui::Check::On => "Staged · click to unstage",
@@ -316,27 +318,19 @@ impl GitPanel {
         };
         let kind_color = theme::git_kind(f.kind);
         let mark = marks.and_then(|m| m.files.get(&f.path));
-        div()
-            .id(("git-file", ix))
-            .group("git-row")
-            .w_full() // a uniform_list row is laid out as a root: without this it takes its min-content width
+        // The row's highlight is an inset rounded pill (like the session rows), not a bar from edge to edge.
+        let body = div()
+            .size_full()
+            .min_w_0()
             .overflow_hidden()
-            .h(z(height::LIST_ROW))
-            .pl(z(space::MD))
-            .pr(z(14.)) // room for the scrollbar
+            .pl(z(space::MD - space::XS))
+            .pr(z(space::XS))
             .flex()
             .items_center()
             .gap(z(space::SM))
-            .cursor_pointer()
-            .text_size(z(text_size::MD))
+            .rounded(z(radius::MD))
             .when(selected, |d| d.bg(t.bg.selected))
-            .when(!selected, |d| d.hover(|s| s.bg(t.bg.hover)))
-            // Not `cx.listener`: the workspace updates this panel in response, which must not happen while the
-            // panel itself is being updated (gpui panics on re-entrant updates).
-            .on_click(move |_: &ClickEvent, window, cx| {
-                let (root, file) = (root.clone(), file.clone());
-                let _ = ws.update(cx, |w, cx| w.toggle_diff(root, file, window, cx));
-            })
+            .when(!selected, |d| d.group_hover("git-row", |s| s.bg(t.bg.hover)))
             .child(check)
             .child(ui::icon(ui::file_icon(&name), 14., kind_color))
             // Name and directory share what's left; counts never shrink. The directory truncates first.
@@ -373,7 +367,23 @@ impl GitPanel {
                     })
             }))
             .child(discard)
-            .child(div().flex_none().text_size(z(text_size::XS)).child(line_counts(f.lines)))
+            .child(div().flex_none().text_size(z(text_size::XS)).child(line_counts(f.lines)));
+        div()
+            .id(("git-file", ix))
+            .group("git-row")
+            .w_full() // a uniform_list row is laid out as a root: without this it takes its min-content width
+            .h(z(height::LIST_ROW))
+            .pl(z(space::XS))
+            .pr(z(10.)) // room for the scrollbar
+            .cursor_pointer()
+            .text_size(z(text_size::MD))
+            // Not `cx.listener`: the workspace updates this panel in response, which must not happen while the
+            // panel itself is being updated (gpui panics on re-entrant updates).
+            .on_click(move |_: &ClickEvent, window, cx| {
+                let (root, file) = (root.clone(), file.clone());
+                let _ = ws.update(cx, |w, cx| w.toggle_diff(root, file, window, cx));
+            })
+            .child(body)
             .into_any_element()
     }
 }

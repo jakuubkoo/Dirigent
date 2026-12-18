@@ -24,6 +24,8 @@ All notable changes to Dirigent are recorded here. The format follows
   card's own colour. Every pair still passes the contrast checks.
 - Session groups read as section labels: the project name a step smaller and quieter than the sessions under it,
   and groups set apart by space instead of a rule.
+- The changes list is calmer: the open file is an inset rounded highlight (like the session rows) instead of a
+  bar from edge to edge, an empty stage checkbox shows only on hover, and list rows are 2 px taller (24 px).
 - The diff header shows the file name first and its folder dimmed after it (the folder shortens first), and a chip
   only for staged changes.
 - A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);

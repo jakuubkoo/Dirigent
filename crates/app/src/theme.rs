@@ -470,7 +470,7 @@ pub mod height {
     pub const HEADER: f32 = 28.;
     pub const SESSION_ROW: f32 = 44.;
     pub const GROUP_HEADER: f32 = 26.;
-    pub const LIST_ROW: f32 = 22.;
+    pub const LIST_ROW: f32 = 24.;
     pub const TAB_BAR: f32 = 32.;
     /// Above the terminal, inside the main card: one pixel short of `TAB_BAR`, so under the card's top border its
     /// bottom line meets the docks'.
