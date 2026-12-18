@@ -1246,7 +1246,8 @@ impl FileView {
             }
         }
         let force = ks.key == "space" && m.control && !m.shift && !m.alt;
-        match (ks.key.as_str(), m.control) {
+        let ctrl = m.control && crate::keys::ctrl(ks);
+        match (ks.key.as_str(), ctrl) {
             _ if force => {}
             ("s", true) if !m.shift && !m.alt => {
                 self.save(false, cx);
@@ -1257,7 +1258,7 @@ impl FileView {
                     e.buf.paste(&text);
                 }
             }
-            _ => match e.buf.key(&ks.key, ks.key_char.as_deref(), m.control, m.shift, page) {
+            _ => match e.buf.key(&ks.key, ks.key_char.as_deref(), ctrl, m.shift, page) {
                 EditKey::Ignored => return false,
                 EditKey::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                 EditKey::Changed | EditKey::Moved => {}

@@ -111,6 +111,13 @@ pub const EXTRA: &[(&str, &str)] = &[
 ];
 
 /// `ctrl-shift-t` → `Ctrl+Shift+T`.
+/// Ctrl (Cmd on macOS) held as a shortcut. AltGr arrives as Ctrl+Alt on Windows: with a character typed (Czech `>`,
+/// `@`, `[`), that's typing, not Ctrl.
+pub fn ctrl(ks: &gpui::Keystroke) -> bool {
+    let m = &ks.modifiers;
+    m.platform || (m.control && !(m.alt && ks.key_char.is_some()))
+}
+
 pub fn pretty(keys: &str) -> String {
     let mut rest = keys;
     let mut out = String::new();

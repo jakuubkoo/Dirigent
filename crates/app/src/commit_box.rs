@@ -90,7 +90,7 @@ impl CommitBox {
 
     fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        let (ctrl, shift) = (ks.modifiers.control, ks.modifiers.shift);
+        let (ctrl, shift) = (crate::keys::ctrl(ks), ks.modifiers.shift);
         if ctrl && ks.key == "enter" {
             if self.can_commit() {
                 let (root, ws) = (self.root.clone(), self.workspace.clone());
