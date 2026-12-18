@@ -8,6 +8,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Session history shows what each session would have cost at API prices (#74), "≈ $0.42" next to its message
+  count, with its tokens in the tooltip. Counted from Claude's own transcripts, so no network call; a subscription
+  isn't billed per token, so it's an estimate of how heavy a session was.
 - Image viewer in the file preview (#75): PNG, JPEG, GIF, WebP, SVG, BMP, ICO and TIFF open as a picture, fitted to
   the pane (never above 100 %) on a checkerboard. Click the picture for its actual size and again to fit; Ctrl+= /
   Ctrl+- / Ctrl+0 or Ctrl+wheel zoom, and the bar under it has the same buttons, the size in pixels and the file size.

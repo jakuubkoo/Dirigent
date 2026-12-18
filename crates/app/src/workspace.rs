@@ -1061,13 +1061,16 @@ impl Workspace {
         }
 
         if let Ok(path) = std::env::var("DIRIGENT_PERF_OPEN") {
-            // Perf/screenshot harness: open that file's preview once the active tab's repo is resolved.
+            // Perf/screenshot harness: open that file's preview (or, for `history`, the session history) once the
+            // active tab's repo is resolved.
             cx.spawn_in(window, async move |this, cx| {
                 for _ in 0..100 {
                     cx.background_executor().timer(Duration::from_millis(50)).await;
                     let done = this.update_in(cx, |w, window, cx| {
                         let ready = w.tabs.get(w.active).and_then(Self::tree_root).is_some();
-                        if ready {
+                        if ready && path == "history" {
+                            w.history_of_active(window, cx);
+                        } else if ready {
                             w.open_file(PathBuf::from(&path), false, window, cx);
                         }
                         ready
