@@ -13,6 +13,9 @@ All notable changes to Dirigent are recorded here. The format follows
   segmented choices (Unified/Split, Card/Row…) mark the picked one as a raised pill; the selected session row has
   a hairline border and project groups a fainter divider. The new session picker is as tall as its list and stays
   put at the top while you type.
+- Small motion: dialogs fade in and settle into place, menus, Quick Open, tooltips and status-bar messages fade in,
+  and switches slide. Each is a single short animation (110–150 ms) that stops by itself, so an idle window stays
+  idle; the system's reduce-motion setting turns them off.
 
 ## [0.6.0] - 2026-12-17
 

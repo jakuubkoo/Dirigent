@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    ClickEvent, Context, DragMoveEvent, FontWeight, IntoElement, MouseButton, MouseDownEvent, Render, SharedString,
-    StyleRefinement, Transformation, Window, canvas, div, percentage,
+    AnimationExt as _, ClickEvent, Context, DragMoveEvent, FontWeight, IntoElement, MouseButton, MouseDownEvent,
+    Render, SharedString, StyleRefinement, Transformation, Window, canvas, div, percentage,
 };
 
 use super::*;
@@ -176,8 +176,14 @@ impl Render for Workspace {
             )
             .child(self.status_bar(cx))
             .children(self.modal_view(window, cx).map(|m| self.modal_layer(m)))
-            .children(self.menu_view(cx))
-            .children(self.cc_view(window, cx))
+            .children(
+                self.menu_view(cx)
+                    .map(|m| ui::fade_in(div().absolute().size_full().child(m), "menu-in", ui::motion::FAST)),
+            )
+            .children(
+                self.cc_view(window, cx)
+                    .map(|m| ui::fade_in(div().absolute().size_full().child(m), "cc-in", ui::motion::FAST)),
+            )
             .when(chrome.csd, |d| d.children(window_chrome::resize_handles(chrome.tiling)))
     }
 }
@@ -1174,7 +1180,11 @@ impl Workspace {
             .children(limit("5h", five))
             .children(limit("Week", seven))
             .child(div().flex_1())
-            .children(self.flash.as_ref().map(|(text, _)| div().text_color(t.text.primary).child(text.clone())))
+            .children(self.flash.as_ref().map(|(text, _)| {
+                // Keyed by the text: a new message fades in again.
+                let id = gpui::ElementId::Name(format!("flash-{text}").into());
+                ui::fade_in(div().text_color(t.text.primary).child(text.clone()), id, ui::motion::FAST)
+            }))
             .when(!self.settings_notes.is_empty(), |d| {
                 let n = self.settings_notes.len();
                 d.child(
@@ -1246,10 +1256,21 @@ impl Workspace {
             })
     }
 
-    /// An open modal over the window, on the dimming.
+    /// An open modal over the window: the dimming fades in and the dialog rises 6 px into place (one-shot, so
+    /// the window is idle again after `motion::BASE`). Keyed by the modal's kind: a different dialog animates again.
     fn modal_layer(&self, modal: gpui::AnyElement) -> impl IntoElement + use<> {
         let t = theme::get();
-        div().absolute().size_full().child(div().absolute().size_full().bg(t.bg.scrim)).child(modal)
+        let kind = self.modal.as_ref().map(std::mem::discriminant);
+        let id = |part: &str| gpui::ElementId::Name(format!("modal-{part}-{kind:?}").into());
+        div()
+            .absolute()
+            .size_full()
+            .child(ui::fade_in(div().absolute().size_full().bg(t.bg.scrim), id("scrim"), ui::motion::BASE))
+            .child(div().absolute().size_full().child(modal).with_animation(
+                id("card"),
+                gpui::Animation::new(ui::motion::BASE).with_easing(gpui::ease_out_quint()),
+                |d, v| d.opacity(v).top(z(6. * (1. - v))),
+            ))
     }
 
     fn modal_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {

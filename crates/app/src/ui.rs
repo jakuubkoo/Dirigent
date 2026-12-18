@@ -7,9 +7,11 @@ use gpui::{
     fill, point, prelude::FluentBuilder as _, size, svg,
 };
 
-use gpui::ElementId;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{Animation, AnimationExt as _, ElementId, SpringAnimation, SpringConfig};
 
 use crate::line_edit::LineEdit;
 use crate::text_area::TextArea;
@@ -240,7 +242,7 @@ pub struct Tip(SharedString);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = theme::get();
-        div()
+        let tip = div()
             .px_2()
             .py_1()
             .rounded(z(radius::MD))
@@ -250,13 +252,36 @@ impl Render for Tip {
             .shadow_md()
             .text_size(z(text_size::XS))
             .text_color(t.text.primary)
-            .children(self.0.lines().map(|l| div().child(l.to_string())))
+            .children(self.0.lines().map(|l| div().child(l.to_string())));
+        // A new view per tooltip: it fades in each time one shows.
+        fade_in(tip, "tip", motion::FAST)
     }
 }
 
-/// An on/off switch (28 × 16 px); the caller adds `on_click`.
-pub fn switch(_id: impl Into<ElementId>, on: bool) -> impl IntoElement {
+/// Motion: short one-shot animations only, so the window goes idle again at once (never `repeat`: no frames while
+/// nothing changes). `App::reduce_motion` skips them.
+pub mod motion {
+    use std::time::Duration;
+    /// Tooltips, menus, toasts.
+    pub const FAST: Duration = Duration::from_millis(110);
+    /// Dialogs and palettes.
+    pub const BASE: Duration = Duration::from_millis(150);
+}
+
+/// Fades `el` in over `dur` when it first mounts (its `id` is the animation's state: a new id starts it again).
+pub fn fade_in<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    dur: Duration,
+) -> gpui::AnimationElement<E> {
+    el.with_animation(id, Animation::new(dur).with_easing(gpui::ease_out_quint()), |el, d| el.opacity(d))
+}
+
+/// An on/off switch (28 × 16 px); the knob springs across when the value changes. `id` keeps its motion between
+/// renders; the caller adds `on_click`.
+pub fn switch(id: impl Into<ElementId>, on: bool) -> impl IntoElement {
     let t = theme::get();
+    let spring = SpringAnimation::new(SpringConfig::new(520., 38., 1.)).to(on).with_epsilon(0.01);
     div()
         .flex_none()
         .relative()
@@ -273,7 +298,7 @@ pub fn switch(_id: impl Into<ElementId>, on: bool) -> impl IntoElement {
                 .size(z(10.))
                 .rounded_full()
                 .bg(if on { t.text.on_accent } else { t.text.muted })
-                .left(z(if on { 14. } else { 2. })),
+                .with_spring(id, spring, |el, phase| el.left(z(phase.interpolate_clamped(2., 14.)))),
         )
 }
 
