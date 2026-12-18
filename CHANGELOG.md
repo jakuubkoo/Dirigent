@@ -24,6 +24,9 @@ All notable changes to Dirigent are recorded here. The format follows
   semicolon or tab) guessed, quoted cells with line breaks; Shift+wheel scrolls sideways. **Show source** for the text.
 - PDF viewer (#75), page by page: the page fitted to the pane, the same zoom as pictures, PgUp / PgDn or the bar's
   arrows for the other pages. Rendered on the CPU by hayro (pure Rust, no PDFium), one page at a time.
+- Settings → Appearance (#73): an accent color (`#rrggbb`) over the theme's, the interface font and the code font
+  (terminals, editor, diffs), any installed font by name. They apply at once; a misspelled font name is refused
+  with the installed names that come close.
 
 ## [0.6.0] - 2026-12-17
 

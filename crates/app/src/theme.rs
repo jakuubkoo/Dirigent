@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use gpui::{Pixels, Rgba, px};
+use gpui::{Pixels, Rgba, SharedString, px};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -434,8 +434,57 @@ pub fn z(v: f32) -> Pixels {
     px(v * zoom())
 }
 
-pub const UI_FONT: &str = "Inter";
-pub const MONO_FONT: &str = "JetBrains Mono";
+/// The UI font (`appearance.ui_font`, Inter by default) and the code font (`appearance.mono_font`, JetBrains Mono):
+/// tokens that turn into the live family wherever one is taken (`.font_family(MONO_FONT)`, `font(MONO_FONT)`), so a
+/// change shows on the next frame without touching any use.
+#[derive(Clone, Copy, Debug)]
+pub struct FontToken(usize);
+pub const UI_FONT: FontToken = FontToken(0);
+pub const MONO_FONT: FontToken = FontToken(1);
+const DEFAULT_FONTS: [&str; 2] = ["Inter", "JetBrains Mono"];
+static FONTS: std::sync::RwLock<[SharedString; 2]> =
+    std::sync::RwLock::new([SharedString::new_static(DEFAULT_FONTS[0]), SharedString::new_static(DEFAULT_FONTS[1])]);
+
+impl From<FontToken> for SharedString {
+    fn from(t: FontToken) -> Self {
+        FONTS.read().unwrap()[t.0].clone()
+    }
+}
+
+/// Sets the live UI and code fonts; empty = the default. Whether a view shows it at once is up to its next render.
+pub fn set_fonts(ui: &str, mono: &str) {
+    let pick = |name: &str, i: usize| {
+        SharedString::from(if name.trim().is_empty() { DEFAULT_FONTS[i].to_string() } else { name.trim().to_string() })
+    };
+    *FONTS.write().unwrap() = [pick(ui, 0), pick(mono, 1)];
+}
+
+/// `appearance.accent`: Some(None) for empty (the theme's own), Some(color) for `#rgb` / `#rrggbb`, None otherwise.
+pub fn parse_accent(s: &str) -> Option<Option<Rgba>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Some(None);
+    }
+    let hex = s.strip_prefix('#')?;
+    (matches!(hex.len(), 3 | 6) && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| Rgba::try_from(s).ok())?
+        .map(Some)
+}
+
+/// `t` with its accent replaced by `accent` (`appearance.accent`; empty or invalid = `t` itself). Each pair is built
+/// once and kept, so applying the same settings again yields the same pointer.
+pub fn with_accent(t: &'static Theme, accent: &str) -> &'static Theme {
+    let Some(Some(color)) = parse_accent(accent) else { return t };
+    static MADE: std::sync::Mutex<Vec<(usize, String, &'static Theme)>> = std::sync::Mutex::new(Vec::new());
+    let (ptr, accent) = (std::ptr::from_ref(t) as usize, accent.trim().to_ascii_lowercase());
+    let mut made = MADE.lock().unwrap();
+    if let Some((_, _, m)) = made.iter().find(|(p, a, _)| *p == ptr && *a == accent) {
+        return m;
+    }
+    let m: &'static Theme = Box::leak(Box::new(Theme { accent: color, ..t.clone() }));
+    made.push((ptr, accent, m));
+    m
+}
 pub const TERMINAL_FONT_SIZE: f32 = 13.5;
 
 /// UI font sizes (px).

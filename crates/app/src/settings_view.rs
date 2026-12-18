@@ -72,6 +72,9 @@ enum Key {
     RightWidth,
     FetchMinutes,
     CustomTitleBar,
+    UiFont,
+    MonoFont,
+    Accent,
 }
 
 enum Ctl {
@@ -79,6 +82,8 @@ enum Ctl {
     /// Labels, in the order `get`/`set` index them.
     Choice(&'static [&'static str]),
     Number,
+    /// Typed text; the placeholder shows the default.
+    Text(&'static str),
 }
 
 struct Item {
@@ -253,6 +258,27 @@ const ITEMS: &[Item] = &[
         desc: "Dirigent's own bar replaces the system title bar, with the window buttons at its right. Takes effect after a restart.",
         ctl: Ctl::Toggle,
     },
+    Item {
+        key: Key::Accent,
+        cat: Cat::Appearance,
+        label: "Accent color",
+        desc: "Replaces the theme's accent: buttons, selection, focus rings, links. A color like #3b82f6; empty: the theme's own.",
+        ctl: Ctl::Text("The theme's"),
+    },
+    Item {
+        key: Key::UiFont,
+        cat: Cat::Appearance,
+        label: "Interface font",
+        desc: "An installed font's family name for menus, lists and dialogs, such as Segoe UI. Empty: Inter.",
+        ctl: Ctl::Text("Inter"),
+    },
+    Item {
+        key: Key::MonoFont,
+        cat: Cat::Appearance,
+        label: "Code font",
+        desc: "For terminals, the editor and diffs; a monospaced one, such as Cascadia Code. Empty: JetBrains Mono.",
+        ctl: Ctl::Text("JetBrains Mono"),
+    },
 ];
 
 const DOCKS: Ctl = Ctl::Choice(&["Left", "Right"]);
@@ -264,11 +290,12 @@ const SHELLS: [crate::settings::Shell; 5] = {
     [Auto, Pwsh, Powershell, Cmd, GitBash]
 };
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 enum Val {
     Bool(bool),
     Choice(usize),
     Num(f64),
+    Text(gpui::SharedString),
 }
 
 fn get(s: &Settings, k: Key) -> Val {
@@ -301,6 +328,9 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::RightWidth => Val::Num(s.layout.right_width as f64),
         Key::FetchMinutes => Val::Num(s.fetch_minutes as f64),
         Key::CustomTitleBar => Val::Bool(s.custom_title_bar),
+        Key::UiFont => Val::Text(s.ui_font.clone().into()),
+        Key::MonoFont => Val::Text(s.mono_font.clone().into()),
+        Key::Accent => Val::Text(s.accent.clone().into()),
     }
 }
 
@@ -334,6 +364,9 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::RightWidth, Val::Num(n)) => s.layout.set_width(Dock::Right, n as u32),
         (Key::FetchMinutes, Val::Num(n)) => s.fetch_minutes = n as u32,
         (Key::CustomTitleBar, Val::Bool(b)) => s.custom_title_bar = b,
+        (Key::UiFont, Val::Text(t)) => s.ui_font = t.into(),
+        (Key::MonoFont, Val::Text(t)) => s.mono_font = t.into(),
+        (Key::Accent, Val::Text(t)) => s.accent = t.into(),
         _ => {}
     }
 }
@@ -344,13 +377,39 @@ fn show(item: &Item, v: Val) -> String {
         (Val::Choice(i), Ctl::Choice(labels)) => labels.get(i).copied().unwrap_or_default().into(),
         // Through f32 (font size is one): 13.52 shows as typed, not 13.520000457763672. Every number fits exactly.
         (Val::Num(n), _) => format!("{}", n as f32),
+        (Val::Text(t), _) => t.to_string(),
         _ => String::new(),
     }
 }
 
 /// Whether `k` is edited by typing: every number field (a key list here once missed the dock widths).
 fn typed(k: Key) -> bool {
-    ITEMS.iter().any(|i| i.key == k && matches!(i.ctl, Ctl::Number))
+    ITEMS.iter().any(|i| i.key == k && matches!(i.ctl, Ctl::Number | Ctl::Text(_)))
+}
+
+/// A typed text for `k` (`fonts`: the installed families), or what's wrong with it. Empty = the default.
+fn parse_text(k: Key, text: &str, fonts: &[String]) -> Result<String, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    if k == Key::Accent {
+        return match crate::theme::parse_accent(t) {
+            Some(_) => Ok(t.to_ascii_lowercase()),
+            None => Err("Needs a color like #3b82f6 (empty: the theme's)".into()),
+        };
+    }
+    if let Some(f) = fonts.iter().find(|f| f.eq_ignore_ascii_case(t)) {
+        return Ok(f.clone());
+    }
+    let lower = t.to_lowercase();
+    let near: Vec<&str> =
+        fonts.iter().filter(|f| f.to_lowercase().contains(&lower)).take(3).map(|f| f.as_str()).collect();
+    Err(if near.is_empty() {
+        format!("No installed font \"{t}\"")
+    } else {
+        format!("No installed font \"{t}\" (did you mean {}?)", near.join(", "))
+    })
 }
 
 /// A typed number for `k`, or what's wrong with it.
@@ -463,6 +522,8 @@ struct Form {
     edit: Option<LineEdit>,
     /// A typed value that was refused, shown under its row until the next edit.
     error: Option<(Field, String)>,
+    /// Installed font families (read on the first render): what a font field accepts.
+    fonts: Vec<String>,
 }
 
 impl Focusable for SettingsView {
@@ -537,6 +598,7 @@ impl SettingsView {
             Cat::Appearance => {
                 Self::hit(q, &["appearance theme themes colors dark light contrast"])
                     || self.themes.iter().any(|(_, t)| Self::hit(q, &[&t.name]))
+                    || !self.items_of(c, q).is_empty()
             }
             c => !self.items_of(c, q).is_empty(),
         }
@@ -554,7 +616,10 @@ impl SettingsView {
                     }
                 }
                 Cat::Keyboard => {}
-                Cat::Appearance => v.push(Field::Theme),
+                Cat::Appearance => {
+                    v.push(Field::Theme);
+                    v.extend(self.items_of(c, &q).iter().map(|i| Field::Item(i.key)));
+                }
                 c => v.extend(self.items_of(c, &q).iter().map(|i| Field::Item(i.key))),
             }
         }
@@ -658,6 +723,20 @@ impl Form {
     fn commit(&mut self, s: &Settings, projects: &[Project]) -> Option<Apply> {
         let edit = self.edit.take()?;
         match self.field.clone() {
+            Field::Item(k) if matches!(k, Key::UiFont | Key::MonoFont | Key::Accent) => {
+                match parse_text(k, &edit.text, &self.fonts) {
+                    Ok(t) if Val::Text(t.clone().into()) != get(s, k) => Some(Apply::Settings(k, Val::Text(t.into()))),
+                    Ok(_) => None,
+                    Err(e) => {
+                        let kept = show(ITEMS.iter().find(|i| i.key == k)?, get(s, k));
+                        self.error = Some((
+                            self.field.clone(),
+                            format!("{e}: kept {}", if kept.is_empty() { "the default".into() } else { kept }),
+                        ));
+                        None
+                    }
+                }
+            }
             Field::Item(k) => match parse_num(k, &edit.text) {
                 Ok(n) if Val::Num(n) != get(s, k) => Some(Apply::Settings(k, Val::Num(n))),
                 Ok(_) => None,
@@ -686,7 +765,7 @@ impl Form {
         let apply = self.commit(s, projects);
         let (mut s, mut projects) = (s.clone(), projects.to_vec());
         match &apply {
-            Some(Apply::Settings(k, v)) => set(&mut s, *k, *v),
+            Some(Apply::Settings(k, v)) => set(&mut s, *k, v.clone()),
             Some(Apply::Project(root, d)) => {
                 if let Some(p) = projects.iter_mut().find(|p| &p.root == root) {
                     p.apply_defaults(
@@ -735,8 +814,11 @@ fn act(
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::get();
+        if self.form.fonts.is_empty() {
+            self.form.fonts = window.text_system().all_font_names();
+        }
         let Some(w) = self.workspace.upgrade() else { return div().into_any_element() };
         let (s, notes, file, projects) = {
             let w = w.read(cx);
@@ -896,6 +978,9 @@ impl Render for SettingsView {
                             )
                             .into_any_element(),
                     );
+                    for item in self.items_of(c, &q) {
+                        rows.push(self.item_row(item, &s, &view, &ws));
+                    }
                 }
                 Cat::Keyboard => {
                     rows.push(
@@ -1101,16 +1186,30 @@ impl SettingsView {
                     }))
                     .into_any_element()
             }
-            Ctl::Number => {
+            Ctl::Number | Ctl::Text(_) => {
+                let hint = if let Ctl::Text(h) = item.ctl { h } else { "" };
                 let shown = match (&self.form.edit, focused) {
-                    (Some(e), true) => ui::text_input(e, true, ""),
-                    _ => ui::text_input(&LineEdit::new(show(item, val)), false, ""),
+                    (Some(e), true) => ui::text_input(e, true, hint),
+                    _ => ui::text_input(&LineEdit::new(show(item, val.clone())), false, hint),
                 };
+                let swatch = (item.key == Key::Accent).then(|| {
+                    div()
+                        .flex_none()
+                        .size(z(14.))
+                        .rounded(z(radius::SM))
+                        .border_1()
+                        .border_color(t.border.strong)
+                        .bg(t.accent)
+                });
                 div()
                     .id(item.label)
-                    .w(z(110.))
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .w(z(if hint.is_empty() { 110. } else { 220. }))
+                    .children(swatch)
                     .cursor_text()
-                    .child(shown)
+                    .child(div().flex_1().min_w_0().child(shown))
                     .on_click(focus_click(view.clone(), ws.clone(), field.clone()))
                     .into_any_element()
             }
@@ -1126,7 +1225,13 @@ impl SettingsView {
             .child(Self::row_text(
                 item.label.into(),
                 item.desc,
-                format!("Default: {}", show(item, def)),
+                format!(
+                    "Default: {}",
+                    match (show(item, def.clone()), &item.ctl) {
+                        (d, Ctl::Text(h)) if d.is_empty() => h.to_string(),
+                        (d, _) => d,
+                    }
+                ),
                 error,
                 focused,
             ))
@@ -1139,7 +1244,7 @@ impl SettingsView {
                         act(&view, &ws, window, cx, |v, s, p, _| {
                             v.focus_field(Field::Item(k), s, p);
                             v.form.edit = None;
-                            Some(Apply::Settings(k, def))
+                            Some(Apply::Settings(k, def.clone()))
                         })
                     }
                 },
@@ -1424,7 +1529,7 @@ mod tests {
         let mut s = d.clone();
         for item in ITEMS {
             let v = get(&d, item.key);
-            let other = match (v, &item.ctl) {
+            let other = match (v.clone(), &item.ctl) {
                 (Val::Bool(b), _) => Val::Bool(!b),
                 (Val::Choice(i), Ctl::Choice(l)) => Val::Choice((i + 1) % l.len()),
                 (Val::Num(_), _) => Val::Num(match item.key {
@@ -1434,9 +1539,10 @@ mod tests {
                     Key::FetchMinutes => 15.,
                     _ => 500.,
                 }),
+                (Val::Text(_), _) => Val::Text(if item.key == Key::Accent { "#ff8800" } else { "Arial" }.into()),
                 _ => panic!("{} has a mismatched control", item.label),
             };
-            set(&mut s, item.key, other);
+            set(&mut s, item.key, other.clone());
             assert_eq!(get(&s, item.key), other, "{}", item.label);
             set(&mut s, item.key, v);
         }
@@ -1453,6 +1559,13 @@ mod tests {
             assert!(typed(k), "{k:?} can't be typed into");
         }
         assert!(!typed(Key::Trust));
+        let fonts = ["Cascadia Code".to_string(), "Cascadia Mono".to_string(), "Segoe UI".to_string()];
+        assert_eq!(parse_text(Key::MonoFont, " cascadia code ", &fonts), Ok("Cascadia Code".into()));
+        assert_eq!(parse_text(Key::UiFont, "  ", &fonts), Ok(String::new()));
+        let near = parse_text(Key::MonoFont, "cascadia", &fonts).unwrap_err();
+        assert!(near.contains("Cascadia Code, Cascadia Mono"), "{near}");
+        assert_eq!(parse_text(Key::Accent, "#FF8800", &fonts), Ok("#ff8800".into()));
+        assert!(parse_text(Key::Accent, "orange", &fonts).is_err());
         assert_eq!(parse_num(Key::FontSize, " 15.5 "), Ok(15.5));
         assert!(parse_num(Key::FontSize, "40").is_err());
         assert!(parse_num(Key::Scrollback, "1.5").is_err());

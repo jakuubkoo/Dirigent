@@ -146,6 +146,13 @@ pub struct Settings {
     /// `appearance.custom_title_bar`: Dirigent's own bar replaces the system title bar (the window buttons move into
     /// it). Read at startup. Default: on Windows, off elsewhere (Linux keeps its window manager's decorations).
     pub custom_title_bar: bool,
+    /// `appearance.ui_font` / `appearance.mono_font`: an installed font family; empty = Inter / JetBrains Mono. The
+    /// mono font is the terminal's, the editor's and the diff's.
+    pub ui_font: String,
+    pub mono_font: String,
+    /// `appearance.accent`: `#rrggbb` replacing the theme's accent (buttons, selection, focus, links); empty = the
+    /// theme's own.
+    pub accent: String,
     /// Sections and keys this build doesn't know (an older or newer build's): written back as they are.
     pub extra: serde_json::Map<String, Value>,
 }
@@ -205,6 +212,9 @@ impl Default for Settings {
             hosts: Vec::new(),
             theme: crate::theme::DEFAULT.into(),
             custom_title_bar: cfg!(windows),
+            ui_font: String::new(),
+            mono_font: String::new(),
+            accent: String::new(),
             extra: serde_json::Map::new(),
         }
     }
@@ -218,7 +228,7 @@ const KEYS: &[(&str, &[&str])] = &[
     ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
     ("git", &["fetch_minutes", "hosts"]),
-    ("appearance", &["theme", "custom_title_bar"]),
+    ("appearance", &["theme", "custom_title_bar", "ui_font", "mono_font", "accent"]),
 ];
 
 impl Settings {
@@ -260,7 +270,13 @@ impl Settings {
                     "right_width": s.layout.right_width,
                 },
                 "git": { "fetch_minutes": s.fetch_minutes, "hosts": hosts_json(&s.hosts) },
-                "appearance": { "theme": s.theme, "custom_title_bar": s.custom_title_bar },
+                "appearance": {
+                    "theme": s.theme,
+                    "custom_title_bar": s.custom_title_bar,
+                    "ui_font": s.ui_font,
+                    "mono_font": s.mono_font,
+                    "accent": s.accent,
+                },
             })
         };
         let (mine, defaults) = (all(self), all(&Settings::default()));
@@ -372,6 +388,12 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         // Whether the theme exists is checked when it's applied (user themes are files).
         theme: g.get("appearance", "theme", d.theme.clone(), "a theme name", |t: &String| !t.trim().is_empty()),
         custom_title_bar: g.get("appearance", "custom_title_bar", d.custom_title_bar, "true or false", |_| true),
+        // A font that isn't installed falls back to the default when drawn; Settings only offers installed ones.
+        ui_font: g.get("appearance", "ui_font", d.ui_font.clone(), "a font name", |_| true).trim().to_string(),
+        mono_font: g.get("appearance", "mono_font", d.mono_font.clone(), "a font name", |_| true).trim().to_string(),
+        accent: g.get("appearance", "accent", d.accent.clone(), "a color as #rrggbb, or \"\"", |a: &String| {
+            crate::theme::parse_accent(a).is_some()
+        }),
         extra: serde_json::Map::new(),
         fetch_minutes: g.get(
             "git",
@@ -704,6 +726,9 @@ mod tests {
             }],
             theme: "paper".into(),
             custom_title_bar: !cfg!(windows),
+            ui_font: "Segoe UI".into(),
+            mono_font: "Cascadia Code".into(),
+            accent: "#ff8800".into(),
             extra: serde_json::Map::new(),
         };
         let p = parse(&s.to_json(), &Settings::default());
@@ -711,6 +736,8 @@ mod tests {
         assert!(s.to_json().contains("\"theme\": \"paper\""));
         let blank = parse(r#"{"appearance": {"theme": " "}}"#, &Settings::default());
         assert_eq!((blank.settings.theme.as_str(), blank.notes.len()), (crate::theme::DEFAULT, 1));
+        let accent = parse(r#"{"appearance": {"accent": "orange"}}"#, &Settings::default());
+        assert_eq!((accent.settings.accent.as_str(), accent.notes.len()), ("", 1), "not a color: the theme's, a note");
         let bad = parse(r#"{"git": {"fetch_minutes": 500}}"#, &Settings::default());
         assert_eq!((bad.settings.fetch_minutes, bad.notes.len()), (0, 1), "out of range: off, with a note");
         let hosts = parse(
