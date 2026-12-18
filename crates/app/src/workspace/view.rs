@@ -35,6 +35,7 @@ impl Render for Workspace {
             (Some(Overlay::Settings(v)), _) => {
                 v.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
+            (None, Some(_)) if let Some(split) = self.split_main(window, cx) => split,
             (None, Some(Tab { view: Some(view), .. })) => {
                 view.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
@@ -185,7 +186,7 @@ impl Render for Workspace {
                                     .overflow_hidden()
                                     // Diff and preview belong to the session; Settings fills the main area from the top.
                                     .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
-                                    .child(div().flex_1().min_h_0().overflow_hidden().child(main)),
+                                    .child(self.drop_target(main, cx)),
                             ),
                     )
                     .children(right),
@@ -225,6 +226,197 @@ fn divider<D: Clone + 'static>(id: &'static str, drag: D) -> impl IntoElement {
         .hover(|s| s.bg(t.bg.hover))
         .when(!theme::modern(), |d| d.child(div().w(z(1.)).h_full().bg(t.border.subtle)))
         .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost))
+}
+
+impl Workspace {
+    /// The split panes on screen, nested as dropped; a click in a pane makes it the active one, which an accent
+    /// line over it shows.
+    fn split_main(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let tree = self.shown_panes()?.clone();
+        Some(self.pane_node(&tree, Vec::new(), window, cx))
+    }
+
+    fn pane_node(&self, node: &Panes, path: Vec<bool>, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let (stacked, ratio, a, b) = match node {
+            Panes::Leaf(p) => return self.pane_leaf(*p, window, cx),
+            Panes::Split { stacked, ratio, a, b } => (*stacked, *ratio, a, b),
+        };
+        let part = |el: gpui::AnyElement, share: f32| {
+            div().flex().flex_basis(z(0.)).min_w_0().min_h_0().overflow_hidden().child(el).map(|mut d| {
+                d.style().flex_grow = Some(share);
+                d
+            })
+        };
+        let (pa, pb) = ([path.clone(), vec![false]].concat(), [path.clone(), vec![true]].concat());
+        let bar = div()
+            .id(gpui::ElementId::Name(format!("split-bar-{path:?}").into()))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!stacked, |d| d.w(z(SPLIT_BAR)).h_full().cursor_col_resize())
+            .when(stacked, |d| d.h(z(SPLIT_BAR)).w_full().cursor_row_resize())
+            .hover(|st| st.bg(t.bg.hover))
+            .child(
+                div()
+                    .when(!stacked, |d| d.w(z(1.)).h_full())
+                    .when(stacked, |d| d.h(z(1.)).w_full())
+                    .bg(t.border.strong),
+            )
+            .on_drag(SplitDrag(path.clone()), |_, _, _, cx| cx.new(|_| DragGhost));
+        let here = path.clone();
+        div()
+            .size_full()
+            .flex()
+            .when(stacked, |d| d.flex_col())
+            .child(part(self.pane_node(a, pa, window, cx), ratio))
+            .child(bar)
+            .child(part(self.pane_node(b, pb, window, cx), 1. - ratio))
+            .on_drag_move::<SplitDrag>(cx.listener(move |w, e: &DragMoveEvent<SplitDrag>, _, cx| {
+                if e.drag(cx).0 != here {
+                    return; // another split's bar
+                }
+                let Some((ratio, stacked)) = w.panes.as_mut().and_then(|t| t.split_at(&here)) else { return };
+                let (at, from, len) = if stacked {
+                    (e.event.position.y, e.bounds.top(), e.bounds.size.height)
+                } else {
+                    (e.event.position.x, e.bounds.left(), e.bounds.size.width)
+                };
+                *ratio = (f32::from(at - from) / f32::from(len).max(1.)).clamp(0.15, 0.85);
+                w.dragging = true; // the PTYs resize once, when the drag ends
+                cx.notify();
+            }))
+            .on_drop(cx.listener(|w, _: &SplitDrag, _, cx| w.end_drag(cx)))
+            .into_any_element()
+    }
+
+    /// One pane: its terminal, the accent line when it has the keys, an x (on hover) that takes it out of the
+    /// split, and the drop sides for another session or terminal.
+    fn pane_leaf(&self, p: Pane, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let Some(view) = self.pane_view(p) else { return div().into_any_element() };
+        let focused = view.focus_handle(cx).contains_focused(window, cx);
+        let key = match p {
+            Pane::Session(id) => format!("s{id}"),
+            Pane::Term(v) => format!("t{}", v.as_u64()),
+        };
+        let group: SharedString = format!("pane-{key}").into();
+        // On hover: whose terminal this is, and an x that takes it out of the split.
+        let owner = self.pane_owner(p).and_then(|id| self.tabs.iter().position(|t| t.id == id));
+        let name = match (p, owner) {
+            (Pane::Session(_), Some(i)) => self.tab_title(i),
+            (Pane::Term(_), Some(i)) => format!("{} · terminal", self.tab_title(i)),
+            _ => String::new(),
+        };
+        let close = div()
+            .id(gpui::ElementId::Name(format!("pane-x-{key}").into()))
+            .flex_none()
+            .p(z(space::XXS))
+            .rounded(z(radius::SM))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.bg.hover))
+            .tooltip(tip("Take out of the split (keeps running)"))
+            .child(ui::icon(icon::CLOSE, 11., t.text.muted))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.remove_pane(p, cx)));
+        let close = div()
+            .absolute()
+            .top(z(space::XS))
+            .right(z(space::XS))
+            .flex()
+            .items_center()
+            .gap(z(space::XS))
+            .pl(z(space::SM))
+            .rounded(z(radius::MD))
+            .bg(t.bg.elevated)
+            .border_1()
+            .border_color(t.border.subtle)
+            .text_size(z(text_size::XS))
+            .text_color(t.text.muted)
+            .invisible()
+            .group_hover(group.clone(), |s| s.visible())
+            .child(div().max_w(z(200.)).truncate().child(name))
+            .child(close);
+        div()
+            .relative()
+            .size_full()
+            .group(group)
+            .child(view.cached(StyleRefinement::default().size_full()))
+            .when(focused, |d| d.child(div().absolute().top_0().left_0().right_0().h(z(2.)).bg(t.accent)))
+            .child(close)
+            .children(self.drop_zone(p))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |w, _, window, cx| w.focus_pane(p, window, cx)))
+            .map(|d| self.drop_listeners(d, p, cx))
+            .into_any_element()
+    }
+
+    /// The lit side of pane `p` while something would land there.
+    fn drop_zone(&self, p: Pane) -> Option<gpui::Div> {
+        let t = theme::get();
+        let (at, side) = self.pane_drop?;
+        (at == p).then(|| {
+            let half = div()
+                .absolute()
+                .bg(gpui::Rgba { a: 0.14, ..t.accent })
+                .border_2()
+                .border_color(t.accent)
+                .rounded(z(radius::MD));
+            match side {
+                Zone::Left => half.top_0().bottom_0().left_0().w(gpui::relative(0.5)),
+                Zone::Right => half.top_0().bottom_0().right_0().w(gpui::relative(0.5)),
+                Zone::Top => half.left_0().right_0().top_0().h(gpui::relative(0.5)),
+                Zone::Bottom => half.left_0().right_0().bottom_0().h(gpui::relative(0.5)),
+            }
+        })
+    }
+
+    /// A session row or a terminal tab dragged over pane `p`: the nearest side lights up; dropped, it opens there.
+    fn drop_listeners<E: InteractiveElement>(&self, el: E, p: Pane, cx: &mut Context<Self>) -> E {
+        let hover = move |w: &mut Workspace,
+                          new: Pane,
+                          e_at,
+                          bounds: gpui::Bounds<gpui::Pixels>,
+                          cx: &mut Context<Workspace>| {
+            let inside = bounds.contains(&e_at);
+            let zone = (inside && new != p).then(|| (p, Zone::of(e_at, bounds)));
+            if inside && zone != w.pane_drop {
+                w.pane_drop = zone;
+                cx.notify();
+            } else if !inside && w.pane_drop.is_some_and(|(q, _)| q == p) {
+                w.pane_drop = None;
+                cx.notify();
+            }
+        };
+        let drop = move |w: &mut Workspace, new: Pane, window: &mut Window, cx: &mut Context<Workspace>| {
+            if let Some((at, zone)) = w.pane_drop.take() {
+                w.drop_pane(new, at, zone, window, cx);
+            }
+        };
+        el.on_drag_move::<SessionDrag>(cx.listener(move |w, e: &DragMoveEvent<SessionDrag>, _, cx| {
+            let new = Pane::Session(e.drag(cx).id);
+            hover(w, new, e.event.position, e.bounds, cx)
+        }))
+        .on_drag_move::<TermDrag>(cx.listener(move |w, e: &DragMoveEvent<TermDrag>, _, cx| {
+            let new = Pane::Term(e.drag(cx).0);
+            hover(w, new, e.event.position, e.bounds, cx)
+        }))
+        .on_drop(cx.listener(move |w, d: &SessionDrag, window, cx| drop(w, Pane::Session(d.id), window, cx)))
+        .on_drop(cx.listener(move |w, d: &TermDrag, window, cx| drop(w, Pane::Term(d.0), window, cx)))
+    }
+
+    /// The main area. With one terminal on screen, a session row or terminal tab dropped on it splits it (the
+    /// panes of a split take drops themselves).
+    fn drop_target(&self, main: gpui::AnyElement, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let host = (self.overlay.is_none() && self.shown_panes().is_none())
+            .then(|| self.tabs.get(self.active).map(|t| Pane::Session(t.id)))
+            .flatten();
+        let el = div().relative().flex_1().min_h_0().overflow_hidden().child(main);
+        match host {
+            Some(p) => self.drop_listeners(el.children(self.drop_zone(p)), p, cx).into_any_element(),
+            None => el.into_any_element(),
+        }
+    }
 }
 
 /// A header tab as a pill: the shown one filled, the others plain until hovered.
@@ -913,6 +1105,14 @@ impl Workspace {
             });
         let mut files = self.term_tab_list(shown, cx);
         files.extend(self.file_tab_list(shown, cx));
+        // On a split: back to this session alone. (Splitting: drag a session from the sidebar onto the terminal.)
+        let unsplit = self.shown_panes().map(|_| {
+            icon_button("unsplit", icon::SPLIT, true)
+                .occlude()
+                .flex_none()
+                .tooltip(tip("Close the split: one terminal again (the others keep running)"))
+                .on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.unsplit(cx)))
+        });
         let plus = icon_button("new-terminal", icon::PLUS, false)
             .occlude()
             .flex_none()
@@ -936,7 +1136,7 @@ impl Workspace {
                         .children(files),
                 )
             })
-            .child(div().flex_none().px(z(space::XS)).child(plus))
+            .child(div().flex_none().flex().px(z(space::XS)).child(plus).children(unsplit))
             .children(state.map(|(label, color)| {
                 div()
                     .ml_auto()
@@ -1024,6 +1224,10 @@ impl Workspace {
                             })),
                     )
                     .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.show_term(view.clone(), window, cx)))
+                    // Dragged onto the terminal: into a split.
+                    .on_drag(TermDrag(id), move |_, _, _, cx| {
+                        cx.new(|_| RowGhost(format!("Terminal {}", n + 2).into()))
+                    })
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |w, _: &MouseDownEvent, window, cx| {

@@ -306,6 +306,131 @@ pub(super) struct SessionDrag {
     name: SharedString,
 }
 
+/// Where a session dropped on the terminal goes: beside the shown one on that side.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Zone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Zone {
+    /// The side of `bounds` nearest to `at`.
+    fn of(at: gpui::Point<gpui::Pixels>, bounds: gpui::Bounds<gpui::Pixels>) -> Zone {
+        let fx = f32::from(at.x - bounds.left()) / f32::from(bounds.size.width).max(1.);
+        let fy = f32::from(at.y - bounds.top()) / f32::from(bounds.size.height).max(1.);
+        [(fx, Zone::Left), (1. - fx, Zone::Right), (fy, Zone::Top), (1. - fy, Zone::Bottom)]
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(Zone::Right, |(_, z)| z)
+    }
+}
+
+/// A terminal in a split: a session's own shell (by tab id) or one of its extra shells (by view id).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Pane {
+    Session(usize),
+    Term(EntityId),
+}
+
+/// Terminals on screen together (sessions or extra shells dropped on the terminal), split again and again like
+/// Windows Terminal's panes: a leaf is one terminal, a split two parts side by side or stacked.
+#[derive(Clone, PartialEq, Debug)]
+pub(super) enum Panes {
+    Leaf(Pane),
+    Split { stacked: bool, ratio: f32, a: Box<Panes>, b: Box<Panes> },
+}
+
+/// What pane sizes are measured in (px at the current zoom): the cell, the line, the terminal's own padding (left
+/// and top) and the bar between two panes.
+#[derive(Clone, Copy)]
+struct PaneGeo {
+    cell: f32,
+    line: f32,
+    pad: f32,
+    bar: f32,
+}
+
+impl Panes {
+    pub(super) fn leaves(&self) -> Vec<Pane> {
+        match self {
+            Panes::Leaf(p) => vec![*p],
+            Panes::Split { a, b, .. } => [a.leaves(), b.leaves()].concat(),
+        }
+    }
+
+    /// `new` beside `at` on `zone`'s side (`at`'s room halved); false when `at` isn't here.
+    fn insert(&mut self, at: Pane, new: Pane, zone: Zone) -> bool {
+        match self {
+            Panes::Leaf(p) if *p == at => {
+                let (old, new) = (Box::new(Panes::Leaf(at)), Box::new(Panes::Leaf(new)));
+                let (a, b) = if matches!(zone, Zone::Left | Zone::Top) { (new, old) } else { (old, new) };
+                *self = Panes::Split { stacked: matches!(zone, Zone::Top | Zone::Bottom), ratio: 0.5, a, b };
+                true
+            }
+            Panes::Leaf(_) => false,
+            Panes::Split { a, b, .. } => a.insert(at, new, zone) || b.insert(at, new, zone),
+        }
+    }
+
+    /// Without `p`: its sibling takes the room. None when nothing is left.
+    fn remove(self, p: Pane) -> Option<Panes> {
+        match self {
+            Panes::Leaf(x) => (x != p).then_some(Panes::Leaf(x)),
+            Panes::Split { stacked, ratio, a, b } => match (a.remove(p), b.remove(p)) {
+                (Some(a), Some(b)) => Some(Panes::Split { stacked, ratio, a: Box::new(a), b: Box::new(b) }),
+                (one, None) | (None, one) => one,
+            },
+        }
+    }
+
+    /// The split at `path` (false: first part, true: second, from the top).
+    fn split_at(&mut self, path: &[bool]) -> Option<(&mut f32, bool)> {
+        match (self, path.split_first()) {
+            (Panes::Split { ratio, stacked, .. }, None) => Some((ratio, *stacked)),
+            (Panes::Split { a, b, .. }, Some((second, rest))) => if *second { b } else { a }.split_at(rest),
+            _ => None,
+        }
+    }
+
+    /// Each pane's grid in an area of `w` × `h` px.
+    fn sizes(&self, w: f32, h: f32, g: PaneGeo, size: Size, out: &mut Vec<(Pane, Size)>) {
+        match self {
+            Panes::Leaf(p) => out.push((
+                *p,
+                Size {
+                    cols: (((w - g.pad) / g.cell.max(1.)).floor().max(2.)) as u16,
+                    rows: (((h - g.pad) / g.line.max(1.)).floor().max(1.)) as u16,
+                    ..size
+                },
+            )),
+            Panes::Split { stacked, ratio, a, b } => {
+                if *stacked {
+                    let room = h - g.bar;
+                    a.sizes(w, room * ratio, g, size, out);
+                    b.sizes(w, room * (1. - ratio), g, size, out);
+                } else {
+                    let room = w - g.bar;
+                    a.sizes(room * ratio, h, g, size, out);
+                    b.sizes(room * (1. - ratio), h, g, size, out);
+                }
+            }
+        }
+    }
+}
+
+/// The bar between split panes, 4 px at 100 %: dragged to share the room differently.
+pub(super) const SPLIT_BAR: f32 = 4.;
+
+/// The bar of the split at this path being dragged.
+#[derive(Clone)]
+pub(super) struct SplitDrag(pub Vec<bool>);
+
+/// An extra shell's tab in the session header being dragged (onto the terminal: into a split).
+#[derive(Clone)]
+pub(super) struct TermDrag(pub EntityId);
+
 /// The card under the pointer while a session row is dragged.
 struct RowGhost(SharedString);
 impl Render for RowGhost {
@@ -372,6 +497,10 @@ pub struct Workspace {
     docks: [DockUi; 2],
     /// A panel tab is being dragged: empty or collapsed docks show a drop strip.
     panel_drag: bool,
+    /// Terminals on screen together (sessions or extra shells dropped on the terminal); never a lone leaf.
+    panes: Option<Panes>,
+    /// While a session row or a terminal tab is dragged over the terminal: the pane and side it would land on.
+    pane_drop: Option<(Pane, Zone)>,
     dragging: bool,
     flush_resize: bool,
     applied: Size,
@@ -549,6 +678,8 @@ impl Workspace {
                 ]
             },
             panel_drag: false,
+            panes: None,
+            pane_drop: None,
             dragging: false,
             flush_resize: false,
             applied: Size { cols: 80, rows: 24, cell_width: 8, cell_height: 16 },
@@ -964,6 +1095,35 @@ impl Workspace {
             .detach();
         }
 
+        if let Ok(spec) = std::env::var("DIRIGENT_PERF_SPLIT") {
+            // Screenshot harness: `<ms>:<side>[,<side>…]` (side: left, right, top or bottom) drops the next session
+            // onto the active one's side, the one after onto that new pane's side, and so on.
+            let (ms, sides) = spec.split_once(':').unwrap_or((&spec, "right"));
+            let ms = ms.parse().unwrap_or(1000);
+            let zones: Vec<Zone> = sides
+                .split(',')
+                .map(|s| match s {
+                    "left" => Zone::Left,
+                    "top" => Zone::Top,
+                    "bottom" => Zone::Bottom,
+                    _ => Zone::Right,
+                })
+                .collect();
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update_in(cx, |w, window, cx| {
+                    let n = w.tabs.len().max(1);
+                    for (k, zone) in zones.into_iter().enumerate() {
+                        let id = |o: usize| w.tabs.get((w.active + o) % n).map(|t| t.id);
+                        if let (Some(at), Some(new)) = (id(k), id(k + 1)) {
+                            w.drop_pane(Pane::Session(new), Pane::Session(at), zone, window, cx);
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+
         if let Ok(spec) = std::env::var("DIRIGENT_PERF_HISTORY") {
             // Screenshot harness: `<ms>[:enter|:picker][,…]` (ms since start) opens History of the active session's
             // project, presses Enter in it (or in the picker), or opens the picker for History.
@@ -1238,8 +1398,22 @@ impl Workspace {
         self.pending = None;
         self._resize_task = None;
         let mut n = 0;
+        // Split panes get their share; every other terminal the whole area.
+        let mut panes: Vec<(EntityId, Size)> = Vec::new();
+        if let Some(tree) = &self.panes {
+            let g = PaneGeo {
+                cell: f32::from(self.metrics.cell_width),
+                line: f32::from(self.metrics.line_height),
+                pad: f32::from(z(PADDING)),
+                bar: f32::from(z(SPLIT_BAR)),
+            };
+            let mut out = Vec::new();
+            tree.sizes(size.cols as f32 * g.cell + g.pad, size.rows as f32 * g.line + g.pad, g, size, &mut out);
+            panes.extend(out.into_iter().filter_map(|(p, sz)| Some((self.pane_view(p)?.entity_id(), sz))));
+        }
         for view in self.terminals() {
-            n += view.update(cx, |v, _| v.resize_to(size)) as u64;
+            let s = panes.iter().find(|(id, _)| *id == view.entity_id()).map_or(size, |p| p.1);
+            n += view.update(cx, |v, _| v.resize_to(s)) as u64;
         }
         crate::perf::pty_resizes(n);
         self.sync_diff_mode(cx);
@@ -1436,9 +1610,7 @@ impl Workspace {
         }
         self.drop_overlay();
         self.tree_rows = None;
-        if let Some(old) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
-            old.read(cx).session.set_visible(false);
-        }
+        let before = self.screen_terminals();
         let view = self.ensure_spawned(idx, window, cx);
         // Showing a session reveals its group.
         let group = match &self.tabs[idx].repo {
@@ -1448,8 +1620,19 @@ impl Workspace {
         if self.collapsed.remove(&group) {
             self.mark_dirty(cx);
         }
+        if self.active != idx {
+            self.active = idx;
+            self.mark_dirty(cx);
+        }
+        // Off screen now: wake only for the unread flip. A split partner stays on.
+        let after = self.screen_terminals();
+        for v in before.iter().filter(|v| !after.contains(v)) {
+            v.read(cx).session.set_visible(false);
+        }
+        for v in &after {
+            v.read(cx).session.set_visible(true);
+        }
         let new = &self.tabs[idx];
-        view.read(cx).session.set_visible(true);
         if let Some(hub) = &self.agents {
             hub.board.lock().unwrap().mark_seen(new.id as u32);
         }
@@ -1458,10 +1641,6 @@ impl Workspace {
         view.update(cx, |_, cx| cx.notify());
         if self.modal.is_none() {
             window.focus(&view.read(cx).focus_handle(cx), cx);
-        }
-        if self.active != idx {
-            self.active = idx;
-            self.mark_dirty(cx);
         }
         self.sync_panel(cx);
         cx.notify();
@@ -1784,6 +1963,12 @@ impl Workspace {
             return;
         }
         let was_active = idx == self.active;
+        let gone: Vec<Pane> = std::iter::once(Pane::Session(self.tabs[idx].id))
+            .chain(self.tabs[idx].terms.iter().map(|v| Pane::Term(v.entity_id())))
+            .collect();
+        for p in gone {
+            self.remove_pane(p, cx);
+        }
         // Dropping the view drops the Session, which kills + reaps the shell on its own thread.
         let tab = self.tabs.remove(idx);
         if let Some(hub) = &self.agents {
@@ -2232,6 +2417,116 @@ impl Workspace {
         self.tabs.iter().position(|t| t.view.as_ref().is_some_and(|v| v.entity_id() == view_id))
     }
 
+    /// A pane's terminal view.
+    pub(super) fn pane_view(&self, p: Pane) -> Option<Entity<TerminalView>> {
+        match p {
+            Pane::Session(id) => self.tabs.iter().find(|t| t.id == id)?.view.clone(),
+            Pane::Term(v) => self.tabs.iter().flat_map(|t| &t.terms).find(|t| t.entity_id() == v).cloned(),
+        }
+    }
+
+    /// The session a pane belongs to (tab id).
+    fn pane_owner(&self, p: Pane) -> Option<usize> {
+        match p {
+            Pane::Session(id) => Some(id),
+            Pane::Term(v) => self.tabs.iter().find(|t| t.terms.iter().any(|x| x.entity_id() == v)).map(|t| t.id),
+        }
+    }
+
+    /// The split panes on screen: the active session has a pane in them.
+    pub(super) fn shown_panes(&self) -> Option<&Panes> {
+        let id = self.tabs.get(self.active)?.id;
+        self.panes.as_ref().filter(|t| t.leaves().iter().any(|p| self.pane_owner(*p) == Some(id)))
+    }
+
+    /// The terminals on screen (overlays aside): the active session's own, or every split pane.
+    fn screen_terminals(&self) -> Vec<Entity<TerminalView>> {
+        let Some(active) = self.tabs.get(self.active) else { return Vec::new() };
+        match self.shown_panes() {
+            Some(t) => t.leaves().into_iter().filter_map(|p| self.pane_view(p)).collect(),
+            None => active.view.iter().cloned().collect(),
+        }
+    }
+
+    /// A session row or terminal tab dropped on pane `at`'s `zone` side (`at`: the active session's own terminal
+    /// when nothing is split yet): it opens there, taking half of that pane's room. Dropped again elsewhere it
+    /// moves; onto itself it stays.
+    pub(super) fn drop_pane(&mut self, new: Pane, at: Pane, zone: Zone, window: &mut Window, cx: &mut Context<Self>) {
+        if new == at {
+            return;
+        }
+        if let Pane::Session(id) = new
+            && let Some(i) = self.tabs.iter().position(|t| t.id == id)
+        {
+            self.ensure_spawned(i, window, cx);
+        }
+        if self.pane_view(new).is_none() || self.pane_view(at).is_none() {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        let before = self.screen_terminals();
+        // Only the split on screen grows; otherwise a new one starts from `at`.
+        let mut tree = match self.shown_panes() {
+            Some(t) if t.leaves().contains(&at) => {
+                self.panes.take().and_then(|t| t.remove(new)).unwrap_or(Panes::Leaf(at))
+            }
+            _ => Panes::Leaf(at),
+        };
+        if !tree.insert(at, new, zone) {
+            return;
+        }
+        self.panes = Some(tree);
+        self.sync_screen(before, cx);
+    }
+
+    /// `p` leaves the split (its shell keeps running); one pane left: no split.
+    pub(super) fn remove_pane(&mut self, p: Pane, cx: &mut Context<Self>) {
+        let Some(tree) = self.panes.take() else { return };
+        if !tree.leaves().contains(&p) {
+            self.panes = Some(tree);
+            return;
+        }
+        let before = self.screen_terminals();
+        self.panes = tree.remove(p).filter(|t| matches!(t, Panes::Split { .. }));
+        self.sync_screen(before, cx);
+    }
+
+    /// Back to one terminal on screen.
+    pub(super) fn unsplit(&mut self, cx: &mut Context<Self>) {
+        let before = self.screen_terminals();
+        if self.panes.take().is_some() {
+            self.sync_screen(before, cx);
+        }
+    }
+
+    /// After the panes changed: terminals off screen stop waking the UI, those on it start; every grid is resized.
+    fn sync_screen(&mut self, before: Vec<Entity<TerminalView>>, cx: &mut Context<Self>) {
+        let after = self.screen_terminals();
+        for v in before.iter().filter(|v| !after.contains(v)) {
+            v.read(cx).session.set_visible(false);
+        }
+        for v in &after {
+            v.read(cx).session.set_visible(true);
+        }
+        self.apply_size(self.applied, cx);
+        cx.notify();
+    }
+
+    /// A click in a split pane: its session becomes the active one and its terminal takes the keys.
+    pub(super) fn focus_pane(&mut self, p: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.pane_owner(p) else { return };
+        if self.tabs.get(self.active).map(|t| t.id) != Some(owner)
+            && let Some(i) = self.tabs.iter().position(|t| t.id == owner)
+        {
+            self.activate(i, window, cx);
+        }
+        if let Some(v) = self.pane_view(p) {
+            window.focus(&v.focus_handle(cx), cx);
+        }
+    }
+
     /// Every spawned terminal: the sessions' own shells and their extra ones.
     fn terminals(&self) -> Vec<Entity<TerminalView>> {
         self.tabs.iter().flat_map(|t| t.view.iter().chain(&t.terms)).cloned().collect()
@@ -2300,6 +2595,7 @@ impl Workspace {
             return;
         };
         tab.terms.retain(|v| v.entity_id() != view_id);
+        self.remove_pane(Pane::Term(view_id), cx);
         if matches!(&self.overlay, Some(Overlay::Terminal(v, _)) if v.entity_id() == view_id) {
             self.close_overlay(window, cx);
         }
@@ -3403,10 +3699,10 @@ impl Workspace {
         if self.unsaved(Leave::Show(overlay.clone()), window, cx) {
             return;
         }
-        if self.overlay.is_none()
-            && let Some(term) = self.tabs.get(self.active).and_then(|t| t.view.as_ref())
-        {
-            term.read(cx).session.set_visible(false); // not on screen: wakes only for the unread flip
+        if self.overlay.is_none() {
+            for term in self.screen_terminals() {
+                term.read(cx).session.set_visible(false); // not on screen: wakes only for the unread flip
+            }
         }
         let before = match &self.overlay {
             Some(Overlay::File(f)) => Some(f.entity_id()),
@@ -3461,12 +3757,14 @@ impl Workspace {
         if self.unsaved(Leave::CloseOverlay, window, cx) || !self.drop_overlay() {
             return;
         }
-        if let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.clone()) {
-            view.read(cx).session.set_visible(true);
-            view.update(cx, |_, cx| cx.notify());
-            if self.modal.is_none() {
-                window.focus(&view.read(cx).focus_handle(cx), cx);
-            }
+        for term in self.screen_terminals() {
+            term.read(cx).session.set_visible(true);
+            term.update(cx, |_, cx| cx.notify());
+        }
+        if self.modal.is_none()
+            && let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.clone())
+        {
+            window.focus(&view.read(cx).focus_handle(cx), cx);
         }
         self.sync_panel(cx);
         cx.notify();
@@ -4108,9 +4406,15 @@ impl Workspace {
         if std::mem::take(&mut self.panel_drag) {
             cx.notify();
         }
+        if self.pane_drop.take().is_some() {
+            cx.notify();
+        }
         if self.dragging {
             self.dragging = false;
             self.flush_resize = true;
+            if self.panes.is_some() {
+                self.apply_size(self.applied, cx); // the panes' share may have moved
+            }
             let widths = self.docks.map(|d| d.width.round() as u32);
             self.change_settings(
                 |s| {
@@ -4305,6 +4609,37 @@ fn is_default_name(name: &str) -> bool {
 mod tests {
     use super::{fmt_remaining, from_wsl_shell, group_order, is_default_name, reorder, sh_word, with_pinned};
     use std::path::PathBuf;
+
+    #[test]
+    fn split_panes_nest_and_share_the_room() {
+        use super::{Pane, PaneGeo, Panes, Size, Zone};
+        let (a, b, c) = (Pane::Session(1), Pane::Session(2), Pane::Session(3));
+        // a | b, then c dropped under b: a | (b / c).
+        let mut t = Panes::Leaf(a);
+        assert!(t.insert(a, b, Zone::Right));
+        assert!(t.insert(b, c, Zone::Bottom));
+        assert!(!t.insert(Pane::Session(9), c, Zone::Left), "no such pane");
+        assert_eq!(t.leaves(), [a, b, c]);
+        let size = Size { cols: 100, rows: 40, cell_width: 8, cell_height: 16 };
+        let g = PaneGeo { cell: 8., line: 16., pad: 12., bar: 4. };
+        let mut out = Vec::new();
+        // 812 × 652 px: a and b/c share the width (404 px each), b and c the height (324 px each).
+        t.sizes(812., 652., g, size, &mut out);
+        let grid = |p| out.iter().find(|(q, _)| *q == p).map(|(_, s)| (s.cols, s.rows)).unwrap();
+        assert_eq!((grid(a), grid(b), grid(c)), ((49, 40), (49, 19), (49, 19)));
+        // The bar under b moves; c leaves and b takes its room back.
+        *t.split_at(&[true]).unwrap().0 = 0.25;
+        let t = t.remove(c).unwrap();
+        assert_eq!(t.leaves(), [a, b]);
+        assert!(matches!(t.clone().remove(a), Some(Panes::Leaf(p)) if p == b), "one left: a lone leaf");
+        let bounds =
+            gpui::Bounds::new(gpui::point(gpui::px(0.), gpui::px(0.)), gpui::size(gpui::px(800.), gpui::px(400.))); // unscaled: test geometry
+        let at = |x: f32, y: f32| Zone::of(gpui::point(gpui::px(x), gpui::px(y)), bounds); // unscaled: test geometry
+        assert_eq!(
+            (at(50., 200.), at(780., 200.), at(400., 20.), at(400., 390.)),
+            (Zone::Left, Zone::Right, Zone::Top, Zone::Bottom)
+        );
+    }
 
     #[test]
     fn wsl_shell_cwds_land_in_the_distro() {

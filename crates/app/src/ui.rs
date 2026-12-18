@@ -36,6 +36,7 @@ pub mod icon {
     pub const MAXIMIZE: &str = "icons/square.svg";
     pub const RESTORE: &str = "icons/copy.svg";
     pub const COPY: &str = "icons/copy.svg";
+    pub const SPLIT: &str = "icons/columns-2.svg";
     pub const SIDEBAR_CLOSE: &str = "icons/panel-left-close.svg";
     pub const DOCK_RIGHT_CLOSE: &str = "icons/panel-right-close.svg";
     pub const SESSIONS: &str = "icons/list.svg";

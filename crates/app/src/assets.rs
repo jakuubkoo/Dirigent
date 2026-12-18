@@ -34,6 +34,7 @@ static ICONS: &[(&str, &[u8])] = icons![
     "minus",
     "square",
     "copy",
+    "columns-2",
     "panel-left-close",
     "panel-right-close",
     "list",
