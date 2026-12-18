@@ -650,9 +650,9 @@ pub fn overlay_header() -> Div {
         .gap(z(crate::theme::space::MD))
         .h(z(crate::theme::height::HEADER))
         .px(z(crate::theme::space::LG))
-        .bg(t.bg.elevated)
+        // No fill: it sits on the main area's rounded card, whose corners would show a square header's.
         .border_b_1()
-        .border_color(t.border.strong)
+        .border_color(t.border.subtle)
         .text_size(z(text_size::SM))
 }
 

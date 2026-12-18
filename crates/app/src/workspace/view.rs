@@ -161,16 +161,23 @@ impl Render for Workspace {
                     .w_full()
                     .children(left)
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .bg(t.bg.base)
-                            // Diff and preview belong to the session; Settings fills the main area from the top.
-                            .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
-                            .child(div().flex_1().min_h_0().overflow_hidden().child(main)),
+                        // The main area floats as a rounded card on the panels' background (no rules between regions).
+                        div().flex_1().min_w_0().h_full().pb(z(space::XS)).bg(self.panel_bg()).child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .rounded(z(radius::LG))
+                                .border_1()
+                                .border_color(t.border.subtle)
+                                .bg(t.bg.base)
+                                // Clear of the rounded bottom corners: views paint square backgrounds.
+                                .pb(z(radius::LG))
+                                .overflow_hidden()
+                                // Diff and preview belong to the session; Settings fills the main area from the top.
+                                .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
+                                .child(div().flex_1().min_h_0().overflow_hidden().child(main)),
+                        ),
                     )
                     .children(right),
             )
@@ -207,8 +214,16 @@ fn divider<D: Clone + 'static>(id: &'static str, drag: D) -> impl IntoElement {
         .cursor_col_resize()
         .bg(t.bg.panel)
         .hover(|s| s.bg(t.bg.hover))
-        .child(div().w(z(1.)).h_full().bg(t.border.subtle))
         .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost))
+}
+
+/// A header tab as a pill: the shown one filled, the others plain until hovered.
+fn tab_pill(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
+    let t = theme::get();
+    d.h(z(height::HEADER - 2. * space::XS))
+        .rounded(z(radius::MD))
+        .when(active, |d| d.bg(t.bg.selected).text_color(t.text.primary))
+        .when(!active, |d| d.text_color(t.text.muted).cursor_pointer().hover(|s| s.bg(t.bg.hover)))
 }
 
 /// A square icon button in the title bar: never starts a window move.
@@ -328,8 +343,6 @@ impl Workspace {
             .w_full()
             .h(z(height::TITLE_BAR))
             .bg(t.bg.panel)
-            .border_b_1()
-            .border_color(t.border.strong)
             .child(self.brand(cx))
             .child(div().flex_1())
             .when(csd, |d| d.child(window_chrome::window_controls(window)))
@@ -867,15 +880,9 @@ impl Workspace {
             ))
             .tooltip(tip(name))
             .when(has_files, |d| {
-                d.px(z(space::LG)).border_t_2().when(on_terminal, |d| d.bg(t.bg.base).border_color(t.accent)).when(
-                    !on_terminal,
-                    |d| {
-                        d.border_color(gpui::transparent_black())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_overlay(window, cx)))
-                    },
-                )
+                tab_pill(d.px(z(space::MD)).ml(z(space::XS)), on_terminal).when(!on_terminal, |d| {
+                    d.on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_overlay(window, cx)))
+                })
             });
         let mut files = self.term_tab_list(shown, cx);
         files.extend(self.file_tab_list(shown, cx));
@@ -888,7 +895,18 @@ impl Workspace {
             .when(has_files, |d| d.pl(z(0.)).gap(z(0.)))
             .child(session)
             .when(has_files, |d| {
-                d.child(div().id("file-tabs").flex().h_full().min_w_0().overflow_x_scroll().children(files))
+                d.child(
+                    div()
+                        .id("file-tabs")
+                        .flex()
+                        .items_center()
+                        .gap(z(space::XXS))
+                        .pl(z(space::XXS))
+                        .h_full()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .children(files),
+                )
             })
             .child(div().flex_none().px(z(space::XS)).child(plus))
             .children(state.map(|(label, color)| {
@@ -956,17 +974,9 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(z(space::SM))
-                    .h_full()
                     .pl(z(space::MD))
                     .pr(z(space::SM))
-                    .border_t_2()
-                    .when(active, |d| d.bg(t.bg.base).border_color(t.accent).text_color(t.text.primary))
-                    .when(!active, |d| {
-                        d.text_color(t.text.muted)
-                            .border_color(gpui::transparent_black())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                    })
+                    .map(|d| tab_pill(d, active))
                     .child(ui::icon(icon::TERMINAL, 13., t.text.dim))
                     .child(format!("Terminal {}", n + 2))
                     .child(
@@ -1015,18 +1025,9 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(z(space::SM))
-                    .h_full()
                     .pl(z(space::MD))
                     .pr(z(space::SM))
-                    // Like VS Code: the shown tab joins the editor below, an accent line on top.
-                    .border_t_2()
-                    .when(active, |d| d.bg(t.bg.base).border_color(t.accent).text_color(t.text.primary))
-                    .when(!active, |d| {
-                        d.text_color(t.text.muted)
-                            .border_color(gpui::transparent_black())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                    })
+                    .map(|d| tab_pill(d, active))
                     .child(ui::icon(glyph, 13., glyph_color))
                     .child(div().max_w(z(200.)).truncate().child(name))
                     .child(
@@ -1174,8 +1175,6 @@ impl Workspace {
             .h(z(height::STATUS_BAR))
             .px(z(space::LG))
             .bg(t.bg.panel)
-            .border_t_1()
-            .border_color(t.border.strong)
             .text_size(z(text_size::XS))
             .children(limit("5h", five))
             .children(limit("Week", seven))
