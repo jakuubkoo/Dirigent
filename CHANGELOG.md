@@ -6,6 +6,12 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A click outside a dialog (setup, branches, history, worktrees, confirmations, the new session picker) closes it,
+  like Esc; so does a click elsewhere in the setup dialog for the open branch-prefix list. Menus and Quick Open
+  already did.
+
 ### Changed
 
 - The main area floats as a rounded card next to the panels, with no rules between the title bar, the panels and the

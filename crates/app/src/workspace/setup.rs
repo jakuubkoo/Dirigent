@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{AnyElement, ClickEvent, FontWeight, SharedString, TextLayout, deferred, div};
+use gpui::{AnyElement, ClickEvent, FontWeight, MouseButton, SharedString, TextLayout, deferred, div};
 
 use super::*;
 use crate::projects::{self, PREFIXES};
@@ -973,6 +973,9 @@ impl Workspace {
                 .border_1()
                 .border_color(t.border.strong)
                 .shadow_md()
+                // Presses inside never reach the card (which closes the list).
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children((0..PREFIXES.len()).map(|i| {
                     div()
                         .id(("prefix", i))
@@ -1014,6 +1017,7 @@ impl Workspace {
                         .child(prefix_label(s.prefix))
                         .child(ui::icon(icon::CHEVRON_DOWN, 12., t.text.dim))
                         .tooltip(ui::tip("Branch prefix (remembered for this project) · ←/→ or Space"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()) // its click toggles
                         .on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             if let Some(Modal::Setup(s)) = &mut w.modal {
@@ -1130,6 +1134,19 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
+            .occlude()
+            // A press anywhere else in the dialog closes the prefix list.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|w, _, _, cx| {
+                    if let Some(Modal::Setup(s)) = &mut w.modal
+                        && s.prefix_open
+                    {
+                        s.prefix_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
@@ -1232,6 +1249,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
+            .occlude()
             .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
@@ -1414,6 +1432,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
+            .occlude()
             .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()

@@ -1282,6 +1282,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap(z(space::MD))
+                .occlude()
                 .rounded(z(radius::XL))
                 .bg(t.bg.elevated)
                 .border_1()
@@ -1290,7 +1291,18 @@ impl Workspace {
         };
         // `occlude`: clicks never reach (and focus) what is under the modal. The dimming is drawn by `render`
         // (`modal_layer`), so it can fade while the card rises.
-        let scrim = || div().absolute().size_full().occlude().flex().justify_center().items_start().pt(z(120.));
+        // A press on the dimming (outside the card, which occludes it) closes the dialog, like Esc.
+        let scrim = || {
+            div()
+                .absolute()
+                .size_full()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(z(120.))
+                .on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| w.close_modal(window, cx)))
+        };
         if let Some(Modal::Confirm { title, body, files, ok, danger, then }) = &self.modal {
             let (ok, danger) = (*ok, *danger);
             let glyph = if danger {
@@ -1397,6 +1409,7 @@ impl Workspace {
                     // Top-anchored: the card grows and shrinks with its rows while typing, its top stays put.
                     .items_start()
                     .pt(z(96.))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| w.close_modal(window, cx)))
                     .child(self.picker_view(p, window, cx))
                     .into_any_element(),
             ),

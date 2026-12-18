@@ -294,6 +294,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(z(space::MD))
+            .occlude()
             .rounded(z(radius::XL))
             .bg(t.bg.elevated)
             .border_1()
