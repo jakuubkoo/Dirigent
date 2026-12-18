@@ -6,6 +6,11 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Four more built-in themes in Settings → Appearance: Midnight (deep blue), Forest (green), Plum (violet) and Sand
+  (a warm light one). Like the others, every text and mark color passes the contrast checks.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added
