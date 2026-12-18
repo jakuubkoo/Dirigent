@@ -416,6 +416,12 @@ pub struct Workspace {
     pub(crate) settings_notes: Vec<String>,
     /// `<settings dir>/themes/*.json`, read at startup and with every settings.json reload.
     pub(crate) user_themes: Vec<crate::theme::User>,
+    /// `themes/`'s files alone (`user_themes` adds the enabled plugins' themes).
+    theme_files: Vec<crate::theme::User>,
+    /// Installed plugins (`plugins/` next to settings.json), switched on or off by `settings.plugins_disabled`.
+    pub(crate) plugins: Vec<crate::plugins::Plugin>,
+    /// The last plugin install's outcome, for Settings → Plugins.
+    pub(crate) plugin_status: Option<Result<String, String>>,
     /// The file isn't valid JSON: the next UI change keeps it as `.bad-<time>` before writing.
     settings_broken: bool,
     pub(crate) settings_path: PathBuf,
@@ -577,7 +583,10 @@ impl Workspace {
             pr_poll: None,
             settings: loaded.parsed.settings,
             settings_notes: loaded.parsed.notes,
+            theme_files: loaded.themes.iter().filter(|u| !u.id.contains('/')).cloned().collect(),
             user_themes: loaded.themes,
+            plugins: loaded.plugins,
+            plugin_status: None,
             settings_broken: loaded.parsed.broken,
             settings_path,
             settings_text: loaded.text,
@@ -2588,6 +2597,7 @@ mod git_write;
 mod history_ui;
 mod perf_editor;
 mod projects_ui;
+pub(crate) use projects_ui::open_folder;
 mod setup;
 mod view;
 
@@ -3036,6 +3046,10 @@ impl Workspace {
     /// Makes `new` the live settings, touching only what changed.
     fn apply_settings(&mut self, new: Settings, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.settings, new.clone());
+        if old.plugins_disabled != new.plugins_disabled {
+            self.sync_plugins();
+            self.repaint_all(cx); // file icons
+        }
         // Also after a reload of the theme files (new theme, same name).
         let (theme, _) = crate::theme::resolve(&new.theme, &self.user_themes);
         if !std::ptr::eq(theme, crate::theme::get()) {
@@ -3097,6 +3111,46 @@ impl Workspace {
         crate::theme::notes(&self.user_themes, &self.settings.theme)
     }
 
+    /// `user_themes` and the file icons from `theme_files`, `plugins` and `settings.plugins_disabled`.
+    fn sync_plugins(&mut self) {
+        let off = &self.settings.plugins_disabled;
+        self.user_themes = crate::plugins::themes(&self.theme_files, &self.plugins, off);
+        crate::plugins::set_icons(&self.plugins, off);
+    }
+
+    /// Clones a plugin into `plugins/` and loads it, off the UI thread.
+    pub(crate) fn install_plugin(&mut self, url: String, cx: &mut Context<Self>) {
+        let dir = crate::plugins::dir(&self.settings_path);
+        self.plugin_status = Some(Ok(format!("Installing {url}…")));
+        self.sync_settings_view(cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::plugins::install(&dir, &url) }).await;
+            let _ = this.update(cx, |w, cx| {
+                w.plugin_status = Some(result.map(|name| format!("Installed plugins/{name}")));
+                w.reload_plugins(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Reads `plugins/` again (after an install, or Settings → Plugins' Reload), off the UI thread.
+    pub(crate) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
+        let dir = crate::plugins::dir(&self.settings_path);
+        cx.spawn(async move |this, cx| {
+            let plugins = cx.background_executor().spawn(async move { crate::plugins::load(&dir) }).await;
+            let _ = this.update(cx, |w, cx| w.set_plugins(plugins, cx));
+        })
+        .detach();
+    }
+
+    fn set_plugins(&mut self, plugins: Vec<crate::plugins::Plugin>, cx: &mut Context<Self>) {
+        self.plugins = plugins;
+        self.sync_plugins();
+        self.apply_settings(self.settings.clone(), cx); // the theme may come from a plugin
+        self.repaint_all(cx);
+        self.sync_settings_view(cx);
+    }
+
     /// Writes settings.json shortly after a change (the latest values; one write at a time), off the UI thread.
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         // What we write is the whole truth now: the old file's problems are gone with it.
@@ -3143,11 +3197,12 @@ impl Workspace {
         self._settings_task = Some(cx.spawn_in(window, async move |this, cx| {
             while pings.recv().await.is_ok() {
                 let p = path.clone();
-                let (text, themes) = cx
+                let (text, (themes, plugins)) = cx
                     .background_executor()
                     .spawn(async move {
                         let themes = crate::theme::load_user(&settings::themes_dir(&p));
-                        (std::fs::read_to_string(p), themes)
+                        let plugins = crate::plugins::load(&crate::plugins::dir(&p));
+                        (std::fs::read_to_string(p), (themes, plugins))
                     })
                     .await;
                 let applied = this.update(cx, |w, cx| {
@@ -3168,7 +3223,11 @@ impl Workspace {
                     };
                     crate::perf::event("settings reloaded");
                     w.settings_text = text;
-                    w.user_themes = themes;
+                    w.theme_files = themes;
+                    w.plugins = plugins;
+                    w.user_themes =
+                        crate::plugins::themes(&w.theme_files, &w.plugins, &parsed.settings.plugins_disabled);
+                    crate::plugins::set_icons(&w.plugins, &parsed.settings.plugins_disabled);
                     w.settings_notes = parsed.notes;
                     w.settings_notes.extend(crate::theme::notes(&w.user_themes, &parsed.settings.theme));
                     w.settings_broken = parsed.broken;

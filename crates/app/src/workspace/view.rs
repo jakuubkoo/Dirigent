@@ -1018,7 +1018,7 @@ impl Workspace {
                             .cursor_pointer()
                             .hover(|s| s.bg(t.bg.hover))
                     })
-                    .child(ui::icon(glyph, 13., glyph_color))
+                    .child(ui::file_glyph(&name, 13., ui::icon(glyph, 13., glyph_color)))
                     .child(div().max_w(z(200.)).truncate().child(name))
                     .child(
                         div()

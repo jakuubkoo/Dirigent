@@ -22,6 +22,7 @@ mod lsp;
 mod notify;
 mod perf;
 mod persist;
+mod plugins;
 mod pr;
 mod projects;
 mod quick_open;
@@ -153,6 +154,7 @@ fn main() {
             Err(e) => eprintln!("dirigent: couldn't write {}: {e}", settings_path.display()),
         }
     }
+    plugins::set_icons(&loaded.plugins, &loaded.parsed.settings.plugins_disabled);
     let translucent = blur::decide(std::env::var("DIRIGENT_BLUR").ok().as_deref(), blur::wayland_globals);
     theme::set(theme::resolve(&loaded.parsed.settings.theme, &loaded.themes).0);
     loaded.parsed.notes.extend(theme::notes(&loaded.themes, &loaded.parsed.settings.theme));

@@ -338,7 +338,7 @@ impl GitPanel {
                 let _ = ws.update(cx, |w, cx| w.toggle_diff(root, file, window, cx));
             })
             .child(check)
-            .child(ui::icon(ui::file_icon(&name), 14., kind_color))
+            .child(ui::file_glyph(&name, 14., ui::icon(ui::file_icon(&name), 14., kind_color)))
             // Name and directory share what's left; counts never shrink. The directory truncates first.
             .child(shrink(div().min_w_0().truncate().text_color(t.text.primary), 1.).child(name))
             .child(
@@ -2000,7 +2000,7 @@ impl Render for DiffView {
         let f = &self.file;
         let name = f.path.rsplit_once('/').map_or(f.path.as_str(), |(_, n)| n);
         let header = ui::overlay_header()
-            .child(ui::icon(ui::file_icon(name), 14., theme::git_kind(f.kind)))
+            .child(ui::file_glyph(name, 14., ui::icon(ui::file_icon(name), 14., theme::git_kind(f.kind))))
             .child(div().min_w_0().truncate().text_color(t.text.primary).child(match &f.orig {
                 Some(o) => format!("{o} → {}", f.path),
                 None => f.path.clone(),

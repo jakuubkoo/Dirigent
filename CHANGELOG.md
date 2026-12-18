@@ -6,6 +6,12 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Plugins: Settings → Plugins installs one from a git URL or lists the folders in `plugins/` next to settings.json.
+  A plugin adds themes and file icons (SVGs by extension or file name), and each can be switched off. The format is
+  in [docs/plugins.md](docs/plugins.md).
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

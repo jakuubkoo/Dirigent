@@ -27,6 +27,7 @@ use crate::workspace::{Workspace, home, tilde};
 enum Cat {
     General,
     Appearance,
+    Plugins,
     Terminal,
     Layout,
     Notifications,
@@ -36,9 +37,10 @@ enum Cat {
     Keyboard,
 }
 
-const CATS: [(Cat, &str); 9] = [
+const CATS: [(Cat, &str); 10] = [
     (Cat::General, "General"),
     (Cat::Appearance, "Appearance"),
+    (Cat::Plugins, "Plugins"),
     (Cat::Terminal, "Terminal"),
     (Cat::Layout, "Layout"),
     (Cat::Notifications, "Notifications"),
@@ -406,6 +408,8 @@ enum Field {
     Proj(PathBuf, u8),
     /// The theme picker (←/→ switch).
     Theme,
+    /// Settings → Plugins' git URL field.
+    PluginUrl,
 }
 
 /// A change to hand to the workspace once this view's update is over.
@@ -415,6 +419,10 @@ enum Apply {
     Project(PathBuf, Defaults),
     ResetLayout,
     Close,
+    InstallPlugin(String),
+    /// Switches the plugin with this id on or off.
+    TogglePlugin(String),
+    ReloadPlugins,
 }
 
 /// A project's defaults as text (what `Project::apply_defaults` takes).
@@ -453,6 +461,8 @@ pub struct SettingsView {
     form: Form,
     /// Built-in then user themes (id, theme), refreshed every render.
     themes: Vec<(String, &'static theme::Theme)>,
+    /// Settings → Plugins' git URL being typed.
+    plugin_url: LineEdit,
 }
 
 /// Which row has keyboard focus and the value being typed there (no gpui: unit-tested).
@@ -480,6 +490,7 @@ impl SettingsView {
             cat: Cat::General,
             form: Form::default(),
             themes: Vec::new(),
+            plugin_url: LineEdit::new(""),
         }
     }
 
@@ -532,6 +543,7 @@ impl SettingsView {
 
     fn has_hits(&self, c: Cat, q: &str, projects: &[Project]) -> bool {
         match c {
+            Cat::Plugins => Self::hit(q, &["plugins extensions install themes file icons"]),
             Cat::Projects => !self.projects_of(projects, q).is_empty(),
             Cat::Keyboard => !Self::keys_of(q).is_empty(),
             Cat::Appearance => {
@@ -548,6 +560,7 @@ impl SettingsView {
         let mut v = vec![Field::Search];
         for c in self.shown(projects) {
             match c {
+                Cat::Plugins => v.push(Field::PluginUrl),
                 Cat::Projects => {
                     for p in self.projects_of(projects, &q) {
                         v.extend((0..4).map(|i| Field::Proj(p.root.clone(), i)));
@@ -593,9 +606,14 @@ impl SettingsView {
             return Some(Apply::Close);
         }
         // Text: the search field or an edited value.
-        let target = if self.form.field == Field::Search { Some(&mut self.search) } else { self.form.edit.as_mut() };
+        let target = match self.form.field {
+            Field::Search => Some(&mut self.search),
+            Field::PluginUrl => Some(&mut self.plugin_url),
+            _ => self.form.edit.as_mut(),
+        };
         if let Some(edit) = target {
             return match edit.key(ks, cx) {
+                Edit::Submit if self.form.field == Field::PluginUrl => self.install(),
                 Edit::Submit if self.form.field != Field::Search => self.form.submit(s, projects),
                 Edit::Changed => {
                     self.form.error = None;
@@ -676,7 +694,7 @@ impl Form {
                 *d.field(i) = edit.text.clone();
                 (d.field(i) != old.clone().field(i)).then_some(Apply::Project(root, d))
             }
-            Field::Search | Field::Theme => None,
+            Field::Search | Field::Theme | Field::PluginUrl => None,
         }
     }
 
@@ -723,6 +741,17 @@ fn act(
     };
     match apply {
         None => {}
+        Some(Apply::InstallPlugin(url)) => w.update(cx, |w, cx| w.install_plugin(url, cx)),
+        Some(Apply::ReloadPlugins) => w.update(cx, |w, cx| w.reload_plugins(cx)),
+        Some(Apply::TogglePlugin(id)) => w.update(cx, |w, cx| {
+            w.change_settings(
+                |s| match s.plugins_disabled.iter().position(|d| *d == id) {
+                    Some(i) => drop(s.plugins_disabled.remove(i)),
+                    None => s.plugins_disabled.push(id),
+                },
+                cx,
+            )
+        }),
         Some(Apply::Close) => w.update(cx, |w, cx| w.close_overlay(window, cx)),
         Some(Apply::Settings(k, v)) => w.update(cx, |w, cx| w.change_settings(|s| set(s, k, v), cx)),
         Some(Apply::Theme(id)) => w.update(cx, |w, cx| w.change_settings(|s| s.theme = id, cx)),
@@ -854,6 +883,7 @@ impl Render for SettingsView {
                     .into_any_element(),
             );
             match c {
+                Cat::Plugins => rows.extend(self.plugins_section(&w, &file, &s, &view, &ws, cx)),
                 Cat::Projects => {
                     let list = self.projects_of(&projects, &q);
                     if list.is_empty() {
@@ -978,6 +1008,178 @@ impl Render for SettingsView {
 }
 
 impl SettingsView {
+    /// The typed URL, handed to the workspace to clone (the field empties).
+    fn install(&mut self) -> Option<Apply> {
+        let url = self.plugin_url.text.trim().to_string();
+        (!url.is_empty()).then(|| {
+            self.plugin_url = LineEdit::new("");
+            Apply::InstallPlugin(url)
+        })
+    }
+
+    /// Settings → Plugins: the install row, the last install's outcome, a card per installed plugin.
+    fn plugins_section(
+        &self,
+        w: &gpui::Entity<Workspace>,
+        file: &std::path::Path,
+        s: &Settings,
+        view: &WeakEntity<SettingsView>,
+        ws: &WeakEntity<Workspace>,
+        cx: &gpui::App,
+    ) -> Vec<gpui::AnyElement> {
+        let t = theme::get();
+        let (plugins, status) = {
+            let w = w.read(cx);
+            (w.plugins.clone(), w.plugin_status.clone())
+        };
+        let dir = crate::plugins::dir(file);
+        let mut rows = vec![
+            div()
+                .pb(z(space::SM))
+                .text_size(z(text_size::XS))
+                .text_color(t.text.dim)
+                .child(format!(
+                    "Themes and file icons from the folders in {}, each with a {}. Remove one by deleting its folder.",
+                    tilde(&dir),
+                    crate::plugins::MANIFEST
+                ))
+                .into_any_element(),
+        ];
+        let focused = self.form.field == Field::PluginUrl;
+        let can_install = !self.plugin_url.text.trim().is_empty();
+        let (view_f, ws_f) = (view.clone(), ws.clone());
+        let (view_i, ws_i) = (view.clone(), ws.clone());
+        let (view_r, ws_r) = (view.clone(), ws.clone());
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .child(
+                    div()
+                        .id("plugin-url")
+                        .flex_1()
+                        .max_w(z(420.))
+                        .cursor_text()
+                        .child(ui::text_input(
+                            &self.plugin_url,
+                            focused,
+                            "Git URL, such as https://github.com/you/dirigent-dusk",
+                        ))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            act(&view_f, &ws_f, window, cx, |v, s, p, _| v.focus_field(Field::PluginUrl, s, p))
+                        }),
+                )
+                .child(ui::button("plugin-install", "Install", true, can_install).when(can_install, |d| {
+                    d.on_click(move |_: &ClickEvent, window, cx| {
+                        act(&view_i, &ws_i, window, cx, |v, _, _, _| v.install())
+                    })
+                }))
+                .child(
+                    ui::button("plugin-reload", "Reload", false, true)
+                        .tooltip(tip("Read the plugins folder again (after you edit or add one by hand)"))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            act(&view_r, &ws_r, window, cx, |_, _, _, _| Some(Apply::ReloadPlugins))
+                        }),
+                )
+                .child(ui::button("plugin-folder", "Open folder", false, true).on_click(move |_: &ClickEvent, _, _| {
+                    let _ = std::fs::create_dir_all(&dir);
+                    crate::workspace::open_folder(dir.clone());
+                }))
+                .into_any_element(),
+        );
+        if let Some(status) = status {
+            let (text, color) = match status {
+                Ok(m) => (m, t.text.dim),
+                Err(e) => (e, t.state.error),
+            };
+            rows.push(
+                div().pt(z(space::SM)).text_size(z(text_size::XS)).text_color(color).child(text).into_any_element(),
+            );
+        }
+        if plugins.is_empty() {
+            rows.push(ui::note("No plugins installed.").px_0().into_any_element());
+        }
+        for p in plugins {
+            let on = !s.plugins_disabled.contains(&p.id);
+            let what = [(p.themes.len(), "theme", "themes"), (p.icons.len(), "file icon", "file icons")]
+                .iter()
+                .filter(|(n, ..)| *n > 0)
+                .map(|&(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let (view_t, ws_t, id) = (view.clone(), ws.clone(), p.id.clone());
+            rows.push(
+                div()
+                    .my(z(space::SM))
+                    .p(z(space::LG))
+                    .flex()
+                    .items_start()
+                    .gap(z(space::LG))
+                    .rounded(z(radius::LG))
+                    .border_1()
+                    .border_color(t.border.subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(z(space::XXS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(z(space::SM))
+                                    .child(
+                                        div().text_size(z(text_size::SM)).font_weight(FontWeight::MEDIUM).child(p.name),
+                                    )
+                                    .when(!p.version.is_empty(), |d| {
+                                        d.child(
+                                            div().text_size(z(text_size::XS)).text_color(t.text.dim).child(p.version),
+                                        )
+                                    })
+                                    .child(
+                                        div().text_size(z(text_size::XS)).text_color(t.text.faint).child(p.id.clone()),
+                                    ),
+                            )
+                            .when(!p.description.is_empty(), |d| {
+                                d.child(div().text_size(z(text_size::SM)).text_color(t.text.muted).child(p.description))
+                            })
+                            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(if what.is_empty() {
+                                "Adds nothing yet".to_string()
+                            } else {
+                                what
+                            }))
+                            .children(
+                                p.notes
+                                    .into_iter()
+                                    .map(|n| div().text_size(z(text_size::XS)).text_color(t.state.needs_you).child(n)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(gpui::ElementId::Name(format!("plugin-on-{}", p.id).into()))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(z(space::SM))
+                            .cursor_pointer()
+                            .text_size(z(text_size::SM))
+                            .text_color(if on { t.text.primary } else { t.text.muted })
+                            .child(ui::check_box(on))
+                            .child("Enabled")
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                let id = id.clone();
+                                act(&view_t, &ws_t, window, cx, |_, _, _, _| Some(Apply::TogglePlugin(id)))
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
     /// The reset button: off (faint) when the value already is the default.
     fn reset(id: gpui::ElementId, enabled: bool) -> gpui::Stateful<gpui::Div> {
         let t = theme::get();
