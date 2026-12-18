@@ -27,6 +27,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - Settings → Appearance (#73): an accent color (`#rrggbb`) over the theme's, the interface font and the code font
   (terminals, editor, diffs), any installed font by name. They apply at once; a misspelled font name is refused
   with the installed names that come close.
+- Settings → Appearance → **Modern look** (on by default) switches between the new look below (the floating main
+  card, pill tabs, quieter rules) and the flat, ruled layout with accent-lined tabs and the earlier Dirigent Dark
+  palette. The earlier palette is also a theme of its own, Dirigent Classic.
 - Four more built-in themes in Settings → Appearance: Midnight (deep blue), Forest (green), Plum (violet) and Sand
   (a warm light one). Like the others, every text and mark color passes the contrast checks.
 ### Fixed

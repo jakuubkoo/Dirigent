@@ -1217,10 +1217,10 @@ impl Workspace {
         let m = &self.metrics;
         let chrome = Chrome::of(window);
         // The main card: a 1 px border all round, a gap below it and its bottom padding (see `view.rs`).
-        let (card_w, card_h) = (2., 2. + space::XS + radius::LG);
+        let (card_w, card_h) = if crate::theme::modern() { (2., 2. + space::XS + radius::LG) } else { (0., 0.) };
         let w = vp.width - side - right - z(PADDING + card_w) - chrome.horizontal();
         // Session header above the terminal and the status bar below everything.
-        let bars = z(crate::theme::height::SESSION_HEADER + card_h + crate::theme::height::STATUS_BAR);
+        let bars = z(crate::theme::height::session_header() + card_h + crate::theme::height::STATUS_BAR);
         // Server-side decorations: the Command Center's slim bar sits above the main area.
         let bars = if chrome.csd { bars } else { bars + z(crate::theme::height::TITLE_BAR) };
         let h = vp.height - z(PADDING) - chrome.vertical() - bars;
@@ -3058,11 +3058,16 @@ impl Workspace {
     fn apply_settings(&mut self, new: Settings, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.settings, new.clone());
         // Also after a reload of the theme files (new theme, same name).
-        let (theme, _) = crate::theme::resolve(&new.theme, &self.user_themes);
+        let (theme, _) = crate::theme::resolve(crate::theme::theme_id(&new.theme, new.modern_look), &self.user_themes);
         let theme = crate::theme::with_accent(theme, &new.accent);
         if (&old.ui_font, &old.mono_font) != (&new.ui_font, &new.mono_font) {
             crate::theme::set_fonts(&new.ui_font, &new.mono_font);
             self.metrics_stale = true;
+            self.repaint_all(cx);
+        }
+        if old.modern_look != new.modern_look {
+            crate::theme::set_modern(new.modern_look);
+            self.metrics_stale = true; // the main card's border and padding change the terminal grid
             self.repaint_all(cx);
         }
         if !std::ptr::eq(theme, crate::theme::get()) {

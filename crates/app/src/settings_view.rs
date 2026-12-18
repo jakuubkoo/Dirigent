@@ -75,6 +75,7 @@ enum Key {
     UiFont,
     MonoFont,
     Accent,
+    ModernLook,
 }
 
 enum Ctl {
@@ -259,6 +260,13 @@ const ITEMS: &[Item] = &[
         ctl: Ctl::Toggle,
     },
     Item {
+        key: Key::ModernLook,
+        cat: Cat::Appearance,
+        label: "Modern look",
+        desc: "The main area as a floating card with pill tabs and quieter rules. Off: the flat layout with ruled panels and accent-lined tabs, and the earlier palette with the default theme.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
         key: Key::Accent,
         cat: Cat::Appearance,
         label: "Accent color",
@@ -328,6 +336,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::RightWidth => Val::Num(s.layout.right_width as f64),
         Key::FetchMinutes => Val::Num(s.fetch_minutes as f64),
         Key::CustomTitleBar => Val::Bool(s.custom_title_bar),
+        Key::ModernLook => Val::Bool(s.modern_look),
         Key::UiFont => Val::Text(s.ui_font.clone().into()),
         Key::MonoFont => Val::Text(s.mono_font.clone().into()),
         Key::Accent => Val::Text(s.accent.clone().into()),
@@ -364,6 +373,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::RightWidth, Val::Num(n)) => s.layout.set_width(Dock::Right, n as u32),
         (Key::FetchMinutes, Val::Num(n)) => s.fetch_minutes = n as u32,
         (Key::CustomTitleBar, Val::Bool(b)) => s.custom_title_bar = b,
+        (Key::ModernLook, Val::Bool(b)) => s.modern_look = b,
         (Key::UiFont, Val::Text(t)) => s.ui_font = t.into(),
         (Key::MonoFont, Val::Text(t)) => s.mono_font = t.into(),
         (Key::Accent, Val::Text(t)) => s.accent = t.into(),

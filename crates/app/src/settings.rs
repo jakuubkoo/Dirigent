@@ -153,6 +153,9 @@ pub struct Settings {
     /// `appearance.accent`: `#rrggbb` replacing the theme's accent (buttons, selection, focus, links); empty = the
     /// theme's own.
     pub accent: String,
+    /// `appearance.modern_look`: the floating main card, pill tabs and quieter chrome; off = the flat, ruled layout
+    /// and, with the default theme, its earlier palette.
+    pub modern_look: bool,
     /// Sections and keys this build doesn't know (an older or newer build's): written back as they are.
     pub extra: serde_json::Map<String, Value>,
 }
@@ -215,6 +218,7 @@ impl Default for Settings {
             ui_font: String::new(),
             mono_font: String::new(),
             accent: String::new(),
+            modern_look: true,
             extra: serde_json::Map::new(),
         }
     }
@@ -228,7 +232,7 @@ const KEYS: &[(&str, &[&str])] = &[
     ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
     ("git", &["fetch_minutes", "hosts"]),
-    ("appearance", &["theme", "custom_title_bar", "ui_font", "mono_font", "accent"]),
+    ("appearance", &["theme", "custom_title_bar", "ui_font", "mono_font", "accent", "modern_look"]),
 ];
 
 impl Settings {
@@ -276,6 +280,7 @@ impl Settings {
                     "ui_font": s.ui_font,
                     "mono_font": s.mono_font,
                     "accent": s.accent,
+                    "modern_look": s.modern_look,
                 },
             })
         };
@@ -394,6 +399,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         accent: g.get("appearance", "accent", d.accent.clone(), "a color as #rrggbb, or \"\"", |a: &String| {
             crate::theme::parse_accent(a).is_some()
         }),
+        modern_look: g.get("appearance", "modern_look", d.modern_look, "true or false", |_| true),
         extra: serde_json::Map::new(),
         fetch_minutes: g.get(
             "git",
@@ -729,6 +735,7 @@ mod tests {
             ui_font: "Segoe UI".into(),
             mono_font: "Cascadia Code".into(),
             accent: "#ff8800".into(),
+            modern_look: false,
             extra: serde_json::Map::new(),
         };
         let p = parse(&s.to_json(), &Settings::default());

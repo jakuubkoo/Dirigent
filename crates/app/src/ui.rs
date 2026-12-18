@@ -662,9 +662,15 @@ pub fn overlay_header() -> Div {
         .gap(z(crate::theme::space::MD))
         .h(z(crate::theme::height::HEADER))
         .px(z(crate::theme::space::LG))
-        // No fill: it sits on the main area's rounded card, whose corners would show a square header's.
         .border_b_1()
-        .border_color(t.border.subtle)
+        // Modern: no fill, it sits on the main area's rounded card, whose corners would show a square header's.
+        .map(|d| {
+            if crate::theme::modern() {
+                d.border_color(t.border.subtle)
+            } else {
+                d.bg(t.bg.elevated).border_color(t.border.strong)
+            }
+        })
         .text_size(z(text_size::SM))
 }
 

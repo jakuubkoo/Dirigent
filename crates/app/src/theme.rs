@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use gpui::{Pixels, Rgba, SharedString, px};
 use serde::{Deserialize, Serialize};
@@ -228,8 +228,9 @@ pub struct Theme {
 }
 
 /// Built-in themes: (id, JSON); the first one is the default.
-const BUILTIN: [(&str, &str); 11] = [
+const BUILTIN: [(&str, &str); 12] = [
     ("dirigent-dark", include_str!("../themes/dirigent-dark.json")),
+    ("dirigent-classic", include_str!("../themes/dirigent-classic.json")),
     ("slate", include_str!("../themes/slate.json")),
     ("neutral", include_str!("../themes/neutral.json")),
     ("recessed", include_str!("../themes/recessed.json")),
@@ -432,6 +433,23 @@ pub fn set_zoom(factor: f32) {
     ZOOM.store(factor.to_bits(), Ordering::Relaxed);
 }
 
+/// `appearance.modern_look`: the floating main card, pill tabs and quieter chrome (on) or the flat, ruled layout
+/// (off). Set at startup and by `Workspace::apply_settings`; views read it when they render.
+static MODERN: AtomicBool = AtomicBool::new(true);
+
+pub fn modern() -> bool {
+    MODERN.load(Ordering::Relaxed)
+}
+
+pub fn set_modern(on: bool) {
+    MODERN.store(on, Ordering::Relaxed);
+}
+
+/// The theme `appearance.theme` names, with the classic look's palette in place of the default one.
+pub fn theme_id(theme: &str, modern: bool) -> &str {
+    if !modern && theme == DEFAULT { "dirigent-classic" } else { theme }
+}
+
 /// Every UI size goes through here: `v` px at 100 %, scaled by the UI zoom. A raw `px(..)` outside this file
 /// fails `no_unscaled_sizes_outside_theme` unless its line says `// unscaled: <why>`.
 pub fn z(v: f32) -> Pixels {
@@ -528,6 +546,12 @@ pub mod height {
     /// Above the terminal, inside the main card: one pixel short of `TAB_BAR`, so under the card's top border its
     /// bottom line meets the docks'.
     pub const SESSION_HEADER: f32 = TAB_BAR - 1.;
+
+    /// The session header's height in the live look: `SESSION_HEADER` in the modern card, `HEADER` in the classic
+    /// layout.
+    pub fn session_header() -> f32 {
+        if super::modern() { SESSION_HEADER } else { HEADER }
+    }
 }
 
 #[cfg(test)]

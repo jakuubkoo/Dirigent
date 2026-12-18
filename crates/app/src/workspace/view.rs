@@ -23,6 +23,7 @@ impl Render for Workspace {
         self.schedule_resize(window, cx);
         self.arm_minute_timer(cx);
         let t = theme::get();
+        let modern = theme::modern();
         let chrome = Chrome::of(window);
 
         let main = match (&self.overlay, self.tabs.get(self.active)) {
@@ -161,24 +162,31 @@ impl Render for Workspace {
                     .w_full()
                     .children(left)
                     .child(
-                        // The main area floats as a rounded card on the panels' background (no rules between regions).
-                        // `grid_size` counts its border and padding: keep the two in step.
-                        div().flex_1().min_w_0().h_full().pb(z(space::XS)).bg(self.panel_bg()).child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .rounded(z(radius::LG))
-                                .border_1()
-                                .border_color(t.border.subtle)
-                                .bg(t.bg.base)
-                                // Clear of the rounded bottom corners: views paint square backgrounds.
-                                .pb(z(radius::LG))
-                                .overflow_hidden()
-                                // Diff and preview belong to the session; Settings fills the main area from the top.
-                                .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
-                                .child(div().flex_1().min_h_0().overflow_hidden().child(main)),
-                        ),
+                        // Modern look: the main area floats as a rounded card on the panels' background (no rules
+                        // between regions). `grid_size` counts its border and padding: keep the two in step.
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .when(modern, |d| d.pb(z(space::XS)).bg(self.panel_bg()))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(t.bg.base)
+                                    .when(modern, |d| {
+                                        d.rounded(z(radius::LG))
+                                            .border_1()
+                                            .border_color(t.border.subtle)
+                                            // Clear of the rounded bottom corners: views paint square backgrounds.
+                                            .pb(z(radius::LG))
+                                    })
+                                    .overflow_hidden()
+                                    // Diff and preview belong to the session; Settings fills the main area from the top.
+                                    .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
+                                    .child(div().flex_1().min_h_0().overflow_hidden().child(main)),
+                            ),
                     )
                     .children(right),
             )
@@ -215,12 +223,26 @@ fn divider<D: Clone + 'static>(id: &'static str, drag: D) -> impl IntoElement {
         .cursor_col_resize()
         .bg(t.bg.panel)
         .hover(|s| s.bg(t.bg.hover))
+        .when(!theme::modern(), |d| d.child(div().w(z(1.)).h_full().bg(t.border.subtle)))
         .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost))
 }
 
 /// A header tab as a pill: the shown one filled, the others plain until hovered.
 fn tab_pill(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
     let t = theme::get();
+    if !theme::modern() {
+        // Classic: like VS Code, the shown tab joins the view below, an accent line on top.
+        return d
+            .h_full()
+            .border_t_2()
+            .when(active, |d| d.bg(t.bg.base).border_color(t.accent).text_color(t.text.primary))
+            .when(!active, |d| {
+                d.text_color(t.text.muted)
+                    .border_color(gpui::transparent_black())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg.hover))
+            });
+    }
     d.h(z(height::HEADER - 2. * space::XS))
         .rounded(z(radius::MD))
         .when(active, |d| d.bg(t.bg.selected).text_color(t.text.primary))
@@ -344,6 +366,7 @@ impl Workspace {
             .w_full()
             .h(z(height::TITLE_BAR))
             .bg(t.bg.panel)
+            .when(!theme::modern(), |d| d.border_b_1().border_color(t.border.strong))
             .child(self.brand(cx))
             .child(div().flex_1())
             .when(csd, |d| d.child(window_chrome::window_controls(window)))
@@ -465,7 +488,11 @@ impl Workspace {
                         },
                     )))
             });
-            // Groups are separated by space, not rules; the header carries the project's color.
+            // Modern: groups are separated by space; classic: by a hairline. The header carries the project's color.
+            let modern = theme::modern();
+            if gi > 0 && !modern {
+                items.push(div().h(z(1.)).mx(z(space::MD)).mt(z(space::MD)).bg(t.border.strong).into_any_element());
+            }
             let dot = key.as_ref().map(|r| div().flex_none().size(z(8.)).rounded_full().bg(self.project_color(r)));
             items.push(
                 div()
@@ -476,14 +503,14 @@ impl Workspace {
                     .items_center()
                     .gap(z(space::SM))
                     .h(z(height::GROUP_HEADER))
-                    .mt(z(if gi > 0 { space::XL } else { space::MD }))
+                    .mt(z(if gi > 0 && modern { space::XL } else { space::MD }))
                     .px(z(space::MD))
                     .mx(z(space::SM))
                     .rounded(z(radius::MD))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg.hover))
-                    // A section label: a step smaller and quieter than the sessions under it.
-                    .text_size(z(text_size::SM))
+                    // Modern: a section label, a step smaller and quieter than the sessions under it.
+                    .text_size(z(if modern { text_size::SM } else { text_size::MD }))
                     .child(ui::icon(if collapsed { icon::CHEVRON_RIGHT } else { icon::CHEVRON_DOWN }, 12., t.text.dim))
                     .group(gname.clone())
                     .children(dot)
@@ -493,8 +520,8 @@ impl Workspace {
                             .flex_shrink_0()
                             .max_w(gpui::relative(0.6))
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text.muted)
+                            .font_weight(if modern { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD })
+                            .text_color(if modern { t.text.muted } else { t.text.primary })
                             .child(name),
                     )
                     .when(pinned, |d| d.child(div().flex_none().child(ui::icon(icon::PIN, 10., t.text.dim))))
@@ -725,8 +752,14 @@ impl Workspace {
                 }))
                 .into_any_element()
         };
-        // Only a session waiting on you gets a bar: the active one already has its background.
-        let bar = needs_you.then_some(t.state.needs_you);
+        // A session waiting on you gets a bar; classic also marks the active one with the accent.
+        let bar = if needs_you {
+            Some(t.state.needs_you)
+        } else if active && !theme::modern() {
+            Some(t.accent)
+        } else {
+            None
+        };
         let row = SharedString::from(format!("row-{}", tab.id));
         // Hover: an x left of the state icon (over the "ago" text), on the row's own background. Paint-time only.
         let close = div()
@@ -836,7 +869,7 @@ impl Workspace {
     fn session_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         let Some(tab) = self.tabs.get(self.active) else {
-            return div().h(z(height::SESSION_HEADER)).flex_none();
+            return div().h(z(height::session_header())).flex_none().when(!theme::modern(), |d| d.bg(t.bg.elevated));
         };
         let name: SharedString = self.tab_title(self.active).into();
         let agent = self.agent(self.active);
@@ -886,7 +919,7 @@ impl Workspace {
             .tooltip(tip("New terminal  Ctrl+T"))
             .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.new_terminal(window, cx)));
         ui::overlay_header()
-            .h(z(height::SESSION_HEADER))
+            .h(z(height::session_header()))
             .when(has_files, |d| d.pl(z(0.)).gap(z(0.)))
             .child(session)
             .when(has_files, |d| {
@@ -1081,6 +1114,10 @@ impl Workspace {
                     .items_center()
                     .gap(z(space::XXS))
                     .h_full()
+                    // Classic: the shown panel's icon is underlined with the accent.
+                    .when(!theme::modern(), |d| {
+                        d.border_b_2().border_color(if active { t.accent } else { gpui::transparent_black().into() })
+                    })
                     .child(
                         square_button(SharedString::from(hint), glyph, active)
                             .tooltip(tip(hint))
@@ -1123,7 +1160,13 @@ impl Workspace {
             .h(z(height::TAB_BAR))
             .px(z(space::MD))
             .border_b_1()
-            .border_color(t.border.subtle)
+            .map(|d| {
+                if theme::modern() {
+                    d.border_color(t.border.subtle)
+                } else {
+                    d.bg(t.bg.elevated).border_color(t.border.strong)
+                }
+            })
             .children(tabs)
             .child(div().flex_1())
             .child(
@@ -1175,6 +1218,7 @@ impl Workspace {
             .h(z(height::STATUS_BAR))
             .px(z(space::LG))
             .bg(t.bg.panel)
+            .when(!theme::modern(), |d| d.border_t_1().border_color(t.border.strong))
             .text_size(z(text_size::XS))
             .children(limit("5h", five))
             .children(limit("Week", seven))
