@@ -30,8 +30,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - PDF viewer (#75), page by page: the page fitted to the pane, the same zoom as pictures, PgUp / PgDn or the bar's
   arrows for the other pages. Rendered on the CPU by hayro (pure Rust, no PDFium), one page at a time.
 - Settings → Appearance (#73): an accent color (`#rrggbb`) over the theme's, the interface font and the code font
-  (terminals, editor, diffs), any installed font by name. They apply at once; a misspelled font name is refused
-  with the installed names that come close.
+  (terminals, editor, diffs). A font field lists the installed fonts as you type (#92), each with a sample in its
+  own face; arrows and Enter or a click pick one. The code font lists and accepts only monospaced fonts. They apply
+  at once; a misspelled font name is refused with the installed names that come close.
 - Settings → Appearance → **Modern look** (on by default) switches between the new look below (the floating main
   card, pill tabs, quieter rules) and the flat, ruled layout with accent-lined tabs and the earlier Dirigent Dark
   palette. The earlier palette is also a theme of its own, Dirigent Classic.
