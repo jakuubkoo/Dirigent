@@ -8,6 +8,11 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Split panes (#77), like Windows Terminal: drag a session from the sidebar, or a terminal tab from the session
+  header, onto the terminal and drop it on a side (the side lights up while you drag); every pane splits again the
+  same way. Drag the bars between panes to share the room; a click in a pane gives it the keys (and makes its
+  session the active one); hovering a pane shows whose it is and an x that takes it out of the split. The split
+  button in the session header closes the split; the panes' shells keep running.
 - Session history shows what each session would have cost at API prices (#74), "≈ $0.42" next to its message
   count, with its tokens in the tooltip. Counted from Claude's own transcripts, so no network call; a subscription
   isn't billed per token, so it's an estimate of how heavy a session was.
