@@ -1,26 +1,26 @@
 {
   "name": "Dirigent Dark",
   "bg": {
-    "base": "#1f1f1f",
-    "panel": "#181818",
-    "panel_translucent": "#181818b8",
-    "elevated": "#252526",
-    "hover": "#2a2d2e",
-    "selected": "#37373d",
-    "selected_focus": "#04395e",
-    "input": "#313131",
+    "base": "#18181b",
+    "panel": "#111113",
+    "panel_translucent": "#111113b8",
+    "elevated": "#1f1f23",
+    "hover": "#24242a",
+    "selected": "#2e2e35",
+    "selected_focus": "#0d2c4b",
+    "input": "#1f1f23",
     "scrim": "#00000080"
   },
   "border": {
-    "subtle": "#ffffff12",
-    "strong": "#ffffff24"
+    "subtle": "#ffffff10",
+    "strong": "#ffffff1e"
   },
   "text": {
-    "primary": "#cccccc",
-    "muted": "#bdbdbd",
-    "dim": "#a6a6a6",
-    "faint": "#858585",
-    "on_accent": "#111111"
+    "primary": "#ececf0",
+    "muted": "#b4b4bc",
+    "dim": "#9a9aa5",
+    "faint": "#7c7c87",
+    "on_accent": "#0b0b0d"
   },
   "accent": "#4daafc",
   "state": {
@@ -45,8 +45,8 @@
     "add_word_bg": "#2d5c33",
     "del_word_bg": "#73302f",
     "hunk": "#7a8fb0",
-    "context": "#cccccc",
-    "filler": "#1a1a1a",
+    "context": "#d4d4d8",
+    "filler": "#141416",
     "clean_del": "#f47067",
     "clean_add": "#81d18b",
     "clean_del_bg": "#f4706729",
@@ -66,8 +66,8 @@
     "crit": "#f47067"
   },
   "terminal": {
-    "bg": "#1f1f1f",
-    "fg": "#cccccc",
+    "bg": "#18181b",
+    "fg": "#d4d4d8",
     "cursor": "#aeafad",
     "selection": "#264f78",
     "ansi": [

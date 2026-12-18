@@ -19,6 +19,9 @@ All notable changes to Dirigent are recorded here. The format follows
   The line under the session header meets the panels' tab bars, the terminal text starts in line with the header
   above it, the panel tabs drop their accent underline, the active session row its accent bar (a session waiting on
   you keeps its bar), and the changed-file count sits next to the Changes icon.
+- Dirigent Dark (the default theme) has crisper text and deeper panels: near-white primary text with clearly
+  quieter secondary and dim text, darker side panels around a slightly lighter main card, and the terminal on the
+  card's own colour. Every pair still passes the contrast checks.
 - The diff header shows the file name first and its folder dimmed after it (the folder shortens first), and a chip
   only for staged changes.
 - A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);
