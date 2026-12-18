@@ -1,0 +1,50 @@
+{
+  "id": "dirigent.helpers",
+  "name": "Helpers",
+  "version": "1.0.0",
+  "description": "Everyday git commands, prompts for Claude and the last commit's age in the status bar",
+  "icon": "icon.svg",
+  "screenshots": [
+    "screenshots/command-center.png"
+  ],
+  "commands": [
+    {
+      "title": "Recent commits (graph)",
+      "run": "git log --oneline --graph --decorate -30",
+      "terminal": true
+    },
+    {
+      "title": "Fetch all remotes",
+      "run": "git fetch --all --prune"
+    },
+    {
+      "title": "Open the repository on GitHub",
+      "run": "gh browse"
+    }
+  ],
+  "prompts": [
+    {
+      "title": "Review my changes",
+      "text": "Review my uncommitted changes (git diff HEAD) for bugs, edge cases and missing tests. List what you find by severity and don't edit any files yet."
+    },
+    {
+      "title": "Write tests for my changes",
+      "text": "Write tests for the behaviour my uncommitted changes add or change, in the project's existing test style, and run them."
+    },
+    {
+      "title": "Explain this project",
+      "text": "Give me a short tour of this repository: what it does, its main parts, how they fit together and where to start reading."
+    },
+    {
+      "title": "Commit message",
+      "text": "Write a commit message for the staged changes (git diff --cached): a subject under 72 characters and a short body on why."
+    }
+  ],
+  "status": [
+    {
+      "title": "Last commit",
+      "run": "git log -1 --format=%cr",
+      "every": 60
+    }
+  ]
+}

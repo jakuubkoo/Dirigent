@@ -1142,6 +1142,7 @@ name = "dirigent"
 version = "0.6.0"
 dependencies = [
  "async-channel",
+ "base64",
  "embed-resource",
  "git",
  "gpui",
@@ -1157,6 +1158,7 @@ dependencies = [
  "serde",
  "serde_json",
  "session",
+ "sha2",
  "syntax",
  "wayland-backend",
  "wayland-client",

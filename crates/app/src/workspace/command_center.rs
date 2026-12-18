@@ -11,6 +11,7 @@ use gpui::{
     UniformListScrollHandle, canvas, div, uniform_list,
 };
 
+use super::plugin_run::Ask;
 use super::*;
 use crate::quick_open::{self, Mode};
 use crate::theme::{self, MONO_FONT, height, radius, space, text_size, z};
@@ -37,7 +38,20 @@ pub(super) struct Cc {
     scroll: UniformListScrollHandle,
     /// Newest filter run; older results are dropped.
     run: u64,
-    commands: Vec<(&'static str, &'static str, Box<dyn gpui::Action>)>,
+    commands: Vec<CcCommand>,
+}
+
+/// A command row: its shortcut (may be empty), label and what Enter does.
+struct CcCommand {
+    keys: &'static str,
+    label: SharedString,
+    what: CcWhat,
+}
+
+enum CcWhat {
+    Action(Box<dyn gpui::Action>),
+    /// A plugin's command or prompt: the plugin's folder, what.
+    Plugin(PathBuf, super::plugin_run::Ask),
 }
 
 enum Row {
@@ -71,12 +85,31 @@ impl Workspace {
             sel: 0,
             scroll: UniformListScrollHandle::new(),
             run: 0,
-            commands: crate::keys::commands(),
+            commands: self.cc_commands(),
         };
         self.modal = Some(Modal::CommandCenter(Box::new(cc)));
         window.focus(&self.focus, cx);
         self.cc_load(cx);
         self.cc_changed(cx);
+    }
+
+    /// The built-in commands, then the enabled plugins' commands and prompts ("<plugin>: <title>").
+    fn cc_commands(&self) -> Vec<CcCommand> {
+        let mut all: Vec<CcCommand> = crate::keys::commands()
+            .into_iter()
+            .map(|(keys, label, action)| CcCommand { keys, label: label.into(), what: CcWhat::Action(action) })
+            .collect();
+        for p in self.plugins.iter().filter(|p| !self.settings.plugins_disabled.contains(&p.id)) {
+            for (i, c) in p.commands.iter().enumerate() {
+                let label = format!("{}: {}", p.name, c.title).into();
+                all.push(CcCommand { keys: "", label, what: CcWhat::Plugin(p.dir.clone(), Ask::Command(i)) });
+            }
+            for (i, pr) in p.prompts.iter().enumerate() {
+                let label = format!("{}: {} (prompt)", p.name, pr.title).into();
+                all.push(CcCommand { keys: "", label, what: CcWhat::Plugin(p.dir.clone(), Ask::Prompt(i)) });
+            }
+        }
+        all
     }
 
     /// (Re)loads the file list off-thread; rows refresh when it arrives.
@@ -138,8 +171,8 @@ impl Workspace {
                     .commands
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, (_, label, _))| {
-                        crate::projects::fuzzy(rest, label).map(|m| (m.score, Row::Command(i, m.chars)))
+                    .filter_map(|(i, c)| {
+                        crate::projects::fuzzy(rest, &c.label).map(|m| (m.score, Row::Command(i, m.chars)))
                     })
                     .collect();
                 if !rest.is_empty() {
@@ -198,6 +231,11 @@ impl Workspace {
         }
     }
 
+    /// The screenshot harness's Enter.
+    pub(super) fn cc_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cc_run(None, false, window, cx);
+    }
+
     /// Enter (or a click on row `ix`): open the file (Ctrl: its diff), run the command, show the search results,
     /// or go to the line.
     fn cc_run(&mut self, ix: Option<usize>, ctrl: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -228,10 +266,10 @@ impl Workspace {
                     }
                 }
             }
-            (Mode::Commands, Some(Row::Command(i, _))) => {
-                let action = cc.commands[*i].2.boxed_clone();
-                window.dispatch_action(action, cx);
-            }
+            (Mode::Commands, Some(Row::Command(i, _))) => match &cc.commands[*i].what {
+                CcWhat::Action(a) => window.dispatch_action(a.boxed_clone(), cx),
+                CcWhat::Plugin(dir, ask) => self.plugin_ask(dir.clone(), *ask, window, cx),
+            },
             (Mode::Content, _) => {
                 if !rest.is_empty() {
                     self.reveal_panel_tab(Panel::Search, cx);
@@ -464,14 +502,17 @@ fn cc_row(cc: &Cc, i: usize, cx: &mut Context<Workspace>) -> AnyElement {
                 .into_any_element()
         }
         Row::Command(c, hl) => {
-            let (keys, label, _) = &cc.commands[*c];
-            // `fuzzy` gives char indices: the labels are ASCII.
+            let CcCommand { keys, label, .. } = &cc.commands[*c];
+            // `fuzzy` gives char indices, `ranges` takes byte offsets (a plugin's label may not be ASCII).
+            let hl: Vec<usize> =
+                label.char_indices().enumerate().filter(|(i, _)| hl.contains(i)).map(|(_, (b, _))| b).collect();
+            let hl = &hl;
             row.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(StyledText::new(SharedString::from(*label)).with_highlights(ranges(label, hl, 0, style))),
+                    .child(StyledText::new(label.clone()).with_highlights(ranges(label, hl, 0, style))),
             )
             .child(
                 div()

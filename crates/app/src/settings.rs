@@ -143,6 +143,8 @@ pub struct Settings {
     pub hosts: Vec<git::remote::HostRule>,
     /// `plugins.disabled`: ids of installed plugins switched off in Settings → Plugins.
     pub plugins_disabled: Vec<String>,
+    /// `plugins.trusted`: plugin id → the fingerprint of its files when you trusted it to run its commands.
+    pub plugins_trusted: std::collections::BTreeMap<String, String>,
     /// `appearance.theme`: a built-in theme id or a file name (without `.json`) in `themes/` next to settings.json.
     pub theme: String,
     /// `appearance.custom_title_bar`: Dirigent's own bar replaces the system title bar (the window buttons move into
@@ -216,6 +218,7 @@ impl Default for Settings {
             fetch_minutes: 0,
             hosts: Vec::new(),
             plugins_disabled: Vec::new(),
+            plugins_trusted: Default::default(),
             theme: crate::theme::DEFAULT.into(),
             custom_title_bar: cfg!(windows),
             ui_font: String::new(),
@@ -229,7 +232,7 @@ impl Default for Settings {
 
 /// Every key: (section, key). Anything else in the file gets an "unknown" note.
 const KEYS: &[(&str, &[&str])] = &[
-    ("plugins", &["disabled"]),
+    ("plugins", &["disabled", "trusted"]),
     ("general", &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates"]),
     ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal"]),
     ("notifications", &["needs_you", "done", "sound"]),
@@ -245,7 +248,7 @@ impl Settings {
     pub fn to_json(&self) -> String {
         let all = |s: &Settings| {
             json!({
-                "plugins": { "disabled": s.plugins_disabled },
+                "plugins": { "disabled": s.plugins_disabled, "trusted": s.plugins_trusted },
                 "general": {
                     "trust_auto_accept": s.trust_auto_accept,
                     "name_with_claude": s.name_with_claude,
@@ -396,6 +399,8 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         },
         hosts: parse_hosts(&v["git"]["hosts"], g.notes),
         plugins_disabled: g.get("plugins", "disabled", d.plugins_disabled.clone(), "a list of plugin ids", |_| true),
+        plugins_trusted: g
+            .get("plugins", "trusted", d.plugins_trusted.clone(), "plugin ids and fingerprints", |_| true),
         // Whether the theme exists is checked when it's applied (user themes are files).
         theme: g.get("appearance", "theme", d.theme.clone(), "a theme name", |t: &String| !t.trim().is_empty()),
         custom_title_bar: g.get("appearance", "custom_title_bar", d.custom_title_bar, "true or false", |_| true),
@@ -720,6 +725,7 @@ mod tests {
             check_updates: false,
             ui_zoom: 130,
             plugins_disabled: vec!["acme.dusk".into()],
+            plugins_trusted: [("acme.run".to_string(), "0123".to_string())].into(),
             font_size: 15.,
             scrollback: 500,
             shell: Shell::GitBash,

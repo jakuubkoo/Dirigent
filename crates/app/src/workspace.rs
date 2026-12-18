@@ -282,6 +282,8 @@ enum Then {
     Update(crate::update::Version),
     /// A review session for this repo (Changes panel → Review…).
     Review(PathBuf, crate::review::Scope),
+    /// Trust a plugin, then run what was asked of it.
+    TrustPlugin(plugin_run::TrustPlugin),
 }
 
 /// What was about to replace or close the open editor when it asked about its unsaved edits.
@@ -549,6 +551,10 @@ pub struct Workspace {
     theme_files: Vec<crate::theme::User>,
     /// Installed plugins (`plugins/` next to settings.json), switched on or off by `settings.plugins_disabled`.
     pub(crate) plugins: Vec<crate::plugins::Plugin>,
+    /// Plugins already told their hooks don't run (untrusted): once each.
+    plugin_warned: HashSet<String>,
+    /// The plugins' status bar items.
+    plugin_bar: Vec<plugin_run::BarItem>,
     /// The last plugin install's outcome, for Settings → Plugins.
     pub(crate) plugin_status: Option<Result<String, String>>,
     /// The website's plugin catalog: None until Settings → Plugins first asks (then while it loads).
@@ -720,6 +726,8 @@ impl Workspace {
             theme_files: loaded.themes.iter().filter(|u| !u.id.contains('/')).cloned().collect(),
             user_themes: loaded.themes,
             plugins: loaded.plugins,
+            plugin_warned: Default::default(),
+            plugin_bar: Vec::new(),
             plugin_status: None,
             plugin_catalog: None,
             catalog_loading: false,
@@ -1061,14 +1069,47 @@ impl Workspace {
         }
 
         if let Ok(spec) = std::env::var("DIRIGENT_PERF_CC") {
-            // Screenshot / perf harness: `<ms>:<input>` opens the Command Center with that input typed.
+            // Screenshot / perf harness: `<ms>:<input>` opens the Command Center with that input typed; a trailing
+            // `!` then presses Enter.
             let (ms, input) = spec.split_once(':').unwrap_or((&spec, ""));
             let (ms, input) = (ms.parse().unwrap_or(1000), input.to_string());
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let enter = input.ends_with('!');
                 let _ = this.update_in(cx, |w, window, cx| {
                     crate::perf::event("cc open");
-                    w.open_cc(&input, window, cx);
+                    w.open_cc(input.trim_end_matches('!'), window, cx);
+                });
+                if enter {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let _ = this.update_in(cx, |w, window, cx| w.cc_enter(window, cx));
+                }
+            })
+            .detach();
+        }
+
+        // The plugins' status bar items: due ones run (most ticks do nothing).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |w, cx| w.plugin_bar_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if let Ok(spec) = std::env::var("DIRIGENT_PERF_EVENT") {
+            // Screenshot / test harness: `<ms>:<event>` fires a plugin hook event in the active session.
+            let (ms, on) = spec.split_once(':').unwrap_or(("1000", &spec));
+            let ms = ms.parse().unwrap_or(1000);
+            let on = crate::plugins::EVENTS.into_iter().find(|e| *e == on);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update(cx, |w, cx| {
+                    if let Some(on) = on {
+                        w.plugin_event(w.active, on, Some("harness".into()), cx);
+                    }
                 });
             })
             .detach();
@@ -1783,6 +1824,7 @@ impl Workspace {
         self.tabs[i].remember = true;
         self.activate(i, window, cx);
         self.mark_dirty(cx);
+        self.plugin_event(i, "session_new", None, cx);
         if let Some(id) = &opts.resume {
             // Set after `activate`: a restored-looking tab would get the resume banner instead of the command.
             self.tabs[i].claude_session = Some(id.clone());
@@ -2296,15 +2338,19 @@ impl Workspace {
             })
             .detach();
         }
-        self.notify_changes(cx);
+        for (i, on, note) in self.notify_changes(cx) {
+            self.plugin_event(i, on, note, cx);
+        }
         self.push_comments(cx); // Send follows the agent's state
         cx.notify();
     }
 
     /// One desktop notification per agent state change into "needs you"/"done", unless it's the session you're
     /// looking at (see `notify::should_notify`).
-    fn notify_changes(&mut self, cx: &gpui::App) {
-        let Some(hub) = &self.agents else { return };
+    /// Returns the tabs whose state changed into "needs you"/"done" (plugins' hooks), with Claude's note.
+    fn notify_changes(&mut self, cx: &gpui::App) -> Vec<(usize, &'static str, Option<String>)> {
+        let mut events = Vec::new();
+        let Some(hub) = &self.agents else { return events };
         // Titles only for the tabs with a new notice (this runs on every hook).
         let titles: Vec<Option<String>> = {
             let board = hub.board.lock().unwrap();
@@ -2318,6 +2364,11 @@ impl Workspace {
                 continue;
             }
             tab.notified_seq = a.notice_seq;
+            match a.state {
+                agent::State::NeedsYou => events.push((i, "claude_needs_you", a.note.clone())),
+                agent::State::Done => events.push((i, "claude_done", a.note.clone())),
+                _ => {}
+            }
             if !notify::should_notify(a.state, self.window_active, i == self.active, self.settings.notifications) {
                 continue;
             }
@@ -2339,6 +2390,7 @@ impl Workspace {
                 cx,
             );
         }
+        events
     }
 
     /// An agent's changed files (or how they look in git) changed: sidebar, panel, tree.
@@ -2918,6 +2970,7 @@ mod command_center;
 mod git_write;
 mod history_ui;
 mod perf_editor;
+mod plugin_run;
 mod projects_ui;
 pub(crate) use projects_ui::open_folder;
 mod setup;
@@ -3472,8 +3525,9 @@ impl Workspace {
             return;
         }
         self.catalog_loading = true;
+        let cache = crate::plugins::catalog_cache(&crate::plugins::dir(&self.settings_path));
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async { crate::plugins::fetch_catalog() }).await;
+            let result = cx.background_executor().spawn(async move { crate::plugins::fetch_catalog(&cache) }).await;
             let _ = this.update(cx, |w, cx| {
                 w.catalog_loading = false;
                 w.plugin_catalog = Some(result);

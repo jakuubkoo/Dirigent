@@ -409,6 +409,16 @@ impl TerminalView {
         self.type_bytes(&mouse::paste(text, bracketed), cx);
     }
 
+    /// `text` pasted only when the program asked for bracketed paste (Claude's prompt): false otherwise, as in a
+    /// bare shell a line break would run what came before it.
+    pub(crate) fn paste_bracketed(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.session.is_exited() || !self.session.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
+            return false;
+        }
+        self.type_bytes(&mouse::paste(text, true), cx);
+        true
+    }
+
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         select::select_all(&mut self.session.term.lock());
         cx.notify();

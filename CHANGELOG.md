@@ -79,9 +79,13 @@ All notable changes to Dirigent are recorded here. The format follows
 - Small motion: dialogs fade in and settle into place, menus, Quick Open, tooltips and status-bar messages fade in,
   and switches slide. Each is a single short animation (110–150 ms) that stops by itself, so an idle window stays
   idle; the system's reduce-motion setting turns them off.
-- Plugins: Settings → Plugins installs one from a git URL or lists the folders in `plugins/` next to settings.json.
-  A plugin adds themes and file icons (SVGs by extension or file name), and each can be switched off. The format is
-  in [docs/plugins.md](docs/plugins.md).
+- Plugins (#89): Settings → Plugins installs one from a git URL or lists the folders in `plugins/` next to
+  settings.json. A plugin adds themes, file icons, commands (any command line or script, in the Command Center),
+  prompts typed into Claude, hooks run when a session starts or Claude finishes or asks you something, and status
+  bar items. Commands run where the session's shell runs (inside WSL for a WSL session). A plugin runs nothing until
+  you trust it: a dialog lists what it runs, and any change to its files asks again. Each card shows the plugin's
+  icon, screenshots, its themes drawn small and its file icons. The format is in [docs/plugins.md](docs/plugins.md);
+  `plugins/helpers` is an example.
 - File Icons (Atom), a plugin in `plugins/file-icons`: the file icons and colours of Atom's file-icons package for
   about 3,500 file names and extensions.
 - A plugin catalog on the website (Plugins page) and in Settings → Plugins → Available: Install or Update with one
