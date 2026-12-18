@@ -6,6 +6,12 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Split terminal (#77): the split button in the session header opens a new shell beside the session's terminal,
+  each half the width with its own size, so Claude and a dev server or tests show at once. The button again (or the
+  shell's exit, or its tab's x) closes it.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

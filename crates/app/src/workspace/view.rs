@@ -34,6 +34,18 @@ impl Render for Workspace {
             (Some(Overlay::Settings(v)), _) => {
                 v.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
+            (None, Some(Tab { view: Some(view), split: Some(id), terms, .. })) => {
+                let pane = |v: &Entity<TerminalView>| {
+                    div().flex_1().min_w_0().h_full().child(v.clone().cached(StyleRefinement::default().size_full()))
+                };
+                div()
+                    .size_full()
+                    .flex()
+                    .child(pane(view))
+                    .child(div().flex_none().w(gpui::px(1.)).h_full().bg(t.border.strong)) // unscaled: a hairline
+                    .children(terms.iter().find(|v| v.entity_id() == *id).map(pane))
+                    .into_any_element()
+            }
             (None, Some(Tab { view: Some(view), .. })) => {
                 view.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
@@ -875,13 +887,22 @@ impl Workspace {
             .flex_none()
             .tooltip(tip("New terminal  Ctrl+T"))
             .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.new_terminal(window, cx)));
+        let split = icon_button("split-terminal", icon::SPLIT, tab.split.is_some())
+            .occlude()
+            .flex_none()
+            .tooltip(tip(if tab.split.is_some() {
+                "Close the split (ends its shell)"
+            } else {
+                "Split: a new terminal beside this one"
+            }))
+            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.toggle_split(window, cx)));
         ui::overlay_header()
             .when(has_files, |d| d.pl(z(0.)).gap(z(0.)))
             .child(session)
             .when(has_files, |d| {
                 d.child(div().id("file-tabs").flex().h_full().min_w_0().overflow_x_scroll().children(files))
             })
-            .child(div().flex_none().px(z(space::XS)).child(plus))
+            .child(div().flex_none().flex().pl(z(space::XS)).child(plus).child(split))
             .children(state.map(|(label, color)| {
                 div()
                     .ml_auto()

@@ -131,6 +131,8 @@ struct Tab {
     /// Refreshes the tab's repo when it has no watches (inside WSL): the shell's prompt reports call it.
     #[cfg_attr(not(windows), allow(dead_code))]
     touch: Arc<std::sync::Mutex<Option<git::Toucher>>>,
+    /// The extra shell (one of `terms`) shown beside the session's own, each half the width (#77).
+    split: Option<gpui::EntityId>,
 }
 
 /// Project defaults dialog: start claude, its flags, the setup command for new worktrees, where worktrees go.
@@ -1217,14 +1219,55 @@ impl Workspace {
         self.pending = None;
         self._resize_task = None;
         let mut n = 0;
+        let halves: Vec<gpui::EntityId> =
+            self.tabs.iter().filter_map(|t| Some([t.view.as_ref()?.entity_id(), t.split?])).flatten().collect();
+        let half = self.half(size);
         for view in self.terminals() {
-            n += view.update(cx, |v, _| v.resize_to(size)) as u64;
+            let s = if halves.contains(&view.entity_id()) { half } else { size };
+            n += view.update(cx, |v, _| v.resize_to(s)) as u64;
         }
         crate::perf::pty_resizes(n);
         self.sync_diff_mode(cx);
         if let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
             view.update(cx, |_, cx| cx.notify());
         }
+    }
+
+    /// One pane of a split: half of the main area's width less the second pane's padding and the divider.
+    fn half(&self, size: Size) -> Size {
+        let cw = f32::from(self.metrics.cell_width).max(1.);
+        let w = size.cols as f32 * cw - f32::from(z(PADDING)) - 1.;
+        Size { cols: ((w / 2. / cw).floor() as u16).max(2), ..size }
+    }
+
+    /// Tab `i`'s own terminal, and the shell split beside it, on screen or not (output wakes the UI only when on).
+    fn set_tab_visible(&self, i: usize, visible: bool, cx: &gpui::App) {
+        let Some(tab) = self.tabs.get(i) else { return };
+        let split = tab.split.and_then(|id| tab.terms.iter().find(|v| v.entity_id() == id));
+        for v in tab.view.iter().chain(split) {
+            v.read(cx).session.set_visible(visible);
+        }
+    }
+
+    /// The header's split button: a new shell beside the session's own terminal, or (split already) back to one.
+    pub(super) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let i = self.active;
+        let Some(tab) = self.tabs.get_mut(i) else { return };
+        if let Some(id) = tab.split.take() {
+            self.close_term(id, window, cx);
+        } else {
+            let Some(view) = self.spawn_term(i, cx) else { return };
+            self.tabs[i].terms.push(view.clone());
+            self.tabs[i].split = Some(view.entity_id());
+            if self.overlay.is_some() {
+                self.close_overlay(window, cx);
+            }
+            view.read(cx).session.set_visible(true);
+            window.focus(&view.focus_handle(cx), cx);
+            self.mark_dirty(cx);
+        }
+        self.apply_size(self.applied, cx);
+        cx.notify();
     }
 
     /// Live layout, deferred PTY resize: immediately after a divider drag ends, 100 ms after the last
@@ -1287,6 +1330,7 @@ impl Workspace {
             _wsl_server: wsl.as_deref().map(git::wsl::Hold::new),
             wsl,
             touch: Default::default(),
+            split: None,
         });
         self.tabs.len() - 1
     }
@@ -1415,9 +1459,7 @@ impl Workspace {
         }
         self.drop_overlay();
         self.tree_rows = None;
-        if let Some(old) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
-            old.read(cx).session.set_visible(false);
-        }
+        self.set_tab_visible(self.active, false, cx);
         let view = self.ensure_spawned(idx, window, cx);
         // Showing a session reveals its group.
         let group = match &self.tabs[idx].repo {
@@ -1427,8 +1469,8 @@ impl Workspace {
         if self.collapsed.remove(&group) {
             self.mark_dirty(cx);
         }
+        self.set_tab_visible(idx, true, cx);
         let new = &self.tabs[idx];
-        view.read(cx).session.set_visible(true);
         if let Some(hub) = &self.agents {
             hub.board.lock().unwrap().mark_seen(new.id as u32);
         }
@@ -2279,6 +2321,10 @@ impl Workspace {
             return;
         };
         tab.terms.retain(|v| v.entity_id() != view_id);
+        if tab.split == Some(view_id) {
+            tab.split = None;
+            self.apply_size(self.applied, cx); // the session's own terminal takes the whole width again
+        }
         if matches!(&self.overlay, Some(Overlay::Terminal(v, _)) if v.entity_id() == view_id) {
             self.close_overlay(window, cx);
         }
@@ -3364,10 +3410,8 @@ impl Workspace {
         if self.unsaved(Leave::Show(overlay.clone()), window, cx) {
             return;
         }
-        if self.overlay.is_none()
-            && let Some(term) = self.tabs.get(self.active).and_then(|t| t.view.as_ref())
-        {
-            term.read(cx).session.set_visible(false); // not on screen: wakes only for the unread flip
+        if self.overlay.is_none() {
+            self.set_tab_visible(self.active, false, cx); // not on screen: wakes only for the unread flip
         }
         let before = match &self.overlay {
             Some(Overlay::File(f)) => Some(f.entity_id()),
@@ -3422,8 +3466,8 @@ impl Workspace {
         if self.unsaved(Leave::CloseOverlay, window, cx) || !self.drop_overlay() {
             return;
         }
+        self.set_tab_visible(self.active, true, cx);
         if let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.clone()) {
-            view.read(cx).session.set_visible(true);
             view.update(cx, |_, cx| cx.notify());
             if self.modal.is_none() {
                 window.focus(&view.read(cx).focus_handle(cx), cx);
