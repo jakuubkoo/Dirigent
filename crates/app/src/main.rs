@@ -19,6 +19,7 @@ mod keys;
 mod layout;
 mod line_edit;
 mod lsp;
+mod markdown;
 mod notify;
 mod perf;
 mod persist;
@@ -32,6 +33,7 @@ mod settings;
 mod settings_view;
 #[cfg(windows)]
 mod shell;
+mod table;
 mod terminal_element;
 mod terminal_view;
 mod text_area;

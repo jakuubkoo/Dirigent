@@ -1295,6 +1295,23 @@ fn side_line(l: &Layout, split: bool, ix: usize) -> Option<&DLine> {
 pub const MIN_SPLIT_COLS: u16 = 120;
 
 /// The diff of one file, over the terminal area. Esc closes it.
+/// An image's HEAD and working-tree versions (None where there is none).
+pub type Versions = (Option<Arc<gpui::Image>>, Option<Arc<gpui::Image>>);
+/// An image file's HEAD and working-tree versions (None where it has none, or it can't be read). Blocking.
+pub fn image_versions(repo: &git::Repo, f: &git::FileChange) -> Versions {
+    use crate::files_panel::{MAX_IMAGE_BYTES, image_format};
+    let max = MAX_IMAGE_BYTES as usize;
+    let old = f.orig.as_deref().unwrap_or(&f.path);
+    let image = |path: &str, bytes: Vec<u8>| {
+        let format = image_format(Path::new(path)).or_else(|| image_format(Path::new(&f.path)))?;
+        Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+    };
+    let before = (!matches!(f.kind, 'A' | '?')).then(|| git::head_blob(repo, old, max)).flatten();
+    let after =
+        (f.kind != 'D').then(|| std::fs::read(repo.root.join(&f.path)).ok()).flatten().filter(|b| b.len() <= max);
+    (before.and_then(|b| image(old, b)), after.and_then(|b| image(&f.path, b)))
+}
+
 pub struct DiffView {
     pub root: PathBuf,
     pub file: FileChange,
@@ -1327,6 +1344,10 @@ pub struct DiffView {
     comment_style: crate::settings::CommentStyle,
     /// The diff rows a comment row follows, ascending (this render's list), for scroll positions.
     extra_after: Arc<Vec<usize>>,
+    /// An image's two versions (HEAD, working tree; None where it doesn't exist), shown instead of a text diff, and
+    /// their panes' sizes for fitting.
+    images: Option<Versions>,
+    panes: [std::rc::Rc<std::cell::Cell<gpui::Size<gpui::Pixels>>>; 2],
 }
 
 /// A comment being written, drawn as a field under its line.
@@ -1384,7 +1405,93 @@ impl DiffView {
             draft: None,
             comment_style: Default::default(),
             extra_after: Default::default(),
+            images: None,
+            panes: Default::default(),
         }
+    }
+
+    /// An image file: its HEAD and working-tree versions, shown side by side.
+    pub fn set_images(
+        &mut self,
+        before: Option<Arc<gpui::Image>>,
+        after: Option<Arc<gpui::Image>>,
+        file: FileChange,
+        cx: &mut Context<Self>,
+    ) {
+        let id = |i: &Option<Arc<gpui::Image>>| i.as_ref().map(|i| i.id());
+        let same = self.images.as_ref().is_some_and(|(b, a)| id(b) == id(&before) && id(a) == id(&after));
+        if !same {
+            // Free the replaced pictures' decoded frames (gpui keeps them until asked).
+            if let Some((b, a)) = self.images.take() {
+                for old in [b, a].into_iter().flatten() {
+                    old.remove_asset(cx);
+                }
+            }
+            self.images = Some((before, after));
+        }
+        self.file = file;
+        cx.notify();
+    }
+
+    /// The two versions of an image, each fitted into half the width, with its label, pixel size and file size.
+    fn images_body(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let Some((before, after)) = self.images.clone() else { return div().into_any_element() };
+        let owner = cx.entity_id();
+        let side = |ix: usize,
+                    label: &'static str,
+                    image: Option<Arc<gpui::Image>>,
+                    missing: &'static str,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            let (area, info) = match image {
+                Some(image) => {
+                    let bytes = image.bytes().len();
+                    let id = if ix == 0 { "image-before" } else { "image-after" };
+                    let p = crate::files_panel::picture(id, image, false, &self.panes[ix], None, owner, window, cx);
+                    let size = p.natural.map(|(w, h)| format!("{w} × {h} · ")).unwrap_or_default();
+                    (p.area.into_any_element(), format!("{size}{}", crate::files_panel::fmt_bytes(bytes)))
+                }
+                None => (
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(t.bg.panel)
+                        .child(ui::note(missing))
+                        .into_any_element(),
+                    String::new(),
+                ),
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(z(space::MD))
+                        .px(z(space::LG))
+                        .py(z(space::XS))
+                        .text_size(z(text_size::XS))
+                        .child(div().text_color(t.text.primary).child(label))
+                        .child(div().text_color(t.text.dim).child(info)),
+                )
+                .child(area)
+        };
+        let added = matches!(self.file.kind, 'A' | '?');
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(side(0, "HEAD", before, if added { "New file" } else { "Not in HEAD" }, window, cx))
+            .child(div().flex_none().w(z(1.)).h_full().bg(t.border.subtle))
+            .child(side(1, "Working tree", after, "Deleted", window, cx))
+            .into_any_element()
     }
 
     pub fn set_comments(
@@ -1994,7 +2101,7 @@ fn split_row(l: &Layout, r: SplitRow, g: Geom, style: SplitStyle) -> gpui::Div {
 }
 
 impl Render for DiffView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::event("diff view render");
         let t = theme::get();
         let f = &self.file;
@@ -2015,6 +2122,7 @@ impl Render for DiffView {
             .child(div().flex_1())
             .child(self.header_actions());
         let body = match (self.shown(), self.failed) {
+            _ if self.images.is_some() => self.images_body(window, cx),
             (_, true) => ui::note("Couldn't read the diff").text_color(t.state.error).into_any_element(),
             (None, _) => ui::note("Loading…").into_any_element(),
             (Some(l), _) if l.lines.is_empty() => {

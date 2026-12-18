@@ -290,6 +290,14 @@ pub fn head_text(repo: &Repo, path: &str, max: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// A file's bytes at HEAD (the old side of an image diff). None: unborn HEAD, not in HEAD, or over `max` bytes.
+/// Blocking: run off the UI thread.
+pub fn head_blob(repo: &Repo, path: &str, max: usize) -> Option<Vec<u8>> {
+    let mut c = git(&repo.root);
+    c.args(["cat-file", "blob"]).arg(format!("HEAD:{path}"));
+    output(c).ok().filter(|b| b.len() <= max)
+}
+
 /// The empty tree's id (differs between SHA-1 and SHA-256 repos): the base to diff an unborn HEAD against.
 fn empty_tree(repo: &Repo) -> std::io::Result<String> {
     let mut c = git(&repo.root);

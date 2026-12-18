@@ -32,7 +32,8 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
   changes, the agent's files or the whole branch.
 - **Files:** a file tree and an editor in the file preview (syntax colors, Ctrl+S saves; a file an agent changes
   reloads, or asks when you have unsaved edits), with completion (Godot's language server for `.gd` files, words
-  from the file elsewhere) and search in files.
+  from the file elsewhere) and search in files. Pictures, PDFs, Markdown and CSV open as previews: zoomable images
+  (and image diffs side by side), PDF pages, rendered Markdown and CSV tables (their text, and an SVG's, a click away).
 - **Layout:** two docks around the terminal; Sessions, Files, Changes and Search go in either one (drag a tab to the
   other dock, or right click it). Settings → Layout sets docks and widths, and resets them.
 - **Settings:** a searchable page (Ctrl+,) over `settings.json`; hand edits of the file apply live.
