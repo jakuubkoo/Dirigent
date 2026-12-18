@@ -27,6 +27,8 @@ All notable changes to Dirigent are recorded here. The format follows
 - Settings → Appearance (#73): an accent color (`#rrggbb`) over the theme's, the interface font and the code font
   (terminals, editor, diffs), any installed font by name. They apply at once; a misspelled font name is refused
   with the installed names that come close.
+- Four more built-in themes in Settings → Appearance: Midnight (deep blue), Forest (green), Plum (violet) and Sand
+  (a warm light one). Like the others, every text and mark color passes the contrast checks.
 
 ## [0.6.0] - 2026-12-17
 

@@ -228,14 +228,18 @@ pub struct Theme {
 }
 
 /// Built-in themes: (id, JSON); the first one is the default.
-const BUILTIN: [(&str, &str); 7] = [
+const BUILTIN: [(&str, &str); 11] = [
     ("dirigent-dark", include_str!("../themes/dirigent-dark.json")),
     ("slate", include_str!("../themes/slate.json")),
     ("neutral", include_str!("../themes/neutral.json")),
     ("recessed", include_str!("../themes/recessed.json")),
     ("ember", include_str!("../themes/ember.json")),
+    ("midnight", include_str!("../themes/midnight.json")),
+    ("forest", include_str!("../themes/forest.json")),
+    ("plum", include_str!("../themes/plum.json")),
     ("contrast", include_str!("../themes/contrast.json")),
     ("paper", include_str!("../themes/paper.json")),
+    ("sand", include_str!("../themes/sand.json")),
 ];
 
 pub const DEFAULT: &str = BUILTIN[0].0;
@@ -703,7 +707,7 @@ mod tests {
 
     #[test]
     fn resolve_unknown_falls_back() {
-        assert!(std::ptr::eq(resolve("paper", &[]).0, builtins()[6].1));
+        assert!(std::ptr::eq(resolve("paper", &[]).0, builtins().iter().find(|(i, _)| *i == "paper").unwrap().1));
         let (t, note) = resolve("nope", &[]);
         assert!(std::ptr::eq(t, default_theme()));
         assert!(note.unwrap().contains("no theme \"nope\""));
