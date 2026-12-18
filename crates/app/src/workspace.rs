@@ -583,6 +583,8 @@ pub struct Workspace {
     seed_projects: bool,
     /// An open dropdown (sidebar group header).
     menu: Option<Menu>,
+    /// The Claude usage popover over the status bar's limits is open.
+    usage_open: bool,
     /// A file `dirigent <file>` asked for in a new tab: shown once that tab's repo is resolved (tab id, file).
     pending_open: Option<(usize, PathBuf)>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -749,6 +751,7 @@ impl Workspace {
             },
             seed_projects: saved.projects.is_none(),
             menu: None,
+            usage_open: false,
             pending_open: None,
             _subscriptions: Vec::new(),
             state_path,
@@ -1110,6 +1113,25 @@ impl Workspace {
                     if let Some(on) = on {
                         w.plugin_event(w.active, on, Some("harness".into()), cx);
                     }
+                });
+            })
+            .detach();
+        }
+
+        if let Ok(spec) = std::env::var("DIRIGENT_PERF_USAGE") {
+            // Screenshot harness: `<ms>:<file>` applies a statusLine input (JSON file) to the active session, as the
+            // hook would, and opens the usage popover.
+            let (ms, file) = spec.split_once(':').unwrap_or(("1000", &spec));
+            let (ms, file) = (ms.parse().unwrap_or(1000), file.to_string());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update(cx, |w, cx| {
+                    let kind = std::fs::read_to_string(&file).ok().and_then(|j| hook::parse("status", &j));
+                    if let (Some(kind), Some(h), Some(t)) = (kind, &w.agents, w.tabs.get(w.active)) {
+                        h.board.lock().unwrap().apply(hook::Msg { tab: t.id as u32, kind, seq: None });
+                    }
+                    w.usage_open = true;
+                    cx.notify();
                 });
             })
             .detach();
@@ -2140,6 +2162,11 @@ impl Workspace {
 
     fn modal_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if self.usage_open && ks.key == "escape" {
+            self.usage_open = false;
+            cx.stop_propagation();
+            return cx.notify();
+        }
         if self.menu.is_some() {
             self.menu_key(&ks.key, window, cx);
             cx.stop_propagation(); // a dropdown is open: keys go nowhere else

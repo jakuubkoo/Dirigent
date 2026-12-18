@@ -52,7 +52,7 @@ pub struct Scan {
 }
 
 /// Tokens Claude's replies used, and what they'd cost at API prices (`price`). An estimate: a subscription doesn't
-/// bill per token, and subagents in their own files (`<id>/subagents/`) aren't read.
+/// bill per token.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Usage {
     /// Input, cache writes, cache reads and output, summed.
@@ -363,6 +363,21 @@ fn entry(path: &Path, root: &Path, worktrees: &Path, cache: &Cache) -> Option<En
         return None;
     }
     let modified = meta.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    // Subagents write their own transcripts (`<id>/subagents/agent-*.jsonl`); their message ids never repeat in the
+    // parent's (checked on real sessions), so their usage adds up.
+    let mut usage = s.usage;
+    let subagents = std::fs::read_dir(path.with_extension("").join("subagents"));
+    for f in subagents.into_iter().flatten().flatten() {
+        let p = f.path();
+        if p.extension().is_some_and(|e| e == "jsonl")
+            && let Ok(m) = f.metadata()
+            && let Some(sub) = cache.get(&p, &m)
+        {
+            usage.tokens += sub.usage.tokens;
+            usage.usd += sub.usage.usd;
+            usage.unpriced |= sub.usage.unpriced;
+        }
+    }
     Some(Entry {
         id: path.file_stem()?.to_str()?.to_string(),
         cwd_exists: cwd.is_dir(),
@@ -372,7 +387,7 @@ fn entry(path: &Path, root: &Path, worktrees: &Path, cache: &Cache) -> Option<En
         prompt,
         messages: s.prompts + s.replies,
         modified,
-        usage: s.usage,
+        usage,
     })
 }
 
@@ -555,7 +570,9 @@ mod tests {
         put("/r/app", "not-a-session", line("/r/app", "skipped"));
         let sub = projects.join(encode(Path::new("/r/app"))).join(id(1)).join("subagents");
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join(format!("{}.jsonl", id(7))), line("/r/app", "subagent")).unwrap();
+        // A subagent's reply: its tokens count toward the session that started it.
+        let reply = r#"{"type":"assistant","isSidechain":true,"message":{"id":"msg_s1","model":"claude-sonnet-5-5","usage":{"input_tokens":1000,"output_tokens":10}}}"#;
+        std::fs::write(sub.join(format!("agent-{}.jsonl", id(7))), line("/r/app", "subagent") + reply + "\n").unwrap();
         let before =
             std::fs::read(projects.join(encode(Path::new("/r/app"))).join(format!("{}.jsonl", id(1)))).unwrap();
 
@@ -565,6 +582,7 @@ mod tests {
         prompts.sort();
         assert_eq!(prompts, ["in a subdir", "in a worktree", "in the root"]);
         assert!(got.iter().all(|e| e.messages == 1 && e.branch.as_deref() == Some("main") && !e.cwd_exists));
+        assert_eq!(got.iter().find(|e| e.id == id(1)).map(|e| e.usage.tokens), Some(1010));
 
         // Cached: same answer without rereading; a changed file is read again.
         assert_eq!(list(&projects, Path::new("/r/app"), Path::new("/r/app-worktrees"), &cache), got);

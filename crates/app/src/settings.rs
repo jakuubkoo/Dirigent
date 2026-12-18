@@ -123,6 +123,8 @@ pub struct Settings {
     /// `general.check_updates`: once a day, ask github.com for the newest release; a newer one shows in the status
     /// bar (`update.rs`). Dirigent's only request of its own to the internet.
     pub check_updates: bool,
+    /// `general.limits_remaining`: the status bar's Claude limits show what's left instead of what's used.
+    pub limits_remaining: bool,
     /// The whole UI in percent (Ctrl+= / Ctrl+- / Ctrl+0); multiplies every size, the terminal font included.
     pub ui_zoom: u32,
     pub font_size: f32,
@@ -204,6 +206,7 @@ impl Default for Settings {
             name_with_claude: true,
             plus_opens: PlusOpens::Dialog,
             check_updates: true,
+            limits_remaining: false,
             ui_zoom: 100,
             font_size: crate::theme::TERMINAL_FONT_SIZE,
             scrollback: 10_000,
@@ -233,7 +236,10 @@ impl Default for Settings {
 /// Every key: (section, key). Anything else in the file gets an "unknown" note.
 const KEYS: &[(&str, &[&str])] = &[
     ("plugins", &["disabled", "trusted"]),
-    ("general", &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates"]),
+    (
+        "general",
+        &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates", "limits_remaining"],
+    ),
     ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal"]),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine", "comments"]),
@@ -255,6 +261,7 @@ impl Settings {
                     "plus_opens": s.plus_opens,
                     "ui_zoom": s.ui_zoom,
                     "check_updates": s.check_updates,
+                    "limits_remaining": s.limits_remaining,
                 },
                 "terminal": {
                     "font_size": s.font_size,
@@ -347,6 +354,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         trust_auto_accept: g.get("general", "trust_auto_accept", d.trust_auto_accept, "true or false", |_| true),
         name_with_claude: g.get("general", "name_with_claude", d.name_with_claude, "true or false", |_| true),
         check_updates: g.get("general", "check_updates", d.check_updates, "true or false", |_| true),
+        limits_remaining: g.get("general", "limits_remaining", d.limits_remaining, "true or false", |_| true),
         plus_opens: g.get(
             "general",
             "plus_opens",
@@ -723,6 +731,7 @@ mod tests {
             name_with_claude: false,
             plus_opens: PlusOpens::Claude,
             check_updates: false,
+            limits_remaining: true,
             ui_zoom: 130,
             plugins_disabled: vec!["acme.dusk".into()],
             plugins_trusted: [("acme.run".to_string(), "0123".to_string())].into(),
