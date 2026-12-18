@@ -1725,7 +1725,7 @@ pub(crate) fn segment(
         .px(z(space::SM))
         .rounded(z(radius::SM))
         .text_size(z(text_size::XS))
-        .when(on, |d| d.bg(t.bg.elevated).shadow_sm().text_color(t.text.primary))
+        .when(on, |d| d.bg(t.bg.selected).shadow_sm().text_color(t.text.primary))
         .when(!on && enabled, |d| d.text_color(t.text.muted).cursor_pointer().hover(|s| s.bg(t.bg.hover)))
         .when(!enabled, |d| d.text_color(t.text.faint).cursor_not_allowed())
         .child(label.into())
