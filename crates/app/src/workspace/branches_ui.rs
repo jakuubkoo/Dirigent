@@ -179,8 +179,10 @@ impl Workspace {
 
     pub(super) fn branches_view(&self, b: &Branches, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme::get();
-        let h = (window.viewport_size().height - z(200.)).min(z(440.)).max(z(200.));
         let dirty = self.repos.status(&b.root).map_or(0, |s| s.files.len() + s.more);
+        // Search, gaps, the key hints and (with uncommitted changes) their own line.
+        let chrome = 2. * space::LG + 36. + 2. * space::MD + 16. + if dirty > 0 { 16. + space::XS } else { 0. };
+        let h = super::projects_ui::palette_height(window, chrome, b.rows.len());
         let search = div()
             .flex()
             .items_center()
@@ -211,12 +213,19 @@ impl Workspace {
             Some(Ok(_)) if n == 0 => Some("No branch matches.".into()),
             _ => None,
         };
-        let hint = if dirty > 0 {
+        // What happens to your work is the one thing to know here: its own line, not the tail of the key hints.
+        let carried = (dirty > 0).then(|| {
             let s = if dirty == 1 { " comes" } else { "s come" };
-            format!("↑↓ select · Enter switch · Ctrl+Enter create · {dirty} uncommitted change{s} along")
-        } else {
-            "↑↓ select · Enter switch · Ctrl+Enter create · Esc".into()
-        };
+            div()
+                .flex()
+                .items_center()
+                .gap(z(space::XS))
+                .text_size(z(text_size::XS))
+                .text_color(t.text.muted)
+                .child(ui::icon(icon::CHANGES, 12., t.git.modified))
+                .child(format!("{dirty} uncommitted change{s} along to the branch you switch to"))
+        });
+        let hint = "↑↓ select · Enter switch · Ctrl+Enter create · Esc";
         div()
             .w(z(560.))
             .h(h)
@@ -234,7 +243,14 @@ impl Workspace {
             .child(div().flex_1().min_h_0().flex().flex_col().child(list).children(
                 note.map(|s| div().p(z(space::LG)).text_size(z(text_size::SM)).text_color(t.text.dim).child(s)),
             ))
-            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(hint))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(z(space::XS))
+                    .children(carried)
+                    .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(hint)),
+            )
             .into_any_element()
     }
 }
@@ -247,12 +263,12 @@ fn branch_row(b: &Branches, i: usize, cx: &mut Context<Workspace>) -> AnyElement
         .flex()
         .items_center()
         .gap(z(space::MD))
-        .h(z(30.))
+        .h(z(super::projects_ui::ROW_H))
         .px(z(space::MD))
         .rounded(z(radius::MD))
         .cursor_pointer()
         .text_size(z(text_size::SM))
-        .when(i == b.sel, |d| d.bg(t.bg.selected_focus))
+        .when(i == b.sel, |d| d.bg(t.bg.selected))
         .on_mouse_move(cx.listener(move |w, _: &MouseMoveEvent, _, cx| {
             if let Some(Modal::Branches(b)) = &mut w.modal
                 && b.sel != i

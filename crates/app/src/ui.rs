@@ -591,6 +591,15 @@ pub fn check_box(on: bool) -> Div {
         .when(on, |d| d.bg(t.accent).child(icon(icon::CHECK, 9., t.text.on_accent)))
 }
 
+/// Where a button was painted, for a dropdown that hangs below it: put the probe in the button (which must be
+/// `relative`) and read the cell in its click handler. Both come from the same frame.
+pub type Painted = Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>;
+pub fn bounds_probe() -> (Painted, impl IntoElement) {
+    let cell: Painted = Rc::default();
+    let set = cell.clone();
+    (cell, gpui::canvas(move |b, _, _| set.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+}
+
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();
     move |_, cx| cx.new(|_| Tip(text.clone())).into()

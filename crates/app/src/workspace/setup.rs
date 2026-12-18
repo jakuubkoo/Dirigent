@@ -985,7 +985,7 @@ impl Workspace {
                         .cursor_pointer()
                         .font_family(MONO_FONT)
                         .text_size(z(text_size::SM))
-                        .when(i == s.prefix, |d| d.bg(t.bg.selected_focus))
+                        .when(i == s.prefix, |d| d.bg(t.bg.selected))
                         .hover(|d| d.bg(t.bg.hover))
                         .child(prefix_label(i))
                         .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
@@ -1062,7 +1062,7 @@ impl Workspace {
                         .cursor_pointer()
                         .font_family(MONO_FONT)
                         .text_size(z(text_size::XS))
-                        .when(sel, |d| d.bg(t.bg.selected_focus))
+                        .when(sel, |d| d.bg(t.bg.selected))
                         .hover(|d| d.bg(t.bg.hover))
                         .child(ui::icon(icon::BRANCH, 11., t.text.dim))
                         .child(b.clone())
@@ -1360,7 +1360,7 @@ impl Workspace {
                         .px(z(space::MD))
                         .py(z(space::SM))
                         .rounded(z(radius::MD))
-                        .when(i == l.sel, |d| d.bg(t.bg.selected_focus))
+                        .when(i == l.sel, |d| d.bg(t.bg.selected))
                         .child(ui::icon(icon::BRANCH, 13., if w.main { t.accent } else { t.text.dim }))
                         .child(
                             div()

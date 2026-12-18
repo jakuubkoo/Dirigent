@@ -26,6 +26,14 @@ All notable changes to Dirigent are recorded here. The format follows
   and groups set apart by space instead of a rule.
 - The changes list is calmer: the open file is an inset rounded highlight (like the session rows) instead of a
   bar from edge to edge, an empty stage checkbox shows only on hover, and list rows are 2 px taller (24 px).
+- The Changes panel: its dropdowns (⋯, Review, Commit ▾, the diff's view menu) hang below their button, right
+  edges aligned, instead of at the pointer over the buttons; menu items are one line each (a tick marks the current
+  choice, shortcuts sit on the right, explanations moved to tooltips, an item that can't run is greyed out). Review
+  is an icon button, so the branch name gets the room. The commit message uses the UI font and the ✦ button sits
+  next to Amend instead of over the text.
+- The branch switcher is as tall as its list, opens where the new session picker does, and says on its own line
+  that uncommitted changes come along. The keyboard highlight in the picker, branch switcher, history and setup
+  lists is the neutral selection instead of dark blue.
 - The diff header shows the file name first and its folder dimmed after it (the folder shortens first), and a chip
   only for staged changes.
 - A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);

@@ -994,11 +994,12 @@ impl Workspace {
                     let at = gpui::point(window.viewport_size().width - z(280.), z(110.));
                     match what.as_str() {
                         "branches" => w.open_branches(window, cx),
-                        "more" => w.open_git_menu(root, GitMenu::More, at, cx),
+                        "more" => w.open_git_menu(root, GitMenu::More, at, None, cx),
                         "commit" => w.open_git_menu(
                             root,
                             GitMenu::Commit,
                             gpui::point(at.x, window.viewport_size().height - z(140.)),
+                            None,
                             cx,
                         ),
                         s if s.starts_with("switch:") => {
@@ -1009,6 +1010,7 @@ impl Workspace {
                             root,
                             GitMenu::DiffView,
                             gpui::point(window.viewport_size().width - z(620.), z(90.)),
+                            None,
                             cx,
                         ),
                         _ => {}

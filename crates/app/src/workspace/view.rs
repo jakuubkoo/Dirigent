@@ -1487,7 +1487,10 @@ impl Workspace {
             Some(Modal::Setup(s)) => Some(scrim().child(self.setup_view(s, window, cx)).into_any_element()),
             Some(Modal::CloseWorktree(c)) => Some(scrim().child(self.close_wt_view(c, cx)).into_any_element()),
             Some(Modal::Worktrees(l)) => Some(scrim().child(self.worktrees_view(l, cx)).into_any_element()),
-            Some(Modal::Branches(b)) => Some(scrim().child(self.branches_view(b, window, cx)).into_any_element()),
+            // Top-anchored like the picker: the palettes sit in one place.
+            Some(Modal::Branches(b)) => {
+                Some(scrim().items_start().pt(z(96.)).child(self.branches_view(b, window, cx)).into_any_element())
+            }
             Some(Modal::History(h)) => Some(scrim().child(self.history_view(h, window, cx)).into_any_element()),
             _ => None,
         }

@@ -394,6 +394,7 @@ fn bar_button(id: &'static str, strong: bool) -> gpui::Stateful<gpui::Div> {
     let t = theme::get();
     div()
         .id(id)
+        .relative()
         .flex_none()
         .flex()
         .items_center()
@@ -455,7 +456,10 @@ impl GitPanel {
             root.to_path_buf(),
             root.to_path_buf(),
         );
+        let ((sync_at, sync_probe), (review_at, review_probe), (more_at, more_probe)) =
+            (ui::bounds_probe(), ui::bounds_probe(), ui::bounds_probe());
         let sync = bar_button("git-sync", strong && enabled)
+            .child(sync_probe)
             .when(!enabled, |d| d.text_color(t.text.faint).cursor_not_allowed())
             .when(label == "Diverged" || gone, |d| d.text_color(t.state.needs_you))
             .child(label)
@@ -465,7 +469,9 @@ impl GitPanel {
                 let at = ev.position();
                 if gone {
                     // Nothing is pushed by itself: the choices are in the ⋯ menu.
-                    let _ = ws.update(cx, |w, cx| w.open_git_menu(r.clone(), crate::workspace::GitMenu::More, at, cx));
+                    let below = sync_at.get();
+                    let _ = ws
+                        .update(cx, |w, cx| w.open_git_menu(r.clone(), crate::workspace::GitMenu::More, at, below, cx));
                 } else if enabled {
                     let _ = ws.update(cx, |w, cx| w.run_git(r.clone(), Job::Sync, cx));
                 }
@@ -501,28 +507,33 @@ impl GitPanel {
                 )
             })
             .child(
+                // Icon only: the branch name and the sync button get the room in a narrow dock.
                 bar_button("git-review", false)
-                    .child(ui::icon(icon::SHOW, 13., t.text.muted))
-                    .child("Review…")
+                    .px(z(space::XS))
+                    .child(review_probe)
+                    .child(ui::icon(icon::SHOW, 14., t.text.muted))
                     .tooltip(tip(
-                        "A new session in which Claude reviews the staged changes, this agent's files or the whole \
-                         branch (read-only)",
+                        "Review…: a new session in which Claude reviews the staged changes, this agent's files or \
+                         the whole branch (read-only)",
                     ))
                     .on_click(move |ev: &ClickEvent, _, cx| {
-                        let at = ev.position();
-                        let _ = ws5
-                            .update(cx, |w, cx| w.open_git_menu(r4.clone(), crate::workspace::GitMenu::Review, at, cx));
+                        let (at, below) = (ev.position(), review_at.get());
+                        let _ = ws5.update(cx, |w, cx| {
+                            w.open_git_menu(r4.clone(), crate::workspace::GitMenu::Review, at, below, cx)
+                        });
                     }),
             )
             .child(
                 bar_button("git-more", false)
                     .px(z(space::XS))
+                    .child(more_probe)
                     .child(ui::icon(icon::MORE, 14., t.text.muted))
                     .tooltip(tip("Fetch, pull, push, PR status, forget the agent's files"))
                     .on_click(move |ev: &ClickEvent, _, cx| {
-                        let at = ev.position();
-                        let _ = ws3
-                            .update(cx, |w, cx| w.open_git_menu(r2.clone(), crate::workspace::GitMenu::More, at, cx));
+                        let (at, below) = (ev.position(), more_at.get());
+                        let _ = ws3.update(cx, |w, cx| {
+                            w.open_git_menu(r2.clone(), crate::workspace::GitMenu::More, at, below, cx)
+                        });
                     }),
             )
     }
@@ -1628,18 +1639,21 @@ impl DiffView {
                         }),
                 )
             })
-            .child(
+            .child({
+                let (view_at, probe) = ui::bounds_probe();
                 small("diff-view")
+                    .relative()
+                    .child(probe)
                     .child(view.join(" · "))
                     .child(ui::icon(icon::CHEVRON_DOWN, 11., t.text.dim))
                     .tooltip(tip("Unified / split (Ctrl+Shift+D), split style, structural / word"))
                     .on_click(move |ev: &ClickEvent, _, cx| {
-                        let at = ev.position();
+                        let (at, below) = (ev.position(), view_at.get());
                         let _ = ws3.update(cx, |w, cx| {
-                            w.open_git_menu(r3.clone(), crate::workspace::GitMenu::DiffView, at, cx)
+                            w.open_git_menu(r3.clone(), crate::workspace::GitMenu::DiffView, at, below, cx)
                         });
-                    }),
-            )
+                    })
+            })
             .child(
                 small("diff-close")
                     .px(z(space::XS))
