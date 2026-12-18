@@ -30,7 +30,8 @@ jobs:
             echo "Labelled no-changelog: skipped."
             exit 0
           fi
-          files=$(gh pr diff "$PR" --repo "$REPO" --name-only) || exit 1 # never pass on an API error
+          # The files API, paged: `gh pr diff` refuses a PR of more than 300 files.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename') || exit 1 # never pass on an API error
           if ! grep -q '^crates/' <<<"$files"; then
             echo "Nothing under crates/ changed."
           elif grep -qx 'CHANGELOG.md' <<<"$files"; then

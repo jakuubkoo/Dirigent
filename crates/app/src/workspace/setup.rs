@@ -381,7 +381,7 @@ impl Workspace {
     fn setup_prompt_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::Setup(s)) = &mut self.modal else { return };
         let ks = &ev.keystroke;
-        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let ctrl = crate::keys::ctrl(ks);
         let paste = ctrl && ks.key == "v";
         let result = if paste {
             match cx.read_from_clipboard().and_then(|c| c.text()) {

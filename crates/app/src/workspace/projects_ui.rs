@@ -704,22 +704,7 @@ impl Workspace {
             "resume" => self.resume_one(i, window, cx),
             "read" => self.mark_read(i, cx),
             "copy" => cx.write_to_clipboard(gpui::ClipboardItem::new_string(dir.display().to_string())),
-            "open" => {
-                // Waited on its own thread: no zombie, and a slow file manager never holds the UI.
-                std::thread::spawn(move || {
-                    // Explorer exits with 1 even when it opened the folder.
-                    let opener = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
-                    let status = git::cmd(opener)
-                        .arg(&dir)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
-                    if !status.as_ref().is_ok_and(|s| s.success() || cfg!(windows)) {
-                        eprintln!("open folder {}: {status:?}", dir.display());
-                    }
-                });
-            }
+            "open" => open_folder(dir),
             "forget" => {
                 self.tracker.clear(self.tabs[i].id as u32);
                 self.sync_panel(cx);
@@ -1166,6 +1151,24 @@ fn picker_row(p: &Picker, i: usize, now: i64, cx: &mut Context<Workspace>) -> An
             )
             .into_any_element(),
     }
+}
+
+/// Opens `dir` in the system's file manager. Waited on its own thread: no zombie, and a slow file manager never
+/// holds the UI.
+pub(crate) fn open_folder(dir: PathBuf) {
+    std::thread::spawn(move || {
+        // Explorer exits with 1 even when it opened the folder.
+        let opener = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
+        let status = git::cmd(opener)
+            .arg(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !status.as_ref().is_ok_and(|s| s.success() || cfg!(windows)) {
+            eprintln!("open folder {}: {status:?}", dir.display());
+        }
+    });
 }
 
 #[cfg(test)]

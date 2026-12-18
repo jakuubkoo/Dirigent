@@ -282,6 +282,8 @@ enum Then {
     Update(crate::update::Version),
     /// A review session for this repo (Changes panel → Review…).
     Review(PathBuf, crate::review::Scope),
+    /// Trust a plugin, then run what was asked of it.
+    TrustPlugin(plugin_run::TrustPlugin),
 }
 
 /// What was about to replace or close the open editor when it asked about its unsaved edits.
@@ -545,6 +547,19 @@ pub struct Workspace {
     pub(crate) settings_notes: Vec<String>,
     /// `<settings dir>/themes/*.json`, read at startup and with every settings.json reload.
     pub(crate) user_themes: Vec<crate::theme::User>,
+    /// `themes/`'s files alone (`user_themes` adds the enabled plugins' themes).
+    theme_files: Vec<crate::theme::User>,
+    /// Installed plugins (`plugins/` next to settings.json), switched on or off by `settings.plugins_disabled`.
+    pub(crate) plugins: Vec<crate::plugins::Plugin>,
+    /// Plugins already told their hooks don't run (untrusted): once each.
+    plugin_warned: HashSet<String>,
+    /// The plugins' status bar items.
+    plugin_bar: Vec<plugin_run::BarItem>,
+    /// The last plugin install's outcome, for Settings → Plugins.
+    pub(crate) plugin_status: Option<Result<String, String>>,
+    /// The website's plugin catalog: None until Settings → Plugins first asks (then while it loads).
+    pub(crate) plugin_catalog: Option<Result<Vec<crate::plugins::Entry>, String>>,
+    catalog_loading: bool,
     /// The file isn't valid JSON: the next UI change keeps it as `.bad-<time>` before writing.
     settings_broken: bool,
     pub(crate) settings_path: PathBuf,
@@ -708,7 +723,14 @@ impl Workspace {
             pr_poll: None,
             settings: loaded.parsed.settings,
             settings_notes: loaded.parsed.notes,
+            theme_files: loaded.themes.iter().filter(|u| !u.id.contains('/')).cloned().collect(),
             user_themes: loaded.themes,
+            plugins: loaded.plugins,
+            plugin_warned: Default::default(),
+            plugin_bar: Vec::new(),
+            plugin_status: None,
+            plugin_catalog: None,
+            catalog_loading: false,
             settings_broken: loaded.parsed.broken,
             settings_path,
             settings_text: loaded.text,
@@ -1047,14 +1069,47 @@ impl Workspace {
         }
 
         if let Ok(spec) = std::env::var("DIRIGENT_PERF_CC") {
-            // Screenshot / perf harness: `<ms>:<input>` opens the Command Center with that input typed.
+            // Screenshot / perf harness: `<ms>:<input>` opens the Command Center with that input typed; a trailing
+            // `!` then presses Enter.
             let (ms, input) = spec.split_once(':').unwrap_or((&spec, ""));
             let (ms, input) = (ms.parse().unwrap_or(1000), input.to_string());
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let enter = input.ends_with('!');
                 let _ = this.update_in(cx, |w, window, cx| {
                     crate::perf::event("cc open");
-                    w.open_cc(&input, window, cx);
+                    w.open_cc(input.trim_end_matches('!'), window, cx);
+                });
+                if enter {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let _ = this.update_in(cx, |w, window, cx| w.cc_enter(window, cx));
+                }
+            })
+            .detach();
+        }
+
+        // The plugins' status bar items: due ones run (most ticks do nothing).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |w, cx| w.plugin_bar_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if let Ok(spec) = std::env::var("DIRIGENT_PERF_EVENT") {
+            // Screenshot / test harness: `<ms>:<event>` fires a plugin hook event in the active session.
+            let (ms, on) = spec.split_once(':').unwrap_or(("1000", &spec));
+            let ms = ms.parse().unwrap_or(1000);
+            let on = crate::plugins::EVENTS.into_iter().find(|e| *e == on);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update(cx, |w, cx| {
+                    if let Some(on) = on {
+                        w.plugin_event(w.active, on, Some("harness".into()), cx);
+                    }
                 });
             })
             .detach();
@@ -1769,6 +1824,7 @@ impl Workspace {
         self.tabs[i].remember = true;
         self.activate(i, window, cx);
         self.mark_dirty(cx);
+        self.plugin_event(i, "session_new", None, cx);
         if let Some(id) = &opts.resume {
             // Set after `activate`: a restored-looking tab would get the resume banner instead of the command.
             self.tabs[i].claude_session = Some(id.clone());
@@ -2282,15 +2338,19 @@ impl Workspace {
             })
             .detach();
         }
-        self.notify_changes(cx);
+        for (i, on, note) in self.notify_changes(cx) {
+            self.plugin_event(i, on, note, cx);
+        }
         self.push_comments(cx); // Send follows the agent's state
         cx.notify();
     }
 
     /// One desktop notification per agent state change into "needs you"/"done", unless it's the session you're
     /// looking at (see `notify::should_notify`).
-    fn notify_changes(&mut self, cx: &gpui::App) {
-        let Some(hub) = &self.agents else { return };
+    /// Returns the tabs whose state changed into "needs you"/"done" (plugins' hooks), with Claude's note.
+    fn notify_changes(&mut self, cx: &gpui::App) -> Vec<(usize, &'static str, Option<String>)> {
+        let mut events = Vec::new();
+        let Some(hub) = &self.agents else { return events };
         // Titles only for the tabs with a new notice (this runs on every hook).
         let titles: Vec<Option<String>> = {
             let board = hub.board.lock().unwrap();
@@ -2304,6 +2364,11 @@ impl Workspace {
                 continue;
             }
             tab.notified_seq = a.notice_seq;
+            match a.state {
+                agent::State::NeedsYou => events.push((i, "claude_needs_you", a.note.clone())),
+                agent::State::Done => events.push((i, "claude_done", a.note.clone())),
+                _ => {}
+            }
             if !notify::should_notify(a.state, self.window_active, i == self.active, self.settings.notifications) {
                 continue;
             }
@@ -2325,6 +2390,7 @@ impl Workspace {
                 cx,
             );
         }
+        events
     }
 
     /// An agent's changed files (or how they look in git) changed: sidebar, panel, tree.
@@ -2904,7 +2970,9 @@ mod command_center;
 mod git_write;
 mod history_ui;
 mod perf_editor;
+mod plugin_run;
 mod projects_ui;
+pub(crate) use projects_ui::open_folder;
 mod setup;
 mod view;
 
@@ -3353,6 +3421,10 @@ impl Workspace {
     /// Makes `new` the live settings, touching only what changed.
     fn apply_settings(&mut self, new: Settings, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.settings, new.clone());
+        if old.plugins_disabled != new.plugins_disabled {
+            self.sync_plugins();
+            self.repaint_all(cx); // file icons
+        }
         // Also after a reload of the theme files (new theme, same name).
         let (theme, _) = crate::theme::resolve(crate::theme::theme_id(&new.theme, new.modern_look), &self.user_themes);
         let theme = crate::theme::with_accent(theme, &new.accent);
@@ -3425,6 +3497,80 @@ impl Workspace {
         crate::theme::notes(&self.user_themes, &self.settings.theme)
     }
 
+    /// `user_themes` and the file icons from `theme_files`, `plugins` and `settings.plugins_disabled`.
+    fn sync_plugins(&mut self) {
+        let off = &self.settings.plugins_disabled;
+        self.user_themes = crate::plugins::themes(&self.theme_files, &self.plugins, off);
+        crate::plugins::set_icons(&self.plugins, off);
+    }
+
+    /// Clones a plugin into `plugins/` and loads it, off the UI thread.
+    pub(crate) fn install_plugin(&mut self, url: String, cx: &mut Context<Self>) {
+        let dir = crate::plugins::dir(&self.settings_path);
+        self.plugin_status = Some(Ok(format!("Installing {url}…")));
+        self.sync_settings_view(cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::plugins::install(&dir, &url) }).await;
+            let _ = this.update(cx, |w, cx| {
+                w.plugin_status = Some(result.map(|name| format!("Installed plugins/{name}")));
+                w.reload_plugins(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads the website's catalog (once at a time), off the UI thread.
+    pub(crate) fn fetch_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.catalog_loading {
+            return;
+        }
+        self.catalog_loading = true;
+        let cache = crate::plugins::catalog_cache(&crate::plugins::dir(&self.settings_path));
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::plugins::fetch_catalog(&cache) }).await;
+            let _ = this.update(cx, |w, cx| {
+                w.catalog_loading = false;
+                w.plugin_catalog = Some(result);
+                w.sync_settings_view(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Installs (or updates) a catalog plugin, off the UI thread.
+    pub(crate) fn install_from_catalog(&mut self, e: crate::plugins::Entry, cx: &mut Context<Self>) {
+        let dir = crate::plugins::dir(&self.settings_path);
+        self.plugin_status = Some(Ok(format!("Installing {}…", e.name)));
+        self.sync_settings_view(cx);
+        cx.spawn(async move |this, cx| {
+            let name = e.name.clone();
+            let result = cx.background_executor().spawn(async move { crate::plugins::install_entry(&dir, &e) }).await;
+            let _ = this.update(cx, |w, cx| {
+                w.plugin_status = Some(result.map(|_| format!("Installed {name}")));
+                w.reload_plugins(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Reads `plugins/` again (after an install, or Settings → Plugins' Reload), off the UI thread.
+    pub(crate) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
+        let dir = crate::plugins::dir(&self.settings_path);
+        cx.spawn(async move |this, cx| {
+            let plugins = cx.background_executor().spawn(async move { crate::plugins::load(&dir) }).await;
+            let _ = this.update(cx, |w, cx| w.set_plugins(plugins, cx));
+        })
+        .detach();
+    }
+
+    fn set_plugins(&mut self, plugins: Vec<crate::plugins::Plugin>, cx: &mut Context<Self>) {
+        self.plugins = plugins;
+        self.sync_plugins();
+        self.apply_settings(self.settings.clone(), cx); // the theme may come from a plugin
+        self.repaint_all(cx);
+        self.sync_settings_view(cx);
+    }
+
     /// Writes settings.json shortly after a change (the latest values; one write at a time), off the UI thread.
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         // What we write is the whole truth now: the old file's problems are gone with it.
@@ -3471,11 +3617,12 @@ impl Workspace {
         self._settings_task = Some(cx.spawn_in(window, async move |this, cx| {
             while pings.recv().await.is_ok() {
                 let p = path.clone();
-                let (text, themes) = cx
+                let (text, (themes, plugins)) = cx
                     .background_executor()
                     .spawn(async move {
                         let themes = crate::theme::load_user(&settings::themes_dir(&p));
-                        (std::fs::read_to_string(p), themes)
+                        let plugins = crate::plugins::load(&crate::plugins::dir(&p));
+                        (std::fs::read_to_string(p), (themes, plugins))
                     })
                     .await;
                 let applied = this.update(cx, |w, cx| {
@@ -3496,7 +3643,11 @@ impl Workspace {
                     };
                     crate::perf::event("settings reloaded");
                     w.settings_text = text;
-                    w.user_themes = themes;
+                    w.theme_files = themes;
+                    w.plugins = plugins;
+                    w.user_themes =
+                        crate::plugins::themes(&w.theme_files, &w.plugins, &parsed.settings.plugins_disabled);
+                    crate::plugins::set_icons(&w.plugins, &parsed.settings.plugins_disabled);
                     w.settings_notes = parsed.notes;
                     w.settings_notes.extend(crate::theme::notes(&w.user_themes, &parsed.settings.theme));
                     w.settings_broken = parsed.broken;

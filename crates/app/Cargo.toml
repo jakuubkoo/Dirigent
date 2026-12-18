@@ -13,6 +13,10 @@ hook.workspace = true
 git.workspace = true
 syntax.workspace = true
 serde_json = "1"
+# Plugin fingerprints (what `plugins.trusted` records); already in the graph.
+sha2 = "0.10"
+# A catalog bundle's pictures (base64 in its JSON); already in the graph.
+base64 = "0.22"
 # Transcript prefilter in history.rs; already in the graph (git, regex).
 memchr = "2"
 serde = { version = "1", features = ["derive"] }

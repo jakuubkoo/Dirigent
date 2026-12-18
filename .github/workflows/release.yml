@@ -42,7 +42,8 @@ jobs:
           if [[ $HEAD_REF == release/* ]]; then
             dry_run=true
           else
-            files=$(gh pr diff "$PR" --repo "$REPO" --name-only) || exit 1
+            # The files API, paged: `gh pr diff` refuses a PR of more than 300 files.
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename') || exit 1
             path='^(\.github/workflows/release\.yml|scripts/(install|build-deb|apt-repo)\.sh|packaging/)'
             dry_run=$(grep -qE "$path" <<<"$files" && echo true || echo false)
           fi
@@ -316,6 +317,7 @@ jobs:
         run: |
           cp -r docs/. site/
           cp crates/app/assets/icon/dirigent.svg site/icon.svg
+          python3 scripts/build-plugin-site.py plugins site/plugins
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site

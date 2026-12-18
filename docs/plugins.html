@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plugins · Dirigent</title>
+<meta name="description" content="Themes and file icons for Dirigent, installed from Settings → Plugins.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <a class="brand" href="./"><img src="icon.svg" alt="">Dirigent</a>
+    <nav>
+      <a class="hide-sm" href="./#features">Features</a>
+      <a href="./#install">Install</a>
+      <a href="plugins.html">Plugins</a>
+      <a href="https://github.com/jakuubkoo/Dirigent">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section style="border-top: 0">
+    <div class="wrap">
+      <h2>Plugins</h2>
+      <p class="sub">Themes and file icons. Plugins are data only: no code runs.</p>
+      <div class="plugins" id="plugins"><p class="note">Loading the catalog…</p></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>Install one</h2>
+      <ol class="steps">
+        <li>In Dirigent, open <b>Settings → Plugins</b> (Ctrl+,).</li>
+        <li>Under <b>Available</b>, click <b>Install</b> next to the plugin.</li>
+        <li>A plugin's themes show up in Settings → Appearance; its file icons apply at once.</li>
+      </ol>
+      <p class="note">Making your own: see <a href="https://github.com/jakuubkoo/Dirigent/blob/main/docs/plugins.md">docs/plugins.md</a>.
+        A folder with a <code>dirigent-plugin.json</code> in your plugins folder is enough.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Dirigent · MIT License · © 2026 Jakub Holas</span>
+    <span>An independent project, not affiliated with Anthropic.</span>
+  </div>
+</footer>
+
+<script>
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  const plural = (n, one, many) => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
+  fetch('plugins/catalog.json')
+    .then(r => r.ok ? r.json() : Promise.reject(r.status))
+    .then(c => {
+      document.getElementById('plugins').innerHTML = c.plugins.map(p => {
+        const what = [
+          p.themes.length && `${plural(p.themes.length, 'theme', 'themes')}: ${p.themes.map(esc).join(', ')}`,
+          p.icons && plural(p.icons, 'file icon', 'file icons'),
+        ].filter(Boolean).join(' · ');
+        return `<div class="card plugin">
+          <div>
+            <h3>${esc(p.name)} <small>${esc(p.version)} · ${esc(p.id)}</small></h3>
+            <p>${esc(p.description)}</p>
+            <p class="what">${what}</p>
+          </div>
+          <a class="btn" href="https://github.com/jakuubkoo/Dirigent/tree/main/plugins/${encodeURIComponent(p.folder)}">Source</a>
+          ${p.preview.length ? `<div class="icons">${p.preview.map(i => `<img src="plugins/${i.split('/').map(encodeURIComponent).join('/')}" alt="">`).join('')}</div>` : ''}
+        </div>`;
+      }).join('') || '<p class="note">No plugins yet.</p>';
+    })
+    .catch(() => { document.getElementById('plugins').innerHTML = '<p class="note">The catalog did not load.</p>'; });
+</script>
+</body>
+</html>

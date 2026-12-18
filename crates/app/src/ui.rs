@@ -128,6 +128,14 @@ pub fn icon(path: &'static str, size: f32, color: Rgba) -> Svg {
     svg().path(path).flex_none().size(z(size)).text_color(color)
 }
 
+/// A file's icon: an enabled plugin's SVG for its name (drawn in its own colors), else `generic`.
+pub fn file_glyph(name: &str, size: f32, generic: Svg) -> AnyElement {
+    match crate::plugins::icon(name) {
+        Some(p) => gpui::img(p).flex_none().size(z(size)).into_any_element(),
+        None => generic.into_any_element(),
+    }
+}
+
 /// What a file name is, for its icon and color (VS Code's Seti-style coloring, by extension or well-known name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {

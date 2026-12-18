@@ -102,7 +102,7 @@ impl LineEdit {
 
     /// A key press with the clipboard (Ctrl/Cmd+C, X, V).
     pub fn key(&mut self, ks: &Keystroke, cx: &mut App) -> Edit {
-        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let ctrl = crate::keys::ctrl(ks);
         if ctrl && ks.key == "v" {
             let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return Edit::Ignored };
             self.paste(&text);
@@ -193,6 +193,20 @@ mod tests {
         key(&mut e, "a", None, true);
         key(&mut e, "x", Some("y"), false);
         assert_eq!(e.text, "y", "typing replaces the selection");
+    }
+
+    #[test]
+    fn altgr_types_its_character() {
+        let ks = |ch: Option<&str>| gpui::Keystroke {
+            modifiers: gpui::Modifiers { control: true, alt: true, ..Default::default() },
+            key: "x".into(),
+            key_char: ch.map(Into::into),
+        };
+        assert!(!crate::keys::ctrl(&ks(Some(">"))), "AltGr+X on a Czech layout types >");
+        assert!(crate::keys::ctrl(&ks(None)), "Ctrl+Alt+X without a character stays a shortcut");
+        let mut e = LineEdit::new("");
+        e.key_with("x", Some(">"), crate::keys::ctrl(&ks(Some(">"))), false);
+        assert_eq!(e.text, ">");
     }
 
     #[test]

@@ -1260,7 +1260,7 @@ impl Workspace {
                     .pl(z(space::MD))
                     .pr(z(space::SM))
                     .map(|d| tab_pill(d, active))
-                    .child(ui::icon(glyph, 13., glyph_color))
+                    .child(ui::file_glyph(&name, 13., ui::icon(glyph, 13., glyph_color)))
                     .child(div().max_w(z(200.)).truncate().child(name))
                     .child(
                         div()
@@ -1427,6 +1427,24 @@ impl Workspace {
             .children(limit("5h", five))
             .children(limit("Week", seven))
             .child(div().flex_1())
+            .children(self.plugin_bar.iter().enumerate().filter_map(|(i, b)| {
+                let (text, color, why) = match b.text.as_ref()? {
+                    Ok(line) if line.is_empty() => return None,
+                    Ok(line) => (line.chars().take(60).collect::<String>(), t.text.dim, None),
+                    Err(e) => ("failed".to_string(), t.state.needs_you, Some(e.clone())),
+                };
+                let tip_text = match why {
+                    Some(e) => format!("{} (plugin {}): {e}", b.title, b.from),
+                    None => format!("{}, from the plugin {}", b.title, b.from),
+                };
+                Some(
+                    div()
+                        .id(("plugin-bar", i))
+                        .text_color(color)
+                        .child(format!("{}: {text}", b.title))
+                        .tooltip(ui::tip(tip_text)),
+                )
+            }))
             .children(self.flash.as_ref().map(|(text, _)| {
                 // Keyed by the text: a new message fades in again.
                 let id = gpui::ElementId::Name(format!("flash-{text}").into());
@@ -1557,6 +1575,8 @@ impl Workspace {
                 ui::icon(icon::WARNING, 15., t.state.error)
             } else if matches!(then, Then::Update(_)) {
                 ui::icon(icon::REFRESH, 15., t.accent)
+            } else if matches!(then, Then::TrustPlugin(_)) {
+                ui::icon(icon::WARNING, 15., t.state.needs_you)
             } else {
                 ui::icon(icon::BRANCH, 15., t.accent)
             };
