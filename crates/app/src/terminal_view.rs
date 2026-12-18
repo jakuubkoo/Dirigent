@@ -1069,4 +1069,4 @@ impl Render for TerminalView {
 }
 
 /// Left/top inset of the grid; the workspace subtracts it when computing cols/rows.
-pub const PADDING: f32 = 6.;
+pub const PADDING: f32 = 12.; // space::LG: the prompt lines up with the session header above it

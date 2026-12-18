@@ -1197,9 +1197,11 @@ impl Workspace {
         let right = z(self.dock_taken(Dock::Right));
         let m = &self.metrics;
         let chrome = Chrome::of(window);
-        let w = vp.width - side - right - z(PADDING) - chrome.horizontal();
-        // Slim session header above the terminal and the status bar below everything.
-        let bars = z(crate::theme::height::HEADER + crate::theme::height::STATUS_BAR);
+        // The main card: a 1 px border all round, a gap below it and its bottom padding (see `view.rs`).
+        let (card_w, card_h) = (2., 2. + space::XS + radius::LG);
+        let w = vp.width - side - right - z(PADDING + card_w) - chrome.horizontal();
+        // Session header above the terminal and the status bar below everything.
+        let bars = z(crate::theme::height::SESSION_HEADER + card_h + crate::theme::height::STATUS_BAR);
         // Server-side decorations: the Command Center's slim bar sits above the main area.
         let bars = if chrome.csd { bars } else { bars + z(crate::theme::height::TITLE_BAR) };
         let h = vp.height - z(PADDING) - chrome.vertical() - bars;

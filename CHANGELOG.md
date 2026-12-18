@@ -16,6 +16,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 - The main area floats as a rounded card next to the panels, with no rules between the title bar, the panels and the
   status bar; tabs above the terminal (session, extra terminals, open files) are pills instead of an accent line.
+  The line under the session header meets the panels' tab bars, the terminal text starts in line with the header
+  above it, the panel tabs drop their accent underline, the active session row its accent bar (a session waiting on
+  you keeps its bar), and the changed-file count sits next to the Changes icon.
 - The diff header shows the file name first and its folder dimmed after it (the folder shortens first), and a chip
   only for staged changes.
 - A calmer, cleaner look: dialogs, menus, Quick Open and tooltips float on a soft shadow (dialogs a little rounder);

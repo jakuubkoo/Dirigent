@@ -162,6 +162,7 @@ impl Render for Workspace {
                     .children(left)
                     .child(
                         // The main area floats as a rounded card on the panels' background (no rules between regions).
+                        // `grid_size` counts its border and padding: keep the two in step.
                         div().flex_1().min_w_0().h_full().pb(z(space::XS)).bg(self.panel_bg()).child(
                             div()
                                 .size_full()
@@ -726,13 +727,8 @@ impl Workspace {
                 }))
                 .into_any_element()
         };
-        let bar = if needs_you {
-            Some(t.state.needs_you)
-        } else if active {
-            Some(t.accent)
-        } else {
-            None
-        };
+        // Only a session waiting on you gets a bar: the active one already has its background.
+        let bar = needs_you.then_some(t.state.needs_you);
         let row = SharedString::from(format!("row-{}", tab.id));
         // Hover: an x left of the state icon (over the "ago" text), on the row's own background. Paint-time only.
         let close = div()
@@ -842,7 +838,7 @@ impl Workspace {
     fn session_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         let Some(tab) = self.tabs.get(self.active) else {
-            return div().h(z(height::HEADER)).flex_none().bg(t.bg.elevated);
+            return div().h(z(height::SESSION_HEADER)).flex_none();
         };
         let name: SharedString = self.tab_title(self.active).into();
         let agent = self.agent(self.active);
@@ -892,6 +888,7 @@ impl Workspace {
             .tooltip(tip("New terminal  Ctrl+T"))
             .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.new_terminal(window, cx)));
         ui::overlay_header()
+            .h(z(height::SESSION_HEADER))
             .when(has_files, |d| d.pl(z(0.)).gap(z(0.)))
             .child(session)
             .when(has_files, |d| {
@@ -1084,9 +1081,8 @@ impl Workspace {
                 div()
                     .flex()
                     .items_center()
+                    .gap(z(space::XXS))
                     .h_full()
-                    .border_b_2()
-                    .border_color(if active { t.accent } else { gpui::transparent_black().into() })
                     .child(
                         square_button(SharedString::from(hint), glyph, active)
                             .tooltip(tip(hint))
@@ -1109,6 +1105,16 @@ impl Workspace {
                                 cx.new(|_| RowGhost(label.into()))
                             }),
                     )
+                    // The changed-file count belongs to the Changes icon, not the end of the row.
+                    .when(p == Panel::Changes && changes > 0, |d| {
+                        d.child(
+                            div()
+                                .pr(z(space::XS))
+                                .text_size(z(text_size::XS))
+                                .text_color(t.text.dim)
+                                .child(changes.to_string()),
+                        )
+                    })
             })
             .collect();
         div()
@@ -1118,13 +1124,9 @@ impl Workspace {
             .gap(z(space::XS))
             .h(z(height::TAB_BAR))
             .px(z(space::MD))
-            .bg(t.bg.elevated)
             .border_b_1()
-            .border_color(t.border.strong)
+            .border_color(t.border.subtle)
             .children(tabs)
-            .when(changes > 0, |d| {
-                d.child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(changes.to_string()))
-            })
             .child(div().flex_1())
             .child(
                 square_button(
