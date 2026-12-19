@@ -513,6 +513,40 @@ pub fn parse_accent(s: &str) -> Option<Option<Rgba>> {
         .map(Some)
 }
 
+/// `terminal.ansi`: Some(None) for empty (the theme's), Some(colors) for 16 `#rgb` / `#rrggbb` separated by spaces
+/// or commas, None otherwise.
+pub fn parse_ansi(s: &str) -> Option<Option<[Rgba; 16]>> {
+    let parts: Vec<&str> = s.split(|c: char| c.is_whitespace() || c == ',').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Some(None);
+    }
+    if parts.len() != 16 {
+        return None;
+    }
+    let mut out = [Rgba::default(); 16];
+    for (o, p) in out.iter_mut().zip(parts) {
+        *o = parse_accent(p)??;
+    }
+    Some(Some(out))
+}
+
+/// `t` with its 16 ANSI colors replaced (`terminal.ansi`; empty or invalid = `t` itself), built once per pair like
+/// `with_accent`.
+pub fn with_ansi(t: &'static Theme, ansi: &str) -> &'static Theme {
+    let Some(Some(colors)) = parse_ansi(ansi) else { return t };
+    static MADE: std::sync::Mutex<Vec<(usize, [Rgba; 16], &'static Theme)>> = std::sync::Mutex::new(Vec::new());
+    let ptr = std::ptr::from_ref(t) as usize;
+    let mut made = MADE.lock().unwrap();
+    if let Some((_, _, m)) = made.iter().find(|(p, c, _)| *p == ptr && *c == colors) {
+        return m;
+    }
+    let mut m = t.clone();
+    m.terminal.ansi = colors;
+    let m: &'static Theme = Box::leak(Box::new(m));
+    made.push((ptr, colors, m));
+    m
+}
+
 /// `t` with its accent replaced by `accent` (`appearance.accent`; empty or invalid = `t` itself). Each pair is built
 /// once and kept, so applying the same settings again yields the same pointer.
 pub fn with_accent(t: &'static Theme, accent: &str) -> &'static Theme {

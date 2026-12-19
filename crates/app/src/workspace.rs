@@ -3523,7 +3523,7 @@ impl Workspace {
         }
         // Also after a reload of the theme files (new theme, same name).
         let (theme, _) = crate::theme::resolve(crate::theme::theme_id(&new.theme, new.modern_look), &self.user_themes);
-        let theme = crate::theme::with_accent(theme, &new.accent);
+        let theme = crate::theme::with_ansi(crate::theme::with_accent(theme, &new.accent), &new.ansi);
         let translucent =
             crate::blur::appearance(new.backdrop, self.auto_blur) != gpui::WindowBackgroundAppearance::Opaque;
         let theme = crate::theme::with_backdrop(theme, translucent);
