@@ -158,6 +158,7 @@ fn main() {
     let backdrop = blur::appearance(loaded.parsed.settings.backdrop, auto_blur);
     let s = &loaded.parsed.settings;
     theme::set_modern(s.modern_look);
+    theme::set_density(s.density);
     theme::set(theme::with_backdrop(
         theme::with_accent(theme::resolve(theme::theme_id(&s.theme, s.modern_look), &loaded.themes).0, &s.accent),
         backdrop != gpui::WindowBackgroundAppearance::Opaque,

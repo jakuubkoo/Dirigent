@@ -17,8 +17,8 @@ use crate::layout::{self, Dock, Layout, Panel};
 use crate::line_edit::{Edit, LineEdit};
 use crate::projects::{Project, Typed};
 use crate::settings::{
-    Backdrop, CommentStyle, Cursor, DiffEngine, DiffMode, FETCH_MINUTES, FONT_SIZE, LINE_HEIGHT, PlusOpens, SCROLLBACK,
-    Settings, SplitStyle, UI_ZOOM,
+    Backdrop, CommentStyle, Cursor, Density, DiffEngine, DiffMode, FETCH_MINUTES, FONT_SIZE, LINE_HEIGHT, PlusOpens,
+    SCROLLBACK, Settings, SplitStyle, UI_ZOOM,
 };
 use crate::theme::{self, height, radius, space, text_size, z};
 use crate::ui::{self, icon, tip};
@@ -84,6 +84,7 @@ enum Key {
     Accent,
     ModernLook,
     Backdrop,
+    Density,
 }
 
 enum Ctl {
@@ -310,6 +311,13 @@ const ITEMS: &[Item] = &[
         ctl: Ctl::Choice(&["Automatic", "Opaque", "Blur", "Mica"]),
     },
     Item {
+        key: Key::Density,
+        cat: Cat::Appearance,
+        label: "Density",
+        desc: "Row heights in the sidebar and the files, changes and search panels.",
+        ctl: Ctl::Choice(&["Compact", "Normal", "Comfortable"]),
+    },
+    Item {
         key: Key::Accent,
         cat: Cat::Appearance,
         label: "Accent color",
@@ -385,6 +393,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::CustomTitleBar => Val::Bool(s.custom_title_bar),
         Key::ModernLook => Val::Bool(s.modern_look),
         Key::Backdrop => Val::Choice(s.backdrop as usize),
+        Key::Density => Val::Choice(s.density as usize),
         Key::UiFont => Val::Text(s.ui_font.clone().into()),
         Key::MonoFont => Val::Text(s.mono_font.clone().into()),
         Key::Accent => Val::Text(s.accent.clone().into()),
@@ -426,6 +435,9 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::FetchMinutes, Val::Num(n)) => s.fetch_minutes = n as u32,
         (Key::CustomTitleBar, Val::Bool(b)) => s.custom_title_bar = b,
         (Key::ModernLook, Val::Bool(b)) => s.modern_look = b,
+        (Key::Density, Val::Choice(i)) => {
+            s.density = [Density::Compact, Density::Normal, Density::Comfortable][i.min(2)]
+        }
         (Key::Backdrop, Val::Choice(i)) => {
             s.backdrop = [Backdrop::Auto, Backdrop::Opaque, Backdrop::Blur, Backdrop::Mica][i.min(3)]
         }

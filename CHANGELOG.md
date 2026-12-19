@@ -12,6 +12,8 @@ All notable changes to Dirigent are recorded here. The format follows
   (1–2 × the font size, also in the editor and diffs). A program that picks its own cursor, like vim, still gets it.
 - Window background (#73): Settings → Appearance → Window background: Automatic, Opaque, Blur, or Mica (Windows 11;
   blur elsewhere). The sidebar and panels let it show through; it switches at once, without a restart.
+- Density (#73): Settings → Appearance → Density: Compact, Normal or Comfortable row heights in the sidebar and the
+  files, changes and search panels.
 - Split panes (#77), like Windows Terminal: drag a session from the sidebar, or a terminal tab from the session
   header, onto the terminal and drop it on a side (the side lights up while you drag); every pane splits again the
   same way. Drag the bars between panes to share the room; a click in a pane gives it the keys (and makes its

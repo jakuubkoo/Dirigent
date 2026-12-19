@@ -3461,6 +3461,10 @@ impl Workspace {
             self.metrics_stale = true;
             self.repaint_all(cx);
         }
+        if old.density != new.density {
+            crate::theme::set_density(new.density);
+            self.repaint_all(cx);
+        }
         if old.modern_look != new.modern_look {
             crate::theme::set_modern(new.modern_look);
             self.metrics_stale = true; // the main card's border and padding change the terminal grid

@@ -254,7 +254,7 @@ impl GitPanel {
         use crate::git_ops::Job;
         let t = theme::get();
         let Some(f) = st.files.get(ix) else {
-            return ui::note(format!("+{} more files not listed", st.more)).h(z(height::LIST_ROW)).into_any_element();
+            return ui::note(format!("+{} more files not listed", st.more)).h(z(height::list_row())).into_any_element();
         };
         let (name, dir) = match f.path.rsplit_once('/') {
             Some((d, n)) => (n.to_string(), format!("{d}/")),
@@ -372,7 +372,7 @@ impl GitPanel {
             .id(("git-file", ix))
             .group("git-row")
             .w_full() // a uniform_list row is laid out as a root: without this it takes its min-content width
-            .h(z(height::LIST_ROW))
+            .h(z(height::list_row()))
             .pl(z(space::XS))
             .pr(z(10.)) // room for the scrollbar
             .cursor_pointer()

@@ -446,6 +446,25 @@ pub fn set_modern(on: bool) {
     MODERN.store(on, Ordering::Relaxed);
 }
 
+/// `appearance.density` as pixels added to each row: -4 compact, 0 normal, +4 comfortable (comfortable sessions twice that).
+static DENSITY: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(0);
+
+pub fn set_density(d: crate::settings::Density) {
+    use crate::settings::Density;
+    DENSITY.store(
+        match d {
+            Density::Compact => -4,
+            Density::Normal => 0,
+            Density::Comfortable => 4,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+fn density() -> f32 {
+    f32::from(DENSITY.load(Ordering::Relaxed))
+}
+
 /// The theme `appearance.theme` names, with the classic look's palette in place of the default one.
 pub fn theme_id(theme: &str, modern: bool) -> &str {
     if !modern && theme == DEFAULT { "dirigent-classic" } else { theme }
@@ -564,6 +583,19 @@ pub mod height {
     pub const SESSION_ROW: f32 = 44.;
     pub const GROUP_HEADER: f32 = 26.;
     pub const LIST_ROW: f32 = 24.;
+
+    /// `SESSION_ROW`, `GROUP_HEADER` and `LIST_ROW` at the live `appearance.density`.
+    pub fn session_row() -> f32 {
+        // Two lines of text: comfortable gives them twice the room, compact can't take more than the others.
+        let d = super::density();
+        SESSION_ROW + if d > 0. { 2. * d } else { d }
+    }
+    pub fn group_header() -> f32 {
+        GROUP_HEADER + super::density()
+    }
+    pub fn list_row() -> f32 {
+        LIST_ROW + super::density()
+    }
     pub const TAB_BAR: f32 = 32.;
     /// Above the terminal, inside the main card: one pixel short of `TAB_BAR`, so under the card's top border its
     /// bottom line meets the docks'.
