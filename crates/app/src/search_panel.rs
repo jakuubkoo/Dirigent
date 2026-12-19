@@ -260,7 +260,7 @@ impl Render for SearchPanel {
                     .text_color(if self.error.is_some() { t.state.error } else { t.text.dim })
                     .child(status),
             );
-        let (lh, sel) = (self.line_height.max(z(height::LIST_ROW)), self.sel);
+        let (lh, sel) = (self.line_height.max(z(height::list_row())), self.sel);
         let list = uniform_list(
             "search-rows",
             self.rows.len(),

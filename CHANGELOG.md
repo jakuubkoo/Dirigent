@@ -12,6 +12,8 @@ All notable changes to Dirigent are recorded here. The format follows
   (1–2 × the font size, also in the editor and diffs). A program that picks its own cursor, like vim, still gets it.
 - Window background (#73): Settings → Appearance → Window background: Automatic, Opaque, Blur, or Mica (Windows 11;
   blur elsewhere). The sidebar and panels let it show through; it switches at once, without a restart.
+- Density (#73): Settings → Appearance → Density: Compact, Normal or Comfortable row heights in the sidebar and the
+  files, changes and search panels.
 - Terminal tabs are named after the program running in them (`bash`, `zsh`, `htop`, `vim`, ...) and follow it as it
   changes, instead of "Terminal 2". (Linux; on Windows they keep their number.)
 - A terminal tab closes itself when its shell exits (Ctrl+D, `exit`).

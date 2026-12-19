@@ -42,6 +42,16 @@ pub enum Backdrop {
     Mica,
 }
 
+/// `appearance.density`: row heights in the sidebar and the panels.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Compact,
+    #[default]
+    Normal,
+    Comfortable,
+}
+
 /// The terminal cursor when the running program doesn't ask for one (vim and Claude Code may change it).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -190,6 +200,7 @@ pub struct Settings {
     /// and, with the default theme, its earlier palette.
     pub modern_look: bool,
     pub backdrop: Backdrop,
+    pub density: Density,
     /// Sections and keys this build doesn't know (an older or newer build's): written back as they are.
     pub extra: serde_json::Map<String, Value>,
 }
@@ -261,6 +272,7 @@ impl Default for Settings {
             accent: String::new(),
             modern_look: true,
             backdrop: Backdrop::Auto,
+            density: Density::Normal,
             extra: serde_json::Map::new(),
         }
     }
@@ -278,7 +290,10 @@ const KEYS: &[(&str, &[&str])] = &[
     ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
     ("git", &["fetch_minutes", "hosts"]),
-    ("appearance", &["theme", "custom_title_bar", "ui_font", "mono_font", "accent", "modern_look", "backdrop"]),
+    (
+        "appearance",
+        &["theme", "custom_title_bar", "ui_font", "mono_font", "accent", "modern_look", "backdrop", "density"],
+    ),
 ];
 
 impl Settings {
@@ -344,6 +359,7 @@ impl Settings {
                     "accent": s.accent,
                     "modern_look": s.modern_look,
                     "backdrop": s.backdrop,
+                    "density": s.density,
                 },
             })
         };
@@ -473,6 +489,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         }),
         modern_look: g.get("appearance", "modern_look", d.modern_look, "true or false", |_| true),
         backdrop: g.get("appearance", "backdrop", d.backdrop, "\"auto\", \"opaque\", \"blur\" or \"mica\"", |_| true),
+        density: g.get("appearance", "density", d.density, "\"compact\", \"normal\" or \"comfortable\"", |_| true),
         extra: serde_json::Map::new(),
         fetch_minutes: g.get(
             "git",
@@ -822,6 +839,7 @@ mod tests {
             accent: "#ff8800".into(),
             modern_look: false,
             backdrop: Backdrop::Mica,
+            density: Density::Compact,
             extra: serde_json::Map::new(),
         };
         let p = parse(&s.to_json(), &Settings::default());
