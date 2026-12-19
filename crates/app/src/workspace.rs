@@ -3827,19 +3827,33 @@ impl Workspace {
         matches!(self.overlay, Some(Overlay::Settings(_)))
     }
 
-    /// A table picked in the Database panel: its rows over the main area.
-    pub fn open_db_table(
+    /// The Database panel: a table's rows (`table`) or a query editor over the main area.
+    pub fn open_db_view(
         &mut self,
         client: crate::db_panel::Shared,
         db: String,
-        table: String,
+        table: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let m = self.metrics.clone();
-        let ws = cx.entity().downgrade();
+        let (m, ws) = (self.metrics.clone(), cx.entity().downgrade());
         let view = cx.new(|cx| crate::db_panel::TableView::new(client, ws, db, table, &m, cx));
         self.show_overlay(Overlay::Table(view), window, cx);
+    }
+
+    /// The Database view's Send to Claude: `text` into the session's Claude prompt, then back to the terminal.
+    pub fn send_to_claude(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.agent(self.active).state {
+            agent::State::NoAgent => return self.flash("Start Claude in this session first".into(), cx),
+            agent::State::NeedsYou => return self.flash("Claude is waiting for an answer: reply first".into(), cx),
+            _ => {}
+        }
+        if self.active >= self.tabs.len() {
+            return;
+        }
+        let view = self.ensure_spawned(self.active, window, cx);
+        view.update(cx, |v, cx| v.paste(&text, cx));
+        self.close_overlay(window, cx);
     }
 
     /// Ctrl+, and the gear: the Settings page over the main area (again: closes it).

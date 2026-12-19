@@ -35,7 +35,8 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
   from the file elsewhere) and search in files. Pictures, PDFs, Markdown and CSV open as previews: zoomable images
   (and image diffs side by side), PDF pages, rendered Markdown and CSV tables (their text, and an SVG's, a click away).
 - **Database:** browse a MySQL or MariaDB database (connection from the project's `.env`, editable): its databases,
-  tables, and a table's rows over the terminal, a page at a time. Read-only, connects only on a click, no TLS yet.
+  tables, and a table's rows over the terminal, a page at a time; a SQL editor whose statement and result Send to
+  Claude pastes into Claude's prompt. Read-only, connects only on a click, no TLS yet.
 - **Layout:** two docks around the terminal; Sessions, Files, Changes, Search and Database go in either one (drag a
   tab to the other dock, or right click it). Settings → Layout sets docks and widths, and resets them.
 - **Settings:** a searchable page (Ctrl+,) over `settings.json`; hand edits of the file apply live.
