@@ -494,7 +494,7 @@ impl Alt {
 }
 
 /// Columns are at most this many characters wide (longer cells are cut).
-const MAX_COLUMN_CHARS: usize = 40;
+pub const MAX_COLUMN_CHARS: usize = 40;
 
 fn table_content(path: &Path, text: &str) -> Content {
     let t = crate::table::parse(text, crate::table::delimiter(path, text));
@@ -523,6 +523,111 @@ fn table_content(path: &Path, text: &str) -> Content {
     };
     let widths = widths.iter().enumerate().map(|(i, &w)| (w, numeric(i))).collect();
     Content::Table { rows: Arc::new(rows), widths: Arc::new(widths), truncated: t.truncated }
+}
+
+/// What `table_grid` draws: rows of cells (the first is the header), column widths in characters (and whether
+/// the column is numeric: right-aligned).
+pub struct Grid {
+    pub rows: Arc<Vec<Vec<SharedString>>>,
+    pub widths: Arc<Vec<(usize, bool)>>,
+    /// A last row saying more exists.
+    pub footer: Option<&'static str>,
+    /// Cells with exactly this text are drawn faint (the database view's NULL).
+    pub dim: Option<&'static str>,
+    pub line_height: Pixels,
+    pub cell_width: Pixels,
+    pub font_size: Pixels,
+    /// Horizontal scroll, kept by the owner (`x_of`).
+    pub x: Pixels,
+    pub scroll: UniformListScrollHandle,
+    pub drag: scrollbar::Drag,
+}
+
+/// A read-only table: a sticky header, virtualized rows with zebra stripes, horizontal scroll (Shift+wheel too).
+pub fn table_grid<V: 'static>(g: Grid, cx: &mut Context<V>, x_of: fn(&mut V) -> &mut Pixels) -> gpui::AnyElement {
+    let t = theme::get();
+    let Grid { rows, widths, footer, dim, line_height: lh, cell_width: cw, font_size, x, scroll, drag } = g;
+    let pad = z(space::MD);
+    let col_w: Arc<Vec<(Pixels, bool)>> =
+        Arc::new(widths.iter().map(|&(n, num)| (cw * n as f32 + pad * 2., num)).collect());
+    let total: Pixels = col_w.iter().fold(Pixels::ZERO, |a, c| a + c.0);
+    let row_el = {
+        let col_w = col_w.clone();
+        move |cells: &[SharedString], header: bool| {
+            let t = theme::get();
+            div().flex().h(lh).ml(-x).pl(pad).children(col_w.iter().enumerate().map(|(i, &(w, num))| {
+                let cell = cells.get(i).cloned().unwrap_or_default();
+                let faint = !header && dim.is_some_and(|d| cell == d);
+                div()
+                    .flex_none()
+                    .w(w)
+                    .px(pad)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .when(num, |d| d.text_right())
+                    .border_r_1()
+                    .border_color(t.border.subtle)
+                    .when(header, |d| d.text_color(t.text.primary).font_weight(gpui::FontWeight::SEMIBOLD))
+                    .when(faint, |d| d.text_color(t.text.faint))
+                    .child(cell)
+            }))
+        }
+    };
+    let header = row_el(&rows[0], true);
+    let body_rows = rows.len() - 1 + footer.is_some() as usize;
+    let list = uniform_list("table-rows", body_rows, {
+        let (rows, row_el) = (rows.clone(), row_el.clone());
+        move |range, _, _| {
+            let t = theme::get();
+            range
+                .map(|ix| match rows.get(ix + 1) {
+                    Some(r) => row_el(r, false)
+                        .when(ix % 2 == 1, |d| d.bg(t.bg.hover.opacity(0.35)))
+                        .text_color(t.diff.context),
+                    None => div().h(lh).px(pad).text_color(t.state.needs_you).child(footer.unwrap_or_default()),
+                })
+                .collect::<Vec<_>>()
+        }
+    })
+    .track_scroll(&scroll)
+    .size_full();
+    let max_x = total;
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .font_family(MONO_FONT)
+        .font_features(gpui::FontFeatures::disable_ligatures())
+        .text_size(font_size)
+        .line_height(lh)
+        .overflow_hidden()
+        .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| {
+            let d = ev.delta.pixel_delta(lh);
+            let dx = if d.x == Pixels::ZERO && ev.modifiers.shift { d.y } else { d.x };
+            if dx != Pixels::ZERO {
+                let x = x_of(v);
+                *x = (*x - dx).clamp(Pixels::ZERO, max_x);
+                cx.notify();
+            }
+        }))
+        .child(
+            div()
+                .flex_none()
+                .bg(t.bg.elevated)
+                .border_b_1()
+                .border_color(t.border.strong)
+                .overflow_hidden()
+                .child(header),
+        )
+        .child(div().relative().flex_1().min_h_0().overflow_hidden().child(list).child(scrollbar(
+            scroll,
+            drag,
+            cx.entity_id(),
+        )))
+        .into_any_element()
 }
 
 /// "512 B", "14.2 KB", "3.1 MB".
@@ -2116,89 +2221,19 @@ impl FileView {
         truncated: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let t = theme::get();
-        let (lh, cw, x) = (self.line_height, self.cell_width, self.table_x);
-        let pad = z(space::MD);
-        let col_w: Arc<Vec<(Pixels, bool)>> =
-            Arc::new(widths.iter().map(|&(n, num)| (cw * n as f32 + pad * 2., num)).collect());
-        let total: Pixels = col_w.iter().fold(Pixels::ZERO, |a, c| a + c.0);
-        let row_el = {
-            let col_w = col_w.clone();
-            move |cells: &[SharedString], header: bool| {
-                let t = theme::get();
-                div().flex().h(lh).ml(-x).pl(pad).children(col_w.iter().enumerate().map(|(i, &(w, num))| {
-                    div()
-                        .flex_none()
-                        .w(w)
-                        .px(pad)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .when(num, |d| d.text_right())
-                        .border_r_1()
-                        .border_color(t.border.subtle)
-                        .when(header, |d| d.text_color(t.text.primary).font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(cells.get(i).cloned().unwrap_or_default())
-                }))
-            }
+        let grid = Grid {
+            rows,
+            widths,
+            footer: truncated.then_some("… table truncated (too large to show; Show source has the rest)"),
+            dim: None,
+            line_height: self.line_height,
+            cell_width: self.cell_width,
+            font_size: self.font_size,
+            x: self.table_x,
+            scroll: self.scroll.clone(),
+            drag: self.drag.clone(),
         };
-        let header = row_el(&rows[0], true);
-        let body_rows = rows.len() - 1 + truncated as usize;
-        let list = uniform_list("table-rows", body_rows, {
-            let (rows, row_el) = (rows.clone(), row_el.clone());
-            move |range, _, _| {
-                let t = theme::get();
-                range
-                    .map(|ix| match rows.get(ix + 1) {
-                        Some(r) => row_el(r, false)
-                            .when(ix % 2 == 1, |d| d.bg(t.bg.hover.opacity(0.35)))
-                            .text_color(t.diff.context),
-                        None => div()
-                            .h(lh)
-                            .px(pad)
-                            .text_color(t.state.needs_you)
-                            .child("… table truncated (too large to show; Show source has the rest)"),
-                    })
-                    .collect::<Vec<_>>()
-            }
-        })
-        .track_scroll(&self.scroll)
-        .size_full();
-        let max_x = total;
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .font_family(MONO_FONT)
-            .font_features(gpui::FontFeatures::disable_ligatures())
-            .text_size(self.font_size)
-            .line_height(lh)
-            .overflow_hidden()
-            .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| {
-                let d = ev.delta.pixel_delta(lh);
-                let dx = if d.x == Pixels::ZERO && ev.modifiers.shift { d.y } else { d.x };
-                if dx != Pixels::ZERO {
-                    v.table_x = (v.table_x - dx).clamp(Pixels::ZERO, max_x);
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .flex_none()
-                    .bg(t.bg.elevated)
-                    .border_b_1()
-                    .border_color(t.border.strong)
-                    .overflow_hidden()
-                    .child(header),
-            )
-            .child(div().relative().flex_1().min_h_0().overflow_hidden().child(list).child(scrollbar(
-                self.scroll.clone(),
-                self.drag.clone(),
-                cx.entity_id(),
-            )))
-            .into_any_element()
+        table_grid(grid, cx, |v| &mut v.table_x)
     }
 
     /// A picture on a tinted pane, fitted (never above 100 %) or zoomed and scrollable, with a zoom bar under it.

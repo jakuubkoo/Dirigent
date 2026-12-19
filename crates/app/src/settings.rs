@@ -153,7 +153,8 @@ pub struct Settings {
     pub name_with_claude: bool,
     pub plus_opens: PlusOpens,
     /// `general.check_updates`: at start and every 3 hours, ask github.com for the newest release; a newer one shows in the status
-    /// bar (`update.rs`). Dirigent's only request of its own to the internet.
+    /// bar (`update.rs`). Dirigent's only request of its own to the internet (besides a database the Database panel
+    /// connects to).
     pub check_updates: bool,
     /// `general.limits_remaining`: the status bar's Claude limits show what's left instead of what's used.
     pub limits_remaining: bool,
@@ -309,7 +310,7 @@ const KEYS: &[(&str, &[&str])] = &[
     ),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine", "comments"]),
-    ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
+    ("layout", &["sessions", "files", "changes", "search", "database", "left_width", "right_width"]),
     ("git", &["fetch_minutes", "hosts"]),
     (
         "appearance",
@@ -370,6 +371,7 @@ impl Settings {
                     "files": s.layout.files,
                     "changes": s.layout.changes,
                     "search": s.layout.search,
+                    "database": s.layout.database,
                     "left_width": s.layout.left_width,
                     "right_width": s.layout.right_width,
                 },
@@ -491,11 +493,12 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         layout: {
             let dl = d.layout;
             let mut dock = |key, def: Dock| g.get("layout", key, def, "\"left\" or \"right\"", |_| true);
-            let (sessions, files, changes, search) = (
+            let (sessions, files, changes, search, database) = (
                 dock("sessions", dl.sessions),
                 dock("files", dl.files),
                 dock("changes", dl.changes),
                 dock("search", dl.search),
+                dock("database", dl.database),
             );
             let mut width = |key, def| {
                 g.get("layout", key, def, "a whole number 100–2000 (pixels)", |n: &u32| {
@@ -503,7 +506,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
                 })
             };
             let (left_width, right_width) = (width("left_width", dl.left_width), width("right_width", dl.right_width));
-            Layout { sessions, files, changes, search, left_width, right_width }
+            Layout { sessions, files, changes, search, database, left_width, right_width }
         },
         hosts: parse_hosts(&v["git"]["hosts"], g.notes),
         plugins_disabled: g.get("plugins", "disabled", d.plugins_disabled.clone(), "a list of plugin ids", |_| true),
@@ -856,6 +859,7 @@ mod tests {
                 files: Dock::Left,
                 changes: Dock::Right,
                 search: Dock::Left,
+                database: Dock::Left,
                 left_width: 300,
                 right_width: 400,
             },

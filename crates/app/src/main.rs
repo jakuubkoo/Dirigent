@@ -8,6 +8,8 @@ mod changes;
 mod cli;
 mod commit_box;
 mod complete;
+mod db;
+mod db_panel;
 mod diff_syntax;
 mod editor;
 mod file_tree;

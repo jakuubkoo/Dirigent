@@ -72,11 +72,15 @@ pub mod icon {
     pub const MORE: &str = "icons/ellipsis.svg";
     pub const SETTINGS: &str = "icons/settings.svg";
     pub const SEARCH: &str = "icons/search.svg";
+    pub const DATABASE: &str = "icons/database.svg";
+    pub const TABLE: &str = "icons/table.svg";
 }
 
 #[cfg(test)]
 pub const ALL_ICONS: &[&str] = &[
     icon::CHECK,
+    icon::DATABASE,
+    icon::TABLE,
     icon::TRASH,
     icon::PULL_REQUEST,
     icon::EXTERNAL,

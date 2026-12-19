@@ -167,6 +167,8 @@ enum Overlay {
     Diff(Entity<DiffView>),
     File(Entity<FileView>),
     Settings(Entity<crate::settings_view::SettingsView>),
+    /// A database table (Database panel).
+    Table(Entity<crate::db_panel::TableView>),
     /// One of the session's extra shells (`Tab::terms`); its session goes invisible when it is dropped.
     Terminal(Entity<TerminalView>, std::rc::Rc<Session>),
 }
@@ -615,6 +617,7 @@ pub struct Workspace {
     structural_cache: Arc<syntax::StructuralCache>,
     files_panel: Entity<FilesPanel>,
     search_panel: Entity<crate::search_panel::SearchPanel>,
+    db_panel: Entity<crate::db_panel::DbPanel>,
     /// Where the Command Center box was last drawn (its dropdown hangs under it).
     cc_anchor: command_center::Anchor,
     show_ignored: bool,
@@ -686,6 +689,10 @@ impl Workspace {
         let search_panel = {
             let (ws, m) = (cx.entity().downgrade(), metrics.clone());
             cx.new(|cx| crate::search_panel::SearchPanel::new(ws, &m, cx))
+        };
+        let db_panel = {
+            let ws = cx.entity().downgrade();
+            cx.new(|cx| crate::db_panel::DbPanel::new(ws, cx))
         };
         let dir_watcher = git::DirWatcher::start(repos.reporter())
             .map_err(|e| eprintln!("dirigent: no directory watcher for file trees: {e}"))
@@ -782,6 +789,7 @@ impl Workspace {
             structural_cache: Default::default(),
             files_panel,
             search_panel,
+            db_panel,
             cc_anchor: Default::default(),
             show_ignored: saved.git_panel.show_ignored,
             tree_cache: Default::default(),
@@ -3819,6 +3827,21 @@ impl Workspace {
         matches!(self.overlay, Some(Overlay::Settings(_)))
     }
 
+    /// A table picked in the Database panel: its rows over the main area.
+    pub fn open_db_table(
+        &mut self,
+        client: crate::db_panel::Shared,
+        db: String,
+        table: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = self.metrics.clone();
+        let ws = cx.entity().downgrade();
+        let view = cx.new(|cx| crate::db_panel::TableView::new(client, ws, db, table, &m, cx));
+        self.show_overlay(Overlay::Table(view), window, cx);
+    }
+
     /// Ctrl+, and the gear: the Settings page over the main area (again: closes it).
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, Some(Overlay::Settings(_))) {
@@ -3848,6 +3871,7 @@ impl Workspace {
         match &self.overlay {
             Some(Overlay::Diff(v)) => v.update(cx, |v, cx| v.set_metrics(&m, cx)),
             Some(Overlay::File(v)) => v.update(cx, |v, cx| v.set_metrics(&m, cx)),
+            Some(Overlay::Table(v)) => v.update(cx, |v, cx| v.set_metrics(&m, cx)),
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Terminal(..)) | None => {} // terminals: above
         }
@@ -3855,6 +3879,7 @@ impl Workspace {
         self.git_panel.update(cx, |_, cx| cx.notify());
         self.files_panel.update(cx, |_, cx| cx.notify());
         self.search_panel.update(cx, |p, cx| p.set_metrics(&m, cx));
+        self.db_panel.update(cx, |_, cx| cx.notify());
         for b in self.commit_boxes.values() {
             b.update(cx, |_, cx| cx.notify());
         }
@@ -3868,12 +3893,14 @@ impl Workspace {
         match &self.overlay {
             Some(Overlay::Diff(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::File(v)) => v.update(cx, |_, cx| cx.notify()),
+            Some(Overlay::Table(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Terminal(..)) | None => {}
         }
         self.git_panel.update(cx, |_, cx| cx.notify());
         self.files_panel.update(cx, |_, cx| cx.notify());
         self.search_panel.update(cx, |_, cx| cx.notify());
+        self.db_panel.update(cx, |_, cx| cx.notify());
         for b in self.commit_boxes.values() {
             b.update(cx, |_, cx| cx.notify());
         }
@@ -3995,6 +4022,7 @@ impl Workspace {
         let focus = match &overlay {
             Overlay::Diff(v) => v.focus_handle(cx),
             Overlay::File(v) => v.focus_handle(cx),
+            Overlay::Table(v) => v.focus_handle(cx),
             Overlay::Settings(v) => v.focus_handle(cx),
             Overlay::Terminal(v, session) => {
                 session.set_visible(true);
@@ -4015,7 +4043,7 @@ impl Workspace {
         match self.overlay.as_ref()? {
             Overlay::Diff(d) => Some(d.read(cx).root.clone()),
             Overlay::File(f) => f.read(cx).repo.clone(),
-            Overlay::Settings(_) | Overlay::Terminal(..) => None,
+            Overlay::Settings(_) | Overlay::Table(_) | Overlay::Terminal(..) => None,
         }
     }
 
@@ -4143,7 +4171,7 @@ impl Workspace {
         self.overlay_cancel = Default::default();
         let (cancel, cache) = (self.overlay_cancel.clone(), self.syntax_cache.clone());
         match self.overlay.clone() {
-            None | Some(Overlay::Settings(_)) | Some(Overlay::Terminal(..)) => {}
+            None | Some(Overlay::Settings(_)) | Some(Overlay::Table(_)) | Some(Overlay::Terminal(..)) => {}
             Some(Overlay::Diff(view)) => {
                 let (root, old, prev, settled) = {
                     let v = view.read(cx);
@@ -4499,6 +4527,8 @@ impl Workspace {
             show_ignored: self.show_ignored,
         };
         self.files_panel.update(cx, |p, cx| p.set(data, reveal, cx));
+        let root = self.tabs.get(self.active).and_then(Self::tree_root);
+        self.db_panel.update(cx, |p, cx| p.set_project(root, cx));
     }
 
     fn change_tree(&mut self, f: impl FnOnce(&mut file_tree::TreeState), cx: &mut Context<Self>) {
@@ -4577,6 +4607,7 @@ impl Workspace {
             Some(Overlay::Diff(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::File(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::Settings(v)) => Some(v.focus_handle(cx)),
+            Some(Overlay::Table(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::Terminal(v, _)) => Some(v.focus_handle(cx)),
             None => self.tabs.get(self.active).and_then(|t| t.view.as_ref()).map(|v| v.focus_handle(cx)),
         };

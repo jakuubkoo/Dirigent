@@ -1,0 +1,389 @@
+//! The Database panel's data side: where a project's MySQL / MariaDB lives (its `.env`), and a read-only client
+//! for browsing it. The client is blocking: call it off the UI thread. No TLS yet: local and Docker databases.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use mysql::prelude::Queryable;
+
+/// Where to connect. The password stays in memory: never in settings, state, the log or error text.
+#[derive(Clone, Default, PartialEq)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    /// The database the project uses (expanded first); empty: none named.
+    pub db: String,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}:{}/{}", self.user, self.host, self.port, self.db)
+    }
+}
+
+pub const DEFAULT_PORT: u16 = 3306;
+
+/// The project's database from `.env` (overridden by `.env.local`): `DATABASE_URL` (`mysql://` / `mariadb://`), else
+/// Laravel-style `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`. None: no MySQL there.
+pub fn from_project(dir: &Path) -> Option<Target> {
+    let mut vars = HashMap::new();
+    for name in [".env", ".env.local"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+            parse_env(&text, &mut vars);
+        }
+    }
+    from_vars(&vars)
+}
+
+/// `KEY=value` lines: `#` comments, an `export ` prefix, single quotes (literal), double quotes (`\n` `\"` escapes)
+/// and `${VAR}` from earlier lines in unquoted and double-quoted values. Later lines win.
+pub fn parse_env(text: &str, vars: &mut HashMap<String, String>) {
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, raw)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        if key.is_empty() || key.starts_with('#') || key.contains(char::is_whitespace) {
+            continue;
+        }
+        let raw = raw.trim();
+        let value = if let Some(s) = raw.strip_prefix('\'') {
+            s.split_once('\'').map_or(s, |(v, _)| v).to_string()
+        } else if let Some(s) = raw.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = s.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some(c) => out.push(c),
+                        None => {}
+                    },
+                    c => out.push(c),
+                }
+            }
+            expand(&out, vars)
+        } else {
+            // An unquoted value ends at ` #` (a trailing comment).
+            let v = raw.find(" #").map_or(raw, |i| raw[..i].trim_end());
+            expand(v, vars)
+        };
+        vars.insert(key.to_string(), value);
+    }
+}
+
+fn expand(s: &str, vars: &HashMap<String, String>) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        let Some(end) = rest[i..].find('}') else { break };
+        out.push_str(&rest[..i]);
+        out.push_str(vars.get(&rest[i + 2..i + end]).map_or("", String::as_str));
+        rest = &rest[i + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn from_vars(vars: &HashMap<String, String>) -> Option<Target> {
+    if let Some(url) = vars.get("DATABASE_URL").filter(|u| !u.is_empty()) {
+        return parse_url(url);
+    }
+    let get = |keys: &[&str]| keys.iter().find_map(|k| vars.get(*k)).cloned().unwrap_or_default();
+    let kind = get(&["DB_CONNECTION"]);
+    let host = get(&["DB_HOST"]);
+    if host.is_empty() || !(kind.is_empty() || kind == "mysql" || kind == "mariadb") {
+        return None;
+    }
+    Some(Target {
+        host,
+        port: get(&["DB_PORT"]).parse().unwrap_or(DEFAULT_PORT),
+        user: get(&["DB_USERNAME", "DB_USER"]),
+        pass: get(&["DB_PASSWORD", "DB_PASS"]),
+        db: get(&["DB_DATABASE", "DB_NAME"]),
+    })
+}
+
+/// `mysql://user:pass@host:port/db?options` (user and password percent-encoded). Other schemes: None.
+pub fn parse_url(url: &str) -> Option<Target> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "mysql" | "mariadb") {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    // The password may hold an unencoded `@` or `/`: the host starts after the last `@`.
+    let (auth, hostpart) = rest.rsplit_once('@').unwrap_or(("", rest));
+    let (user, pass) = auth.split_once(':').unwrap_or((auth, ""));
+    let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, ""));
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => (h, p.parse().ok()?),
+        _ => (hostport, DEFAULT_PORT),
+    };
+    Some(Target {
+        host: if host.is_empty() { "127.0.0.1".into() } else { host.into() },
+        port,
+        user: decode(user),
+        pass: decode(pass),
+        db: decode(db.trim_end_matches('/')),
+    })
+}
+
+/// Percent-decoding (`%40` → `@`); a broken escape stays as written.
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Hosts whose traffic stays on this computer (Docker's published ports included): the only safe ones without TLS.
+pub fn is_local(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.is_empty()
+        || h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A MySQL identifier in backticks (a backtick inside doubled).
+pub fn quote(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// Rows a table page holds.
+pub const PAGE: usize = 200;
+/// Longest cell text kept (characters); the grid cuts columns much shorter anyway.
+const MAX_CELL: usize = 500;
+/// Schemas of the server itself: not listed.
+const SYSTEM: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
+
+/// One page of a table: a page past the end has no rows; `more` says another page follows.
+#[derive(Debug, Default, PartialEq)]
+pub struct Page {
+    pub columns: Vec<String>,
+    pub numeric: Vec<bool>,
+    /// None: SQL NULL.
+    pub rows: Vec<Vec<Option<String>>>,
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Table {
+    pub name: String,
+    pub view: bool,
+    /// The server's estimate (InnoDB's is approximate); None for views.
+    pub rows: Option<u64>,
+}
+
+pub struct Client {
+    conn: mysql::Conn,
+    pass: String,
+}
+
+/// Connects read-only: the session refuses writes (`SET SESSION TRANSACTION READ ONLY`), and statements stop after
+/// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`).
+pub fn connect(t: &Target) -> Result<Client, String> {
+    let opts = mysql::OptsBuilder::new()
+        .ip_or_hostname(Some(t.host.clone()))
+        .tcp_port(t.port)
+        .user(Some(t.user.clone()).filter(|u| !u.is_empty()))
+        .pass(Some(t.pass.clone()).filter(|p| !p.is_empty()))
+        .prefer_socket(false)
+        .tcp_connect_timeout(Some(Duration::from_secs(5)))
+        .read_timeout(Some(Duration::from_secs(30)))
+        .write_timeout(Some(Duration::from_secs(30)))
+        .init(vec!["SET NAMES utf8mb4", "SET SESSION TRANSACTION READ ONLY"]);
+    let mut conn = mysql::Conn::new(opts).map_err(|e| clean(e, &t.pass))?;
+    // One of the two exists; the other fails harmlessly.
+    let _ = conn.query_drop("SET SESSION max_execution_time = 15000");
+    let _ = conn.query_drop("SET SESSION max_statement_time = 15");
+    Ok(Client { conn, pass: t.pass.clone() })
+}
+
+/// The driver's error as text, the password masked (errors may echo what was sent).
+fn clean(e: mysql::Error, pass: &str) -> String {
+    let s = match e {
+        mysql::Error::MySqlError(e) => e.message,
+        mysql::Error::DriverError(e) => e.to_string(),
+        mysql::Error::IoError(e) => e.to_string(),
+        e => e.to_string(),
+    };
+    if pass.is_empty() { s } else { s.replace(pass, "•••") }
+}
+
+impl Client {
+    pub fn databases(&mut self) -> Result<Vec<String>, String> {
+        let all: Vec<String> = self.conn.query("SHOW DATABASES").map_err(|e| clean(e, &self.pass))?;
+        Ok(all.into_iter().filter(|d| !SYSTEM.contains(&d.as_str())).collect())
+    }
+
+    pub fn tables(&mut self, db: &str) -> Result<Vec<Table>, String> {
+        let rows: Vec<(String, String, Option<u64>)> = self
+            .conn
+            .exec(
+                "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? \
+                 ORDER BY TABLE_NAME",
+                (db,),
+            )
+            .map_err(|e| clean(e, &self.pass))?;
+        Ok(rows.into_iter().map(|(name, kind, rows)| Table { name, view: kind == "VIEW", rows }).collect())
+    }
+
+    /// Rows `offset..offset + PAGE` in the server's order. ponytail: no ORDER BY, so pages of a table that changes
+    /// meanwhile may shift; order by the primary key when that bites.
+    /// Plain text protocol: every cell arrives as text.
+    pub fn page(&mut self, db: &str, table: &str, offset: usize) -> Result<Page, String> {
+        let sql = page_sql(db, table, offset);
+        let mut result = self.conn.query_iter(sql).map_err(|e| clean(e, &self.pass))?;
+        let cols = result.columns();
+        let cols = cols.as_ref();
+        let columns = cols.iter().map(|c| c.name_str().into_owned()).collect();
+        let numeric = cols.iter().map(|c| is_numeric(c.column_type())).collect();
+        let binary: Vec<bool> = cols.iter().map(|c| c.character_set() == 63 && is_bytes(c.column_type())).collect();
+        let mut rows = Vec::new();
+        for row in result.by_ref() {
+            let row = row.map_err(|e| clean(e, &self.pass))?;
+            rows.push(row.unwrap().into_iter().zip(&binary).map(|(v, &bin)| cell(v, bin)).collect());
+        }
+        drop(result);
+        let more = rows.len() > PAGE;
+        rows.truncate(PAGE);
+        Ok(Page { columns, numeric, rows, more })
+    }
+}
+
+/// One row more than a page: tells whether another page follows.
+pub fn page_sql(db: &str, table: &str, offset: usize) -> String {
+    format!("SELECT * FROM {}.{} LIMIT {} OFFSET {offset}", quote(db), quote(table), PAGE + 1)
+}
+
+fn is_numeric(t: mysql::consts::ColumnType) -> bool {
+    use mysql::consts::ColumnType as C;
+    matches!(
+        t,
+        C::MYSQL_TYPE_TINY
+            | C::MYSQL_TYPE_SHORT
+            | C::MYSQL_TYPE_LONG
+            | C::MYSQL_TYPE_INT24
+            | C::MYSQL_TYPE_LONGLONG
+            | C::MYSQL_TYPE_FLOAT
+            | C::MYSQL_TYPE_DOUBLE
+            | C::MYSQL_TYPE_DECIMAL
+            | C::MYSQL_TYPE_NEWDECIMAL
+    )
+}
+
+/// String and blob types: with the binary charset they hold bytes (BLOB, BINARY, VARBINARY). Dates, JSON and
+/// numbers report that charset too, but arrive as text.
+fn is_bytes(t: mysql::consts::ColumnType) -> bool {
+    use mysql::consts::ColumnType as C;
+    matches!(
+        t,
+        C::MYSQL_TYPE_TINY_BLOB
+            | C::MYSQL_TYPE_MEDIUM_BLOB
+            | C::MYSQL_TYPE_LONG_BLOB
+            | C::MYSQL_TYPE_BLOB
+            | C::MYSQL_TYPE_STRING
+            | C::MYSQL_TYPE_VAR_STRING
+            | C::MYSQL_TYPE_VARCHAR
+            | C::MYSQL_TYPE_GEOMETRY
+    )
+}
+
+/// A cell as text: binary columns as their size, long text cut, line breaks shown as ↵.
+fn cell(v: mysql::Value, binary: bool) -> Option<String> {
+    let mysql::Value::Bytes(b) = v else {
+        return match v {
+            mysql::Value::NULL => None,
+            v => Some(v.as_sql(true)),
+        };
+    };
+    if binary {
+        return Some(format!("(binary, {} B)", b.len()));
+    }
+    let s = String::from_utf8_lossy(&b);
+    let mut s: String = s.chars().take(MAX_CELL).collect();
+    if s.len() < b.len() && s.chars().count() == MAX_CELL {
+        s.push('…');
+    }
+    Some(s.replace("\r\n", " ↵ ").replace('\n', " ↵ "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(text: &str) -> HashMap<String, String> {
+        let mut v = HashMap::new();
+        parse_env(text, &mut v);
+        v
+    }
+
+    #[test]
+    fn env_values_unquote_and_expand() {
+        let v = env(
+            "# comment\nexport A=1\nB = 'x ${A}' \nC=\"a\\\"b ${A}\" # c\nD=plain # comment\nE=${A}${MISSING}2\n bad key=1",
+        );
+        assert_eq!(v["A"], "1");
+        assert_eq!(v["B"], "x ${A}");
+        assert_eq!(v["C"], "a\"b 1");
+        assert_eq!(v["D"], "plain");
+        assert_eq!(v["E"], "12");
+        assert!(!v.contains_key("bad key"));
+    }
+
+    #[test]
+    fn database_url_decodes_its_parts() {
+        let t = parse_url("mysql://app:p%40ss%2Fw0rd@db.local:3307/shop?serverVersion=8.0&charset=utf8mb4").unwrap();
+        assert_eq!((t.host.as_str(), t.port, t.user.as_str()), ("db.local", 3307, "app"));
+        assert_eq!((t.pass.as_str(), t.db.as_str()), ("p@ss/w0rd", "shop"));
+        // An unencoded @ in the password: the host comes after the last one.
+        let t = parse_url("mariadb://root:a@b@127.0.0.1/x").unwrap();
+        assert_eq!((t.pass.as_str(), t.host.as_str(), t.port), ("a@b", "127.0.0.1", 3306));
+        assert!(parse_url("postgresql://u:p@h/db").is_none());
+        assert!(parse_url("mysql://u:p@h:port/db").is_none());
+        // The password never shows in Debug (logs).
+        assert!(!format!("{t:?}").contains("a@b"));
+    }
+
+    #[test]
+    fn env_local_overrides_and_db_keys_work() {
+        let mut v = env("DATABASE_URL=\"mysql://u:p@h/a\"");
+        parse_env("DATABASE_URL=mysql://u:p@h/b", &mut v);
+        assert_eq!(from_vars(&v).unwrap().db, "b");
+        let v =
+            env("DB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3310\nDB_DATABASE=app\nDB_USERNAME=me\nDB_PASSWORD=");
+        let t = from_vars(&v).unwrap();
+        assert_eq!((t.port, t.db.as_str(), t.user.as_str(), t.pass.as_str()), (3310, "app", "me", ""));
+        assert!(from_vars(&env("DB_CONNECTION=pgsql\nDB_HOST=h")).is_none());
+        assert!(from_vars(&env("APP_ENV=dev")).is_none());
+    }
+
+    #[test]
+    fn only_loopback_is_local() {
+        assert!(is_local("localhost") && is_local("127.0.0.1") && is_local("127.0.0.2") && is_local("[::1]"));
+        assert!(!is_local("db") && !is_local("10.0.0.5") && !is_local("db.example.com"));
+    }
+
+    #[test]
+    fn identifiers_are_quoted() {
+        assert_eq!(quote("odd`name"), "`odd``name`");
+        assert_eq!(page_sql("shop", "a`b", 400), "SELECT * FROM `shop`.`a``b` LIMIT 201 OFFSET 400");
+    }
+}

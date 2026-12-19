@@ -31,6 +31,8 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 # The PDF preview's rasterizer (MIT/Apache-2.0, pure Rust, CPU); embeds the 14 standard fonts and the CJK cmaps.
 hayro = "0.10"
+# The Database panel's MySQL / MariaDB client (MIT/Apache-2.0): blocking, pure Rust, no TLS backend yet.
+mysql = { version = "28", default-features = false, features = ["minimal-rust"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same version gpui uses; only to see whether the compositor offers blur (blur.rs).

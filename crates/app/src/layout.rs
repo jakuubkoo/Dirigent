@@ -12,10 +12,11 @@ pub enum Panel {
     #[default]
     Changes,
     Search,
+    Database,
 }
 
 /// Order of the tabs inside a dock.
-pub const PANELS: [Panel; 4] = [Panel::Sessions, Panel::Files, Panel::Changes, Panel::Search];
+pub const PANELS: [Panel; 5] = [Panel::Sessions, Panel::Files, Panel::Changes, Panel::Search, Panel::Database];
 
 impl Panel {
     pub fn label(self) -> &'static str {
@@ -24,6 +25,7 @@ impl Panel {
             Panel::Files => "Files",
             Panel::Changes => "Changes",
             Panel::Search => "Search",
+            Panel::Database => "Database",
         }
     }
 
@@ -65,6 +67,7 @@ pub struct Layout {
     pub files: Dock,
     pub changes: Dock,
     pub search: Dock,
+    pub database: Dock,
     pub left_width: u32,
     pub right_width: u32,
 }
@@ -76,6 +79,7 @@ impl Default for Layout {
             files: Dock::Right,
             changes: Dock::Right,
             search: Dock::Right,
+            database: Dock::Right,
             left_width: 220,
             right_width: 340,
         }
@@ -89,6 +93,7 @@ impl Layout {
             Panel::Files => self.files,
             Panel::Changes => self.changes,
             Panel::Search => self.search,
+            Panel::Database => self.database,
         }
     }
 
@@ -98,6 +103,7 @@ impl Layout {
             Panel::Files => &mut self.files,
             Panel::Changes => &mut self.changes,
             Panel::Search => &mut self.search,
+            Panel::Database => &mut self.database,
         } = d;
     }
 
@@ -151,12 +157,18 @@ mod tests {
     fn panels_docks_and_widths() {
         let mut l = Layout::default();
         assert_eq!(l.panels(Dock::Left).collect::<Vec<_>>(), [Panel::Sessions]);
-        assert_eq!(l.panels(Dock::Right).collect::<Vec<_>>(), [Panel::Files, Panel::Changes, Panel::Search]);
+        assert_eq!(
+            l.panels(Dock::Right).collect::<Vec<_>>(),
+            [Panel::Files, Panel::Changes, Panel::Search, Panel::Database]
+        );
         // Files on the left, Sessions on the right.
         l.set_dock(Panel::Files, Dock::Left);
         l.set_dock(Panel::Sessions, Dock::Right);
         assert_eq!(l.panels(Dock::Left).collect::<Vec<_>>(), [Panel::Files]);
-        assert_eq!(l.panels(Dock::Right).collect::<Vec<_>>(), [Panel::Sessions, Panel::Changes, Panel::Search]);
+        assert_eq!(
+            l.panels(Dock::Right).collect::<Vec<_>>(),
+            [Panel::Sessions, Panel::Changes, Panel::Search, Panel::Database]
+        );
         // The active panel moved away: the dock's first one; an empty dock shows nothing.
         assert_eq!(l.shown(Dock::Left, Panel::Sessions), Some(Panel::Files));
         assert_eq!(l.shown(Dock::Right, Panel::Search), Some(Panel::Search));
