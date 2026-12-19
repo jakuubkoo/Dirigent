@@ -6,6 +6,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
 ### Added
 
 - Terminal look (#73): Settings → Terminal → Cursor (block, bar or underline), Blinking cursor, and Line height
@@ -440,7 +442,8 @@ The first release: a native Linux app (Wayland and X11) for running many Claude 
   - Prebuilt Linux x86_64 tarballs with `install.sh --prebuilt` and SHA256 checksums.
   - CI checks formatting, clippy, tests, licenses and RustSec advisories.
 
-[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.3.0...v0.4.0
