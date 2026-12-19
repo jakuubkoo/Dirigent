@@ -31,15 +31,15 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// `size`: the font size in px at 100 % (Settings → Terminal), scaled by the UI zoom; the line height stays a
-    /// whole pixel.
-    pub fn new(window: &mut Window, size: f32) -> Self {
+    /// `size`: the font size in px at 100 % (Settings → Terminal), scaled by the UI zoom; `line`: the line height
+    /// as a multiple of it, kept a whole pixel.
+    pub fn new(window: &mut Window, size: f32, line: f32) -> Self {
         let font = font(MONO_FONT);
         let font_size = z(size);
         let ts = window.text_system();
         let id = ts.resolve_font(&font);
         let cell_width = ts.advance(id, font_size, 'm').map(|s| s.width).unwrap_or(font_size * 0.6);
-        let line_height = gpui::px((f32::from(font_size) * 1.2).round()); // unscaled: font_size already is
+        let line_height = gpui::px((f32::from(font_size) * line).round()); // unscaled: font_size already is
         Self { font, font_size, cell_width, line_height }
     }
 }
@@ -106,6 +106,8 @@ pub struct TerminalElement {
     drag: Option<WeakEntity<TerminalView>>,
     /// Find bar open: its regex (the viewport is matched under the lock in prepaint) and the current match.
     find: Option<(Rc<RefCell<RegexSearch>>, Option<Match>)>,
+    /// A blinking cursor in its off phase: not drawn.
+    cursor_off: bool,
 }
 
 impl TerminalElement {
@@ -116,8 +118,9 @@ impl TerminalElement {
         hover: Option<(GridPoint, GridPoint)>,
         drag: Option<WeakEntity<TerminalView>>,
         find: Option<(Rc<RefCell<RegexSearch>>, Option<Match>)>,
+        cursor_off: bool,
     ) -> Self {
-        Self { session, m, bounds, hover, drag, find }
+        Self { session, m, bounds, hover, drag, find, cursor_off }
     }
 }
 
@@ -186,7 +189,8 @@ impl Element for TerminalElement {
             let screen_lines = term.screen_lines();
             let cur = content.cursor;
             let cur_row = cur.point.line.0 + offset;
-            let cur_visible = cur.shape != CursorShape::Hidden && (0..screen_lines as i32).contains(&cur_row);
+            let cur_visible =
+                !self.cursor_off && cur.shape != CursorShape::Hidden && (0..screen_lines as i32).contains(&cur_row);
             let cur_at = (cur_row as usize, cur.point.column.0);
             // Only with a selection / a hovered link: no extra work per cell otherwise.
             let selection = content.selection;

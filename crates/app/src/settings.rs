@@ -42,6 +42,16 @@ pub enum Backdrop {
     Mica,
 }
 
+/// The terminal cursor when the running program doesn't ask for one (vim and Claude Code may change it).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Cursor {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
 /// How a review comment shows in the diff: Card = a box under its line (title, actions, text); Row = one compact
 /// row under its line.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,6 +155,11 @@ pub struct Settings {
     /// `terminal.ctrl_t_new_terminal`: Ctrl+T opens another terminal in the session; off, it reaches the shell and
     /// Claude Code (its task list toggle) as before.
     pub ctrl_t_new_terminal: bool,
+    /// `terminal.cursor`, `terminal.cursor_blink`: the default cursor; a program can still set its own.
+    pub cursor: Cursor,
+    pub cursor_blink: bool,
+    /// `terminal.line_height`: line height as a multiple of the font size, for the terminal, editor and diffs.
+    pub line_height: f32,
     pub notifications: Notifications,
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
@@ -181,6 +196,7 @@ pub struct Settings {
 
 pub const FONT_SIZE: (f32, f32) = (8., 32.);
 pub const SCROLLBACK: (usize, usize) = (0, 100_000);
+pub const LINE_HEIGHT: (f32, f32) = (1., 2.);
 pub const UI_ZOOM: (u32, u32) = (50, 200);
 pub const FETCH_MINUTES: (u32, u32) = (0, 120);
 /// Ctrl+= / Ctrl+- step, percent.
@@ -225,6 +241,9 @@ impl Default for Settings {
             scrollback: 10_000,
             shell: Shell::Auto,
             ctrl_t_new_terminal: true,
+            cursor: Cursor::Block,
+            cursor_blink: false,
+            line_height: 1.2,
             notifications: Notifications::default(),
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
@@ -254,7 +273,7 @@ const KEYS: &[(&str, &[&str])] = &[
         "general",
         &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates", "limits_remaining"],
     ),
-    ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal"]),
+    ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal", "cursor", "cursor_blink", "line_height"]),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
@@ -263,6 +282,17 @@ const KEYS: &[(&str, &[&str])] = &[
 ];
 
 impl Settings {
+    /// The terminal's default cursor style (a program can set another).
+    pub fn cursor_style(&self) -> session::alacritty_terminal::vte::ansi::CursorStyle {
+        use session::alacritty_terminal::vte::ansi::CursorShape as Shape;
+        let shape = match self.cursor {
+            Cursor::Block => Shape::Block,
+            Cursor::Bar => Shape::Beam,
+            Cursor::Underline => Shape::Underline,
+        };
+        session::alacritty_terminal::vte::ansi::CursorStyle { shape, blinking: self.cursor_blink }
+    }
+
     /// Only the values that differ from the defaults (a later default change reaches everyone who never set it;
     /// a reset removes the key). Nothing set: `{}`.
     pub fn to_json(&self) -> String {
@@ -282,6 +312,9 @@ impl Settings {
                     "scrollback": s.scrollback,
                     "shell": s.shell,
                     "ctrl_t_new_terminal": s.ctrl_t_new_terminal,
+                    "cursor": s.cursor,
+                    "cursor_blink": s.cursor_blink,
+                    "line_height": s.line_height,
                 },
                 "notifications": {
                     "needs_you": s.notifications.needs_you,
@@ -394,6 +427,11 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             |_| true,
         ),
         ctrl_t_new_terminal: g.get("terminal", "ctrl_t_new_terminal", d.ctrl_t_new_terminal, "true or false", |_| true),
+        cursor: g.get("terminal", "cursor", d.cursor, "\"block\", \"bar\" or \"underline\"", |_| true),
+        cursor_blink: g.get("terminal", "cursor_blink", d.cursor_blink, "true or false", |_| true),
+        line_height: g.get("terminal", "line_height", d.line_height, "a number 1–2", |n: &f32| {
+            (LINE_HEIGHT.0..=LINE_HEIGHT.1).contains(n)
+        }),
         notifications: Notifications {
             needs_you: g.get("notifications", "needs_you", d.notifications.needs_you, "true or false", |_| true),
             done: g.get("notifications", "done", d.notifications.done, "true or false", |_| true),
@@ -757,6 +795,9 @@ mod tests {
             ctrl_t_new_terminal: false,
             notifications: Notifications { needs_you: false, done: true, sound: true },
             diff_mode: DiffMode::Split,
+            cursor: Cursor::Underline,
+            cursor_blink: true,
+            line_height: 1.5,
             split_style: SplitStyle::Classic,
             diff_engine: DiffEngine::Word,
             comment_style: CommentStyle::Row,
@@ -945,7 +986,7 @@ mod tests {
     #[test]
     fn unknown_sections_and_keys_are_written_back() {
         let text = r#"{"themes": {"name": "nord", "list": [1, 2]}, "git": {"fetch_minutes": 5, "auto_prune": true},
-            "terminal": {"cursor": "beam"}}"#;
+            "terminal": {"bell": "visual"}}"#;
         let p = parse(text, &Settings::default());
         assert_eq!(p.settings.fetch_minutes, 5);
         assert_eq!(p.notes.len(), 3, "{:?}", p.notes);
@@ -956,7 +997,7 @@ mod tests {
         let saved: Value = serde_json::from_str(&s.to_json()).unwrap();
         assert_eq!(saved["themes"], json!({"name": "nord", "list": [1, 2]}));
         assert_eq!(saved["git"], json!({"fetch_minutes": 5, "auto_prune": true}));
-        assert_eq!(saved["terminal"], json!({"font_size": 16.0, "cursor": "beam"}));
+        assert_eq!(saved["terminal"], json!({"font_size": 16.0, "bell": "visual"}));
         // Read back by this build: the same settings and the same extras.
         assert_eq!(parse(&s.to_json(), &Settings::default()).settings, s);
         // Only an unknown key in a section that's otherwise all defaults: the section stays for it.
