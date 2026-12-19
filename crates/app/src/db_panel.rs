@@ -2,19 +2,22 @@
 //! databases and tables; a table opens over the terminal as a read-only, paged grid (`TableView`). Connects only on
 //! a click. Queries run on the background executor, one at a time per connection.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    ClickEvent, Context, FocusHandle, Focusable, KeyDownEvent, Pixels, SharedString, Task, UniformListScrollHandle,
-    WeakEntity, Window, div, prelude::*,
+    ClickEvent, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, Pixels, SharedString, Task, TextLayout,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 
 use crate::db::{self, Target};
 use crate::files_panel::{Grid, MAX_COLUMN_CHARS, table_grid};
 use crate::line_edit::{Edit, LineEdit};
 use crate::scrollbar;
-use crate::theme::{self, height, radius, space, text_size, z};
+use crate::text_area::{Key, TextArea};
+use crate::theme::{self, MONO_FONT, height, radius, space, text_size, z};
 use crate::ui::{self, icon, tip};
 use crate::workspace::Workspace;
 
@@ -207,7 +210,22 @@ impl DbPanel {
         let (ws, client, db) = (self.workspace.clone(), client.clone(), s.name.clone());
         // Deferred: the workspace updates this panel while showing it.
         window.defer(cx, move |window, cx| {
-            let _ = ws.update(cx, |w, cx| w.open_db_table(client, db, table, window, cx));
+            let _ = ws.update(cx, |w, cx| w.open_db_view(client, db, Some(table), window, cx));
+        });
+    }
+
+    /// The header's Query: an empty editor in the expanded database (else the project's).
+    fn new_query(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Conn::On(client) = &self.conn else { return };
+        let db = self
+            .schemas
+            .iter()
+            .find(|s| s.open)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| self.fields[4].text.trim().to_string());
+        let (ws, client) = (self.workspace.clone(), client.clone());
+        window.defer(cx, move |window, cx| {
+            let _ = ws.update(cx, |w, cx| w.open_db_view(client, db, None, window, cx));
         });
     }
 
@@ -468,6 +486,11 @@ impl Render for DbPanel {
                     .child(format!("{}@{}:{}", target.user, target.host, target.port)),
             )
             .child(
+                ui::button("db-new-query", "Query", false, true)
+                    .tooltip(tip("A SQL editor over the terminal (read-only)"))
+                    .on_click(cx.listener(|p, _: &ClickEvent, window, cx| p.new_query(window, cx))),
+            )
+            .child(
                 ui::button("db-disconnect", "Disconnect", false, true)
                     .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.disconnect(cx))),
             );
@@ -475,12 +498,20 @@ impl Render for DbPanel {
     }
 }
 
-/// A table over the terminal: one page of rows at a time, Previous / Next.
+/// Over the terminal: a table (one page at a time, Previous / Next), or a query editor and its result.
 pub struct TableView {
     client: Shared,
     workspace: WeakEntity<Workspace>,
     pub db: String,
-    pub table: String,
+    /// The table being paged; None: a query.
+    pub table: Option<String>,
+    /// Query mode: the statement being edited.
+    query: Option<TextArea>,
+    /// This frame's editor line layouts (clicks, cursor).
+    layouts: Rc<RefCell<Vec<TextLayout>>>,
+    /// The statement behind `raw` (what Send to Claude sends with it).
+    ran: String,
+    raw: Option<Result<db::Page, String>>,
     offset: usize,
     page: Option<Result<GridPage, String>>,
     loading: bool,
@@ -501,11 +532,12 @@ type GridPage = (Arc<Vec<Vec<SharedString>>>, Arc<Vec<(usize, bool)>>, bool);
 const NULL: &str = "NULL";
 
 impl TableView {
+    /// `table`: page through it; None: an empty query editor in `db`.
     pub fn new(
         client: Shared,
         workspace: WeakEntity<Workspace>,
         db: String,
-        table: String,
+        table: Option<String>,
         m: &crate::terminal_element::Metrics,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -513,7 +545,11 @@ impl TableView {
             client,
             workspace,
             db,
+            query: table.is_none().then(TextArea::default),
             table,
+            layouts: Default::default(),
+            ran: String::new(),
+            raw: None,
             offset: 0,
             page: None,
             loading: false,
@@ -526,7 +562,9 @@ impl TableView {
             font_size: m.font_size - z(1.),
             _task: None,
         };
-        v.load(0, cx);
+        if v.table.is_some() {
+            v.load(0, cx);
+        }
         v
     }
 
@@ -543,36 +581,96 @@ impl TableView {
         });
     }
 
-    fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        let m = ks.modifiers;
-        let close = (ks.key == "escape" && !m.modified()) || (ks.key == "w" && m.control && !m.alt && !m.shift);
-        if close {
-            self.close(window, cx);
-            cx.stop_propagation();
-        }
+    /// The table's Query button: an editor with a SELECT of it, run at once.
+    fn open_query(&mut self, cx: &mut Context<Self>) {
+        let Some(table) = self.table.take() else { return };
+        let mut area = TextArea::default();
+        area.set_text(&format!("SELECT * FROM {} LIMIT 100", db::quote(&table)));
+        self.query = Some(area);
+        self.run(cx);
+    }
+
+    fn run(&mut self, cx: &mut Context<Self>) {
+        let Some(sql) = self.query.as_ref().map(|q| q.text.trim().to_string()).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        self.fetch(sql, cx, |c, db, sql| c.query(db, sql), 0);
     }
 
     fn load(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let Some(table) = &self.table else { return };
+        let sql = db::page_sql(&self.db, table, offset);
+        let table = table.clone();
+        self.fetch(sql, cx, move |c, db, _| c.page(db, &table, offset), offset);
+    }
+
+    /// Runs `f` off the UI thread and shows what it returns.
+    fn fetch(
+        &mut self,
+        sql: String,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut db::Client, &str, &str) -> Result<db::Page, String> + Send + 'static,
+        offset: usize,
+    ) {
         self.loading = true;
         cx.notify();
-        let (client, db, table) = (self.client.clone(), self.db.clone(), self.table.clone());
+        let (client, db) = (self.client.clone(), self.db.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
-            let page =
-                cx.background_executor().spawn(async move { with(&client, |c| c.page(&db, &table, offset)) }).await;
+            let s = sql.clone();
+            let page = cx.background_executor().spawn(async move { with(&client, |c| f(c, &db, &s)) }).await;
             let _ = this.update(cx, |v, cx| {
                 v.loading = false;
-                match page {
-                    Ok(p) => {
-                        v.offset = offset;
-                        v.page = Some(Ok(grid_rows(p)));
-                        v.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
-                    }
-                    Err(e) => v.page = Some(Err(e)),
+                v.ran = sql;
+                v.page = Some(page.clone().map(grid_rows));
+                if page.is_ok() {
+                    v.offset = offset;
+                    v.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
                 }
+                v.raw = Some(page);
                 cx.notify();
             });
         }));
+    }
+
+    /// The statement and its result (or error) into the session's Claude prompt.
+    fn send(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(raw) = &self.raw else { return };
+        let text = db::prompt(&self.db, &self.ran, raw);
+        let ws = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = ws.update(cx, |w, cx| w.send_to_claude(text, window, cx));
+        });
+    }
+
+    fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let (ctrl, shift) = (crate::keys::ctrl(ks), ks.modifiers.shift);
+        if (ks.key == "escape" && !ks.modifiers.modified()) || (ks.key == "w" && ctrl && !shift) {
+            self.close(window, cx);
+        } else if ks.key == "enter" && ctrl {
+            self.run(cx);
+        } else if let Some(area) = &mut self.query {
+            let result = if ctrl && ks.key == "v" {
+                match cx.read_from_clipboard().and_then(|c| c.text()) {
+                    Some(text) => {
+                        area.insert(&text, false);
+                        Key::Changed
+                    }
+                    None => Key::Ignored,
+                }
+            } else {
+                area.key(&ks.key, ks.key_char.as_deref(), ctrl, shift)
+            };
+            match result {
+                Key::Ignored => return,
+                Key::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Key::Changed | Key::Moved => {}
+            }
+            cx.notify();
+        } else {
+            return;
+        }
+        cx.stop_propagation();
     }
 }
 
@@ -604,20 +702,62 @@ impl Focusable for TableView {
     }
 }
 
+/// A small square icon button with a tooltip.
+fn icon_button(id: &'static str, glyph: &'static str, hint: &'static str) -> gpui::Stateful<gpui::Div> {
+    let t = theme::get();
+    div()
+        .id(id)
+        .p(z(space::XS))
+        .rounded(z(radius::SM))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.bg.hover))
+        .tooltip(tip(hint))
+        .child(ui::icon(glyph, 13., t.text.muted))
+}
+
 impl Render for TableView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::get();
         let (shown, more) = match &self.page {
             Some(Ok((rows, _, more))) => (rows.len() - 1, *more),
             _ => (0, false),
         };
-        let range = match shown {
-            0 if self.offset == 0 => "No rows".to_string(),
-            0 => format!("Past the last row ({})", self.offset),
-            n => format!("Rows {}–{}", self.offset + 1, self.offset + n),
+        let querying = self.query.is_some();
+        let status = match (self.loading, &self.page) {
+            (true, _) => "Running…".to_string(),
+            (false, None) => "Ctrl+Enter runs".to_string(),
+            (false, Some(Err(_))) => "Failed".to_string(),
+            (false, Some(Ok(_))) if querying => match (shown, more) {
+                (0, _) => "No rows".to_string(),
+                (1, _) => "1 row".to_string(),
+                (n, false) => format!("{n} rows"),
+                (n, true) => format!("First {n} rows"),
+            },
+            (false, Some(Ok(_))) => match shown {
+                0 if self.offset == 0 => "No rows".to_string(),
+                0 => format!("Past the last row ({})", self.offset),
+                n => format!("Rows {}–{}", self.offset + 1, self.offset + n),
+            },
         };
         let (prev, next) = (self.offset > 0 && !self.loading, more && !self.loading);
         let offset = self.offset;
+        let can_send = self.raw.is_some() && !self.loading;
+        let title = match &self.table {
+            Some(table) => div()
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .child(ui::icon(icon::TABLE, 14., t.text.muted))
+                .child(div().text_color(t.text.dim).child(format!("{}.", self.db)))
+                .child(div().text_color(t.text.primary).font_weight(gpui::FontWeight::SEMIBOLD).child(table.clone())),
+            None => div()
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .child(ui::icon(icon::DATABASE, 14., t.text.muted))
+                .child(div().text_color(t.text.primary).font_weight(gpui::FontWeight::SEMIBOLD).child("Query"))
+                .when(!self.db.is_empty(), |d| d.child(div().text_color(t.text.dim).child(format!("in {}", self.db)))),
+        };
         let header = div()
             .flex()
             .flex_none()
@@ -627,53 +767,87 @@ impl Render for TableView {
             .py(z(space::SM))
             .border_b_1()
             .border_color(t.border.subtle)
-            .child(ui::icon(icon::TABLE, 14., t.text.muted))
-            .child(div().text_color(t.text.dim).child(format!("{}.", self.db)))
-            .child(div().text_color(t.text.primary).font_weight(gpui::FontWeight::SEMIBOLD).child(self.table.clone()))
+            .child(title)
             .child(div().flex_1())
-            .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(if self.loading {
-                "Loading…".to_string()
-            } else {
-                range
-            }))
-            .child(ui::button("db-prev", "Previous", false, prev).when(prev, |b| {
-                b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.load(offset.saturating_sub(db::PAGE), cx)))
-            }))
-            .child(
-                ui::button("db-next", "Next", false, next).when(next, |b| {
+            .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(status))
+            .when(!querying, |d| {
+                d.child(ui::button("db-prev", "Previous", false, prev).when(prev, |b| {
+                    b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.load(offset.saturating_sub(db::PAGE), cx)))
+                }))
+                .child(ui::button("db-next", "Next", false, next).when(next, |b| {
                     b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.load(offset + db::PAGE, cx)))
-                }),
-            )
+                }))
+                .child(
+                    icon_button("db-reload", icon::REFRESH, "Reload")
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.load(offset, cx))),
+                )
+                .child(
+                    ui::button("db-query", "Query", false, true)
+                        .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.open_query(cx))),
+                )
+            })
+            .when(querying, |d| {
+                d.child(
+                    ui::button("db-run", "Run", false, !self.loading)
+                        .when(!self.loading, |b| b.on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.run(cx)))),
+                )
+            })
+            .child(ui::button("db-send", "Send to Claude", true, can_send).when(can_send, |b| {
+                b.on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.send(window, cx)))
+                    .tooltip(tip("Paste the statement and up to 50 result rows into Claude's prompt"))
+            }))
             .child(
-                div()
-                    .id("db-reload")
-                    .p(z(space::XS))
-                    .rounded(z(radius::SM))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg.hover))
-                    .tooltip(tip("Reload"))
-                    .child(ui::icon(icon::REFRESH, 13., t.text.muted))
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.load(offset, cx))),
-            )
-            .child(
-                div()
-                    .id("db-close")
-                    .p(z(space::XS))
-                    .rounded(z(radius::SM))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg.hover))
-                    .tooltip(tip("Close  Esc"))
-                    .child(ui::icon(icon::CLOSE, 13., t.text.muted))
+                icon_button("db-close", icon::CLOSE, "Close  Esc")
                     .on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.close(window, cx))),
             );
+        let editor = self.query.as_ref().map(|area| {
+            let focused = self.focus.is_focused(window);
+            div()
+                .flex_none()
+                .p(z(space::MD))
+                .border_b_1()
+                .border_color(t.border.subtle)
+                .font_family(MONO_FONT)
+                .text_size(self.font_size)
+                .child(
+                    ui::text_area_box(
+                        "db-sql",
+                        area,
+                        &self.layouts,
+                        focused,
+                        (4, 12),
+                        true,
+                        self.line_height,
+                        |v: &mut Self| v.query.as_mut(),
+                        |v, window, cx| window.focus(&v.focus, cx),
+                        cx,
+                    )
+                    .when(area.text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(z(space::SM))
+                                .left(z(space::MD))
+                                .text_color(t.text.faint)
+                                .child("SELECT …  (Ctrl+Enter runs; read-only)"),
+                        )
+                    }),
+                )
+        });
         let body = match &self.page {
+            None if querying => div().into_any_element(),
             None => ui::note("Loading…").into_any_element(),
             Some(Err(e)) => ui::note(e.clone()).text_color(t.state.error).into_any_element(),
+            Some(Ok((rows, _, _))) if rows[0].is_empty() => ui::note("Done: no rows returned").into_any_element(),
             Some(Ok((rows, widths, more))) => table_grid(
                 Grid {
                     rows: rows.clone(),
                     widths: widths.clone(),
-                    footer: more.then_some("… more rows: Next"),
+                    footer: more.then_some(if querying {
+                        "… more rows: add a LIMIT or a WHERE to see others"
+                    } else {
+                        "… more rows: Next"
+                    }),
                     dim: Some(NULL),
                     line_height: self.line_height,
                     cell_width: self.cell_width,
@@ -695,6 +869,7 @@ impl Render for TableView {
             .bg(t.bg.base)
             .text_size(z(text_size::SM))
             .child(header)
+            .children(editor)
             .child(body)
     }
 }

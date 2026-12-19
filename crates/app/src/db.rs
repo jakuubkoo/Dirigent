@@ -174,7 +174,7 @@ const MAX_CELL: usize = 500;
 const SYSTEM: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
 
 /// One page of a table: a page past the end has no rows; `more` says another page follows.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Page {
     pub columns: Vec<String>,
     pub numeric: Vec<bool>,
@@ -247,9 +247,23 @@ impl Client {
 
     /// Rows `offset..offset + PAGE` in the server's order. ponytail: no ORDER BY, so pages of a table that changes
     /// meanwhile may shift; order by the primary key when that bites.
-    /// Plain text protocol: every cell arrives as text.
     pub fn page(&mut self, db: &str, table: &str, offset: usize) -> Result<Page, String> {
-        let sql = page_sql(db, table, offset);
+        self.run(&page_sql(db, table, offset), PAGE)
+    }
+
+    /// A typed statement, in `db` (empty: none chosen). Writes fail: the session is read-only. Keeps the first
+    /// `QUERY_ROWS` rows of the first result.
+    pub fn query(&mut self, db: &str, sql: &str) -> Result<Page, String> {
+        if !db.is_empty() {
+            self.conn.query_drop(format!("USE {}", quote(db))).map_err(|e| clean(e, &self.pass))?;
+        }
+        self.run(sql, QUERY_ROWS)
+    }
+
+    /// Plain text protocol: every cell arrives as text. Reads `cap` rows and one more (for `more`).
+    /// ponytail: the rest of a bigger result is still read off the wire and dropped (the statement timeout bounds
+    /// it); cancel the query (KILL QUERY on a second connection) if that gets slow.
+    fn run(&mut self, sql: &str, cap: usize) -> Result<Page, String> {
         let mut result = self.conn.query_iter(sql).map_err(|e| clean(e, &self.pass))?;
         let cols = result.columns();
         let cols = cols.as_ref();
@@ -259,13 +273,50 @@ impl Client {
         let mut rows = Vec::new();
         for row in result.by_ref() {
             let row = row.map_err(|e| clean(e, &self.pass))?;
-            rows.push(row.unwrap().into_iter().zip(&binary).map(|(v, &bin)| cell(v, bin)).collect());
+            if rows.len() <= cap {
+                rows.push(row.unwrap().into_iter().zip(&binary).map(|(v, &bin)| cell(v, bin)).collect());
+            }
         }
         drop(result);
-        let more = rows.len() > PAGE;
-        rows.truncate(PAGE);
+        let more = rows.len() > cap;
+        rows.truncate(cap);
         Ok(Page { columns, numeric, rows, more })
     }
+}
+
+/// Rows a typed query shows.
+pub const QUERY_ROWS: usize = 1000;
+/// Rows of a result that go to Claude.
+const PROMPT_ROWS: usize = 50;
+
+/// What "Send to Claude" pastes: the statement and its result (a Markdown table of the first rows) or its error.
+pub fn prompt(db: &str, sql: &str, result: &Result<Page, String>) -> String {
+    let mut out = String::from("A query against the MySQL database");
+    if !db.is_empty() {
+        out.push_str(&format!(" `{db}`"));
+    }
+    out.push_str(&format!(":\n\n```sql\n{}\n```\n\n", sql.trim()));
+    match result {
+        Err(e) => out.push_str(&format!("It failed: {e}\n")),
+        Ok(p) if p.columns.is_empty() => out.push_str("It returned no rows.\n"),
+        Ok(p) => {
+            let n = p.rows.len();
+            let shown = n.min(PROMPT_ROWS);
+            out.push_str(&match (shown < n || p.more, n) {
+                (false, 1) => "Result (1 row):\n\n".to_string(),
+                (false, _) => format!("Result ({n} rows):\n\n"),
+                (true, _) => format!("Result (first {shown} rows of {}{}):\n\n", n, if p.more { "+" } else { "" }),
+            });
+            let esc = |c: &str| c.replace('|', "\\|");
+            let line = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
+            out.push_str(&line(p.columns.iter().map(|c| esc(c)).collect()));
+            out.push_str(&line(p.columns.iter().map(|_| "---".to_string()).collect()));
+            for r in &p.rows[..shown] {
+                out.push_str(&line(r.iter().map(|c| c.as_deref().map_or("NULL".into(), esc)).collect()));
+            }
+        }
+    }
+    out
 }
 
 /// One row more than a page: tells whether another page follows.
@@ -379,6 +430,20 @@ mod tests {
     fn only_loopback_is_local() {
         assert!(is_local("localhost") && is_local("127.0.0.1") && is_local("127.0.0.2") && is_local("[::1]"));
         assert!(!is_local("db") && !is_local("10.0.0.5") && !is_local("db.example.com"));
+    }
+
+    #[test]
+    fn prompt_has_the_statement_and_a_table() {
+        let p = Page {
+            columns: vec!["id".into(), "note".into()],
+            numeric: vec![true, false],
+            rows: vec![vec![Some("1".into()), Some("a|b".into())], vec![Some("2".into()), None]],
+            more: false,
+        };
+        let text = prompt("shop", " SELECT 1 ", &Ok(p));
+        assert!(text.starts_with("A query against the MySQL database `shop`:\n\n```sql\nSELECT 1\n```"));
+        assert!(text.contains("Result (2 rows):\n\n| id | note |\n| --- | --- |\n| 1 | a\\|b |\n| 2 | NULL |\n"));
+        assert!(prompt("", "x", &Err("boom".into())).ends_with("It failed: boom\n"));
     }
 
     #[test]

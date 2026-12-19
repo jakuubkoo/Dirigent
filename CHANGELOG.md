@@ -13,6 +13,9 @@ All notable changes to Dirigent are recorded here. The format follows
   it, then Connect. It lists the databases and their tables; a table opens over the terminal, 200 rows a page. The
   connection is read-only (the server refuses writes) and connects only when you click; the password stays in
   memory. No TLS yet.
+- Database queries (#99): Query (in the Database panel, or on an open table) opens a SQL editor over the terminal;
+  Ctrl+Enter runs it on the read-only connection and shows up to 1000 rows. Send to Claude pastes the statement and
+  up to 50 result rows (or its error) into the session's Claude prompt.
 
 ## [0.7.0] - 2026-12-19
 
