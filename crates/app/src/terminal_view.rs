@@ -494,7 +494,7 @@ impl TerminalView {
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.session.show_history(); // all of it, the lines on disk too
-        select::select_all(&mut self.session.shown().lock());
+        select::select_all(&mut self.session.search_target().lock());
         cx.notify();
     }
 
@@ -731,7 +731,8 @@ impl TerminalView {
         if self.find.is_none() {
             let prefill = query
                 .or_else(|| select::text(&self.session.shown().lock()).filter(|s| !s.contains('\n') && s.len() <= 200));
-            // Searches the lines on disk too; the view stays on them until the bar closes.
+            // Searches the lines on disk too: a replay stays open for it until the bar closes (at the bottom the live
+            // terminal still shows; new output is replayed in before each scan).
             self.session.show_history();
             self.session.pin_history(true);
             self.find = Some(FindBar {
@@ -818,7 +819,7 @@ impl TerminalView {
         let cancel = Arc::new(AtomicBool::new(false));
         f.cancel = cancel.clone();
         f.scanning = true;
-        let term = self.session.shown();
+        let term = self.session.search_target();
         let started = Instant::now();
         crate::perf::event("find start");
         let scan = cx.background_spawn(async move { find::search(&term, &mut re, &cancel) });
@@ -832,7 +833,7 @@ impl TerminalView {
                 let old = f.current_match();
                 f.current = match old {
                     Some(m) if keep => find::nearest(&found.matches, *m.start()),
-                    _ => find::initial(&v.session.shown().lock(), &found.matches),
+                    _ => find::initial(&v.session.search_target().lock(), &found.matches),
                 };
                 f.found = found;
                 f.scanning = false;
@@ -847,7 +848,7 @@ impl TerminalView {
 
     fn reveal_current(&mut self) {
         if let Some(m) = self.find.as_ref().and_then(FindBar::current_match) {
-            find::scroll_to(&mut self.session.shown().lock(), &m);
+            find::scroll_to(&mut self.session.search_target().lock(), &m);
         }
     }
 
@@ -860,7 +861,7 @@ impl TerminalView {
         }
         f.current = Some(match f.current {
             Some(i) => (i as isize + dir).rem_euclid(n as isize) as usize,
-            None => find::initial(&self.session.shown().lock(), &f.found.matches).unwrap_or(0),
+            None => find::initial(&self.session.search_target().lock(), &f.found.matches).unwrap_or(0),
         });
         self.reveal_current();
         cx.notify();

@@ -152,6 +152,8 @@ pub struct Session {
     /// While scrolled back past the rows in memory: the disk and the live grid replayed into one read-only terminal.
     view: Mutex<Option<Shared>>,
     pinned: AtomicBool,
+    /// `output_seq` when `view` was replayed: find refreshes a stale one.
+    view_seq: AtomicU64,
     /// Visible session: one message per batch of new output (bounded(1): pending wakeups coalesce).
     /// Hidden session: one message when it first gets unread output, then silence until shown again.
     /// Closed when the shell exits.
@@ -293,6 +295,7 @@ impl Session {
             spill,
             view: Mutex::new(None),
             pinned: AtomicBool::new(false),
+            view_seq: AtomicU64::new(0),
             wakeups,
             title,
             clipboard,
@@ -341,9 +344,44 @@ impl Session {
         }
     }
 
-    /// The terminal to draw, select in and search: the history replay while scrolled back into it, else the live one.
+    /// The terminal to draw and select in: the history replay while scrolled up into it (or holding a selection),
+    /// else the live one, so at the bottom new output always shows (the find bar keeps a replay open meanwhile).
     pub fn shown(&self) -> Shared {
+        let view = self.view.lock().unwrap().clone();
+        view.filter(|v| {
+            let v = v.lock();
+            v.grid().display_offset() > 0 || v.selection.is_some()
+        })
+        .unwrap_or_else(|| self.term.clone())
+    }
+
+    /// The terminal find searches and steps through: the history replay when one is open (brought up to date
+    /// first if there was output since it was made), else the live one.
+    pub fn search_target(&self) -> Shared {
+        if self.view.lock().unwrap().is_some() && self.view_seq.load(Ordering::Relaxed) != self.output_seq() {
+            self.refresh_history();
+        }
         self.view.lock().unwrap().clone().unwrap_or_else(|| self.term.clone())
+    }
+
+    /// Replays the history view again with the output since, showing the same rows (or the bottom, if it was there).
+    fn refresh_history(&self) {
+        let Some((offset, vh)) = self.view.lock().unwrap().as_ref().map(|v| {
+            let v = v.lock();
+            (v.grid().display_offset(), v.grid().history_size())
+        }) else {
+            return;
+        };
+        if !self.open_history() {
+            return;
+        }
+        if let Some(v) = self.view.lock().unwrap().as_ref() {
+            let mut v = v.lock();
+            let grown = v.grid().history_size().saturating_sub(vh);
+            let want = if offset == 0 { 0 } else { offset + grown };
+            let now = v.grid().display_offset() as i32;
+            v.scroll_display(Scroll::Delta(want as i32 - now));
+        }
     }
 
     /// Find and select all: everything, disk included, from here on (the view stays where it is). False: nothing on
@@ -361,6 +399,7 @@ impl Session {
     /// Replays the disk and the live grid into `view`, showing the rows the live view shows. False: nothing on disk,
     /// or the alternate screen is up.
     fn open_history(&self) -> bool {
+        let seq = self.output_seq();
         let mut spill = self.spill.lock().unwrap();
         let Some(s) = spill.as_mut().filter(|s| s.rows() > 0) else { return false };
         let live = self.term.lock();
@@ -387,6 +426,7 @@ impl Session {
         let top = (content + h).saturating_sub(fed + live_offset);
         view.scroll_display(Scroll::Delta(vh.saturating_sub(top) as i32));
         *self.view.lock().unwrap() = Some(Arc::new(FairMutex::new(view)));
+        self.view_seq.store(seq, Ordering::Relaxed);
         true
     }
 
