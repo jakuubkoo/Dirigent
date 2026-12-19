@@ -173,6 +173,9 @@ pub struct Settings {
     /// `terminal.ansi`: the 16 ANSI colors (black, red, green, yellow, blue, magenta, cyan, white, then the bright
     /// ones) as `#rrggbb` separated by spaces, replacing the theme's; empty = the theme's.
     pub ansi: String,
+    /// `terminal.history_on_disk`: history beyond the last few screens goes to a file (deleted with the session),
+    /// so a full terminal costs under 1 MB of memory instead of ~30 MB.
+    pub history_on_disk: bool,
     pub notifications: Notifications,
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
@@ -259,6 +262,7 @@ impl Default for Settings {
             cursor_blink: false,
             line_height: 1.2,
             ansi: String::new(),
+            history_on_disk: true,
             notifications: Notifications::default(),
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
@@ -291,7 +295,17 @@ const KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "terminal",
-        &["font_size", "scrollback", "shell", "ctrl_t_new_terminal", "cursor", "cursor_blink", "line_height", "ansi"],
+        &[
+            "font_size",
+            "scrollback",
+            "shell",
+            "ctrl_t_new_terminal",
+            "cursor",
+            "cursor_blink",
+            "line_height",
+            "ansi",
+            "history_on_disk",
+        ],
     ),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine", "comments"]),
@@ -338,6 +352,7 @@ impl Settings {
                     "cursor_blink": s.cursor_blink,
                     "line_height": s.line_height,
                     "ansi": s.ansi,
+                    "history_on_disk": s.history_on_disk,
                 },
                 "notifications": {
                     "needs_you": s.notifications.needs_you,
@@ -463,6 +478,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             "16 colors as #rrggbb separated by spaces, or \"\"",
             |a: &String| crate::theme::parse_ansi(a).is_some(),
         ),
+        history_on_disk: g.get("terminal", "history_on_disk", d.history_on_disk, "true or false", |_| true),
         notifications: Notifications {
             needs_you: g.get("notifications", "needs_you", d.notifications.needs_you, "true or false", |_| true),
             done: g.get("notifications", "done", d.notifications.done, "true or false", |_| true),
@@ -831,6 +847,7 @@ mod tests {
             cursor_blink: true,
             line_height: 1.5,
             ansi: ["#000000"; 16].join(" "),
+            history_on_disk: false,
             split_style: SplitStyle::Classic,
             diff_engine: DiffEngine::Word,
             comment_style: CommentStyle::Row,

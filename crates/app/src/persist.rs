@@ -147,6 +147,30 @@ pub fn path() -> PathBuf {
     state_base().join("dirigent/state.json")
 }
 
+/// Where sessions keep terminal history beyond what stays in memory (`terminal.history_on_disk`): next to the state
+/// file, so a test instance (`DIRIGENT_STATE`) never touches the real app's files.
+pub fn scrollback_dir() -> PathBuf {
+    path().with_file_name("scrollback")
+}
+
+/// Startup: the files a crashed or killed run left behind. Only names `session::spill` writes (`<pid>-<n>.<0|1>`),
+/// never anything else someone keeps there.
+pub fn sweep_scrollback() {
+    let Ok(entries) = std::fs::read_dir(scrollback_dir()) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let ours = name.to_str().and_then(|n| n.rsplit_once('.')).is_some_and(|(stem, ext)| {
+            matches!(ext, "0" | "1")
+                && stem
+                    .split_once('-')
+                    .is_some_and(|(a, b)| [a, b].iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())))
+        });
+        if ours {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 #[cfg(windows)]
 fn state_base() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir)

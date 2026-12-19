@@ -30,6 +30,7 @@ enum Cat {
     Appearance,
     Plugins,
     Terminal,
+    Performance,
     Layout,
     Notifications,
     Diff,
@@ -38,11 +39,12 @@ enum Cat {
     Keyboard,
 }
 
-const CATS: [(Cat, &str); 10] = [
+const CATS: [(Cat, &str); 11] = [
     (Cat::General, "General"),
     (Cat::Appearance, "Appearance"),
     (Cat::Plugins, "Plugins"),
     (Cat::Terminal, "Terminal"),
+    (Cat::Performance, "Performance"),
     (Cat::Layout, "Layout"),
     (Cat::Notifications, "Notifications"),
     (Cat::Diff, "Diff"),
@@ -86,6 +88,7 @@ enum Key {
     Backdrop,
     Density,
     Ansi,
+    DiskHistory,
 }
 
 enum Ctl {
@@ -161,6 +164,21 @@ const ITEMS: &[Item] = &[
         label: "Scrollback lines",
         desc: "History kept per session (0–100000). Lowering it drops the oldest lines right away.",
         ctl: Ctl::Number,
+    },
+    // The same setting again where memory is the question; a search shows only the Terminal one.
+    Item {
+        key: Key::Scrollback,
+        cat: Cat::Performance,
+        label: "Scrollback lines",
+        desc: "History kept per session (0–100000), also under Terminal. In memory a full line costs ~3 KB, so 10000 lines are ~30 MB per session; with history on disk only the last 200 stay in memory.",
+        ctl: Ctl::Number,
+    },
+    Item {
+        key: Key::DiskHistory,
+        cat: Cat::Performance,
+        label: "Keep old terminal history on disk",
+        desc: "Lines beyond the last 200 go to a file for each session, readable by your account only and deleted when the session closes. Scrolling up reads them back; find and copy work there too. Off: all of it stays in memory, and turning it off drops what is on disk.",
+        ctl: Ctl::Toggle,
     },
     #[cfg(windows)]
     Item {
@@ -406,6 +424,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::MonoFont => Val::Text(s.mono_font.clone().into()),
         Key::Accent => Val::Text(s.accent.clone().into()),
         Key::Ansi => Val::Text(s.ansi.clone().into()),
+        Key::DiskHistory => Val::Bool(s.history_on_disk),
     }
 }
 
@@ -454,6 +473,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::MonoFont, Val::Text(t)) => s.mono_font = t.into(),
         (Key::Accent, Val::Text(t)) => s.accent = t.into(),
         (Key::Ansi, Val::Text(t)) => s.ansi = t.into(),
+        (Key::DiskHistory, Val::Bool(b)) => s.history_on_disk = b,
         _ => {}
     }
 }
@@ -721,7 +741,19 @@ impl SettingsView {
 
     fn items_of(&self, cat: Cat, q: &str) -> Vec<&'static Item> {
         let name = CATS.iter().find(|(c, _)| *c == cat).map_or("", |(_, n)| *n);
-        ITEMS.iter().filter(|i| i.cat == cat && shown(i.key) && Self::hit(q, &[i.label, i.desc, name])).collect()
+        ITEMS
+            .iter()
+            .filter(|i| i.cat == cat && shown(i.key) && Self::hit(q, &[i.label, i.desc, name]))
+            // A setting listed in two categories shows once in search results (one row has its keys): its first
+            // matching row.
+            .filter(|i| {
+                q.is_empty()
+                    || !ITEMS.iter().take_while(|f| !std::ptr::eq(*f, *i)).any(|f| {
+                        let cat = CATS.iter().find(|(c, _)| *c == f.cat).map_or("", |(_, n)| *n);
+                        f.key == i.key && shown(f.key) && Self::hit(q, &[f.label, f.desc, cat])
+                    })
+            })
+            .collect()
     }
 
     fn projects_of(&self, projects: &[Project], q: &str) -> Vec<Project> {

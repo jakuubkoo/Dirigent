@@ -7,6 +7,7 @@ pub mod links;
 pub mod mouse;
 pub mod osc7;
 pub mod select;
+pub mod spill;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -141,8 +142,18 @@ pub fn set_reported_colors(fg: [u8; 3], bg: [u8; 3]) {
     *REPORTED.lock().unwrap() = (rgb(fg), rgb(bg));
 }
 
+type Shared = Arc<FairMutex<Term<Listener>>>;
+
 pub struct Session {
-    pub term: Arc<FairMutex<Term<Listener>>>,
+    /// The live terminal. What the UI draws, selects and searches is `shown()`.
+    pub term: Shared,
+    /// History rows above `spill::RAM_ROWS`, on disk (`set_options`); shared with the reader thread.
+    spill: Arc<Mutex<Option<spill::Spill>>>,
+    /// While scrolled back past the rows in memory: the disk and the live grid replayed into one read-only terminal.
+    view: Mutex<Option<Shared>>,
+    pinned: AtomicBool,
+    /// `output_seq` when `view` was replayed: find refreshes a stale one.
+    view_seq: AtomicU64,
     /// Visible session: one message per batch of new output (bounded(1): pending wakeups coalesce).
     /// Hidden session: one message when it first gets unread output, then silence until shown again.
     /// Closed when the shell exits.
@@ -222,7 +233,9 @@ impl Session {
         let flags = Arc::new(Flags::default());
 
         let (tx, wakeups) = async_channel::bounded(1);
-        let (term2, flags2, child2, writer2) = (term.clone(), flags.clone(), child.clone(), writer.clone());
+        let spill: Arc<Mutex<Option<spill::Spill>>> = Arc::default();
+        let (term2, flags2, child2, writer2, spill2) =
+            (term.clone(), flags.clone(), child.clone(), writer.clone(), spill.clone());
         thread::Builder::new().name("pty-reader".into()).spawn(move || {
             let mut parser: Processor = Processor::new();
             let mut buf = vec![0u8; 64 * 1024];
@@ -254,7 +267,7 @@ impl Session {
                     answer(&flags2, &writer2, &buf[..n]);
                 }
                 // Lock held only while parsing this chunk, never while the UI shapes/paints.
-                parser.advance(&mut *term2.lock(), &buf[..n]);
+                spill::feed(&term2, &mut parser, &spill2, &buf[..n]);
                 // Hidden sessions wake the UI only on the unread flip, so background floods cost the UI nothing.
                 let wake = flags2.visible.load(Ordering::Acquire) || !flags2.unread.swap(true, Ordering::AcqRel);
                 if wake || moved {
@@ -277,7 +290,21 @@ impl Session {
         let master = Arc::new(Mutex::new(Some(pair.master)));
         #[cfg(windows)]
         watch_exit(&child, &master)?;
-        Ok(Self { term, wakeups, title, clipboard, flags, writer, master, child, size: size_shared })
+        Ok(Self {
+            term,
+            spill,
+            view: Mutex::new(None),
+            pinned: AtomicBool::new(false),
+            view_seq: AtomicU64::new(0),
+            wakeups,
+            title,
+            clipboard,
+            flags,
+            writer,
+            master,
+            child,
+            size: size_shared,
+        })
     }
 
     /// Answers a prompt once: when `needle` (whitespace ignored, escapes stripped) appears in the output before
@@ -288,14 +315,119 @@ impl Session {
         self.flags.expecting.store(true, Ordering::Release);
     }
 
-    /// Scrollback limit in lines (alacritty's default is 10 000; shrinking drops the oldest history lines now) and
-    /// the cursor a program gets until it asks for another.
-    pub fn set_options(&self, lines: usize, cursor: alacritty_terminal::vte::ansi::CursorStyle) {
-        self.term.lock().set_options(Config {
-            scrolling_history: lines,
-            default_cursor_style: cursor,
-            ..Config::default()
-        });
+    /// Scrollback limit in lines (alacritty's default is 10 000; shrinking drops the oldest history lines now), the
+    /// cursor a program gets until it asks for another, and where history beyond `spill::RAM_ROWS` goes: files in
+    /// `disk`, or memory (None; turning it off drops what was on disk).
+    pub fn set_options(&self, lines: usize, cursor: alacritty_terminal::vte::ansi::CursorStyle, disk: Option<&Path>) {
+        // Spill first, term second, like the reader thread.
+        let mut spill = self.spill.lock().unwrap();
+        let on_disk = lines.saturating_sub(spill::RAM_ROWS);
+        match (disk, spill.as_mut()) {
+            (Some(_), Some(s)) if on_disk > 0 => s.set_lines(lines),
+            (Some(dir), None) if on_disk > 0 => *spill = spill::Spill::new(dir, lines).ok(),
+            _ => *spill = None,
+        }
+        let mut term = self.term.lock();
+        if let Some(s) = spill.as_mut() {
+            s.take(&mut term);
+        }
+        // The grid's limit stays the whole scrollback either way: with a spill its rows above `RAM_ROWS` only pass
+        // through (and wait there while the view is scrolled up).
+        term.set_options(Config { scrolling_history: lines, default_cursor_style: cursor, ..Config::default() });
+    }
+
+    /// With history on disk: frees the empty rows alacritty keeps for reuse (it grows a grid 1 000 rows at a time,
+    /// ~3 MB at 120 columns); the next output allocates them again. For idle moments, not per chunk.
+    pub fn compact(&self) {
+        if self.spill.lock().unwrap().is_some() {
+            self.term.lock().grid_mut().truncate();
+        }
+    }
+
+    /// The terminal to draw and select in: the history replay while scrolled up into it (or holding a selection),
+    /// else the live one, so at the bottom new output always shows (the find bar keeps a replay open meanwhile).
+    pub fn shown(&self) -> Shared {
+        let view = self.view.lock().unwrap().clone();
+        view.filter(|v| {
+            let v = v.lock();
+            v.grid().display_offset() > 0 || v.selection.is_some()
+        })
+        .unwrap_or_else(|| self.term.clone())
+    }
+
+    /// The terminal find searches and steps through: the history replay when one is open (brought up to date
+    /// first if there was output since it was made), else the live one.
+    pub fn search_target(&self) -> Shared {
+        if self.view.lock().unwrap().is_some() && self.view_seq.load(Ordering::Relaxed) != self.output_seq() {
+            self.refresh_history();
+        }
+        self.view.lock().unwrap().clone().unwrap_or_else(|| self.term.clone())
+    }
+
+    /// Replays the history view again with the output since, showing the same rows (or the bottom, if it was there).
+    fn refresh_history(&self) {
+        let Some((offset, vh)) = self.view.lock().unwrap().as_ref().map(|v| {
+            let v = v.lock();
+            (v.grid().display_offset(), v.grid().history_size())
+        }) else {
+            return;
+        };
+        if !self.open_history() {
+            return;
+        }
+        if let Some(v) = self.view.lock().unwrap().as_ref() {
+            let mut v = v.lock();
+            let grown = v.grid().history_size().saturating_sub(vh);
+            let want = if offset == 0 { 0 } else { offset + grown };
+            let now = v.grid().display_offset() as i32;
+            v.scroll_display(Scroll::Delta(want as i32 - now));
+        }
+    }
+
+    /// Find and select all: everything, disk included, from here on (the view stays where it is). False: nothing on
+    /// disk, the live terminal has it all.
+    pub fn show_history(&self) -> bool {
+        self.view.lock().unwrap().is_some() || self.open_history()
+    }
+
+    /// While set (the find bar is open), scrolling back to the bottom keeps the history view: its matches would
+    /// point at other rows in the live terminal.
+    pub fn pin_history(&self, on: bool) {
+        self.pinned.store(on, Ordering::Relaxed);
+    }
+
+    /// Replays the disk and the live grid into `view`, showing the rows the live view shows. False: nothing on disk,
+    /// or the alternate screen is up.
+    fn open_history(&self) -> bool {
+        let seq = self.output_seq();
+        let mut spill = self.spill.lock().unwrap();
+        let Some(s) = spill.as_mut().filter(|s| s.rows() > 0) else { return false };
+        let live = self.term.lock();
+        if live.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let mut bytes = s.read();
+        let (rows, fed) = spill::encode_live(&live);
+        let (h, live_offset) = (live.grid().history_size(), live.grid().display_offset());
+        drop(live);
+        drop(spill);
+        bytes.extend(rows);
+        let listener = Listener {
+            writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            size: Arc::new(Mutex::new(self.size())),
+            title: Arc::default(),
+            clipboard: Arc::default(),
+        };
+        let mut view = spill::replay(&bytes, &self.size(), listener);
+        // `fed` rows of the live grid end at the view's cursor row; the live view's top row is `h - live_offset`
+        // rows into them.
+        let vh = view.grid().history_size();
+        let content = vh + view.grid().cursor.point.line.0 as usize + 1;
+        let top = (content + h).saturating_sub(fed + live_offset);
+        view.scroll_display(Scroll::Delta(vh.saturating_sub(top) as i32));
+        *self.view.lock().unwrap() = Some(Arc::new(FairMutex::new(view)));
+        self.view_seq.store(seq, Ordering::Relaxed);
+        true
     }
 
     pub fn write(&self, bytes: &[u8]) {
@@ -311,7 +443,17 @@ impl Session {
         }
         *cur = new;
         drop(cur);
+        // A history view is replayed again at the new width (the find bar may be searching it), as far up as it was.
+        let was = self.view.lock().unwrap().take().map(|v| v.lock().grid().display_offset());
         self.term.lock().resize(new);
+        if let Some(offset) = was
+            && self.open_history()
+            && let Some(v) = self.view.lock().unwrap().as_ref()
+        {
+            let mut v = v.lock();
+            let now = v.grid().display_offset() as i32;
+            v.scroll_display(Scroll::Delta(offset as i32 - now));
+        }
         if let Some(m) = self.master.lock().unwrap().as_ref() {
             let _ = m.resize(new.pty());
         }
@@ -324,10 +466,29 @@ impl Session {
 
     /// Scrollback: positive = up into history.
     pub fn scroll(&self, lines: i32) {
-        self.term.lock().scroll_display(Scroll::Delta(lines));
+        let view = self.view.lock().unwrap().clone();
+        if let Some(v) = view {
+            let mut v = v.lock();
+            v.scroll_display(Scroll::Delta(lines));
+            if v.grid().display_offset() == 0 && !self.pinned.load(Ordering::Relaxed) {
+                // Back down to where the live terminal has it all: leave the replay.
+                drop(v);
+                self.scroll_to_bottom();
+            }
+            return;
+        }
+        let mut term = self.term.lock();
+        // A selection being dragged stays in the live terminal: the replay would drop it.
+        let at_top = term.grid().display_offset() == term.grid().history_size() && term.selection.is_none();
+        term.scroll_display(Scroll::Delta(lines));
+        drop(term);
+        if lines > 0 && at_top && self.open_history() {
+            self.scroll(lines);
+        }
     }
 
     pub fn scroll_to_bottom(&self) {
+        *self.view.lock().unwrap() = None;
         self.term.lock().scroll_display(Scroll::Bottom);
     }
 
@@ -494,9 +655,9 @@ mod tests {
     fn scrollback_limit_applies_live() {
         let s = Session::spawn_command(sh("seq 1 500; sleep 2"), Path::new("/"), SIZE).unwrap();
         wait_until("output", || s.term.lock().grid().history_size() >= 400);
-        s.set_options(100, Default::default());
+        s.set_options(100, Default::default(), None);
         assert_eq!(s.term.lock().grid().history_size(), 100, "shrinking drops the oldest lines now");
-        s.set_options(0, Default::default());
+        s.set_options(0, Default::default(), None);
         assert_eq!(s.term.lock().grid().history_size(), 0);
     }
 

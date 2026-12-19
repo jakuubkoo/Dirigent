@@ -318,7 +318,7 @@ impl TerminalView {
         if m.control && !m.shift && !m.alt {
             if ks.key == "c" && self.has_selection() {
                 self.copy(cx);
-                self.session.term.lock().selection = None;
+                self.session.shown().lock().selection = None;
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -341,7 +341,7 @@ impl TerminalView {
         if cfg!(windows) && ks.key_char.is_some() && (ev.prefer_character_input || !(m.control || m.alt)) {
             return;
         }
-        let mode = *self.session.term.lock().mode();
+        let mode = *self.session.term.lock().mode(); // keys go to the program: its modes
         let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift };
         if let Some(mut bytes) = encode(&ks.key, ks.key_char.as_deref(), mods, mode.contains(TermMode::APP_CURSOR)) {
             if self.unix && bytes == [0x08] && ks.key == "backspace" {
@@ -366,7 +366,7 @@ impl TerminalView {
     /// type its command after a line typed meanwhile).
     pub(crate) fn type_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.set_banner(None, cx);
-        if self.session.term.lock().grid().display_offset() != 0 {
+        if self.session.shown().lock().grid().display_offset() != 0 {
             self.session.scroll_to_bottom();
             cx.notify();
         }
@@ -381,7 +381,7 @@ impl TerminalView {
             return;
         }
         self.scroll_px -= lines as f32 * f32::from(line_h);
-        let mode = *self.session.term.lock().mode();
+        let mode = *self.session.shown().lock().mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !ev.modifiers.shift {
             // The app takes the wheel: one report per line.
             let (col, row, ..) = self.cell_at(ev.position);
@@ -434,7 +434,8 @@ impl TerminalView {
         if edge != 0 {
             return None;
         }
-        let term = self.session.term.lock();
+        let shown = self.session.shown();
+        let term = shown.lock();
         links::at(&term, select::grid_point(&term, col, row), ctrl)
     }
 
@@ -448,11 +449,11 @@ impl TerminalView {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.session.term.lock().selection.is_some()
+        self.session.shown().lock().selection.is_some()
     }
 
     pub fn copy(&mut self, cx: &mut Context<Self>) {
-        let text = select::text(&self.session.term.lock());
+        let text = select::text(&self.session.shown().lock());
         if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
@@ -492,7 +493,8 @@ impl TerminalView {
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        select::select_all(&mut self.session.term.lock());
+        self.session.show_history(); // all of it, the lines on disk too
+        select::select_all(&mut self.session.search_target().lock());
         cx.notify();
     }
 
@@ -529,7 +531,7 @@ impl TerminalView {
         {
             return self.open_link(link.target, window, cx);
         }
-        let mode = *self.session.term.lock().mode();
+        let mode = *self.session.shown().lock().mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !m.shift {
             let button = match ev.button {
                 MouseButton::Left => Button::Left,
@@ -548,7 +550,8 @@ impl TerminalView {
         match ev.button {
             MouseButton::Left => {
                 {
-                    let mut term = self.session.term.lock();
+                    let shown = self.session.shown();
+                    let mut term = shown.lock();
                     let p = select::grid_point(&term, col, row);
                     if !(m.shift && select::extend(&mut term, p, side)) {
                         select::start(&mut term, ev.click_count, p, side);
@@ -582,7 +585,7 @@ impl TerminalView {
                     return;
                 }
                 self.last_cell = Some((col, row, side));
-                let mode = *self.session.term.lock().mode();
+                let mode = *self.session.shown().lock().mode();
                 if let Some(bytes) = mouse::report(button, Kind::Motion, col, row, mods(m), mode) {
                     self.session.write(&bytes);
                 }
@@ -596,7 +599,8 @@ impl TerminalView {
                 }
                 self.last_cell = Some((col, row, side));
                 {
-                    let mut term = self.session.term.lock();
+                    let shown = self.session.shown();
+                    let mut term = shown.lock();
                     let p = select::grid_point(&term, col, row);
                     select::extend(&mut term, p, side);
                 }
@@ -633,7 +637,8 @@ impl TerminalView {
         let lines = 1 + ((out / lh) as i32).min(2);
         self.session.scroll(if edge < 0 { lines } else { -lines });
         {
-            let mut term = self.session.term.lock();
+            let shown = self.session.shown();
+            let mut term = shown.lock();
             let p = select::grid_point(&term, col, row);
             select::extend(&mut term, p, side);
         }
@@ -655,14 +660,15 @@ impl TerminalView {
         match press {
             Press::Report(button) => {
                 let (col, row, ..) = self.cell_at(pos);
-                let mode = *self.session.term.lock().mode();
+                let mode = *self.session.shown().lock().mode();
                 if let Some(bytes) = mouse::report(button, Kind::Release, col, row, mods(m), mode) {
                     self.session.write(&bytes);
                 }
             }
             Press::Select => {
                 let text = {
-                    let mut term = self.session.term.lock();
+                    let shown = self.session.shown();
+                    let mut term = shown.lock();
                     if select::finish(&mut term) { select::text(&term) } else { None }
                 };
                 // Linux: a selection is the primary selection (middle click pastes it anywhere).
@@ -683,7 +689,7 @@ impl TerminalView {
             return; // the element's window listener has it
         }
         self.pointer = Some((ev.position, ev.modifiers.control));
-        let mode = *self.session.term.lock().mode();
+        let mode = *self.session.shown().lock().mode();
         if mode.contains(TermMode::MOUSE_MOTION) && !ev.modifiers.shift {
             let (col, row, side, _) = self.cell_at(ev.position);
             if self.last_cell.is_none_or(|(c, r, _)| (c, r) != (col, row)) {
@@ -724,7 +730,11 @@ impl TerminalView {
     pub fn open_find(&mut self, query: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.is_none() {
             let prefill = query
-                .or_else(|| select::text(&self.session.term.lock()).filter(|s| !s.contains('\n') && s.len() <= 200));
+                .or_else(|| select::text(&self.session.shown().lock()).filter(|s| !s.contains('\n') && s.len() <= 200));
+            // Searches the lines on disk too: a replay stays open for it until the bar closes (at the bottom the live
+            // terminal still shows; new output is replayed in before each scan).
+            self.session.show_history();
+            self.session.pin_history(true);
             self.find = Some(FindBar {
                 edit: LineEdit::new(prefill.unwrap_or_default()),
                 focus: cx.focus_handle(),
@@ -752,6 +762,10 @@ impl TerminalView {
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = self.find.take() {
             f.cancel.store(true, Ordering::Relaxed);
+        }
+        self.session.pin_history(false);
+        if self.session.shown().lock().grid().display_offset() == 0 {
+            self.session.scroll_to_bottom(); // at the bottom: back to the live terminal
         }
         window.focus(&self.focus, cx);
         cx.notify();
@@ -805,7 +819,7 @@ impl TerminalView {
         let cancel = Arc::new(AtomicBool::new(false));
         f.cancel = cancel.clone();
         f.scanning = true;
-        let term = self.session.term.clone();
+        let term = self.session.search_target();
         let started = Instant::now();
         crate::perf::event("find start");
         let scan = cx.background_spawn(async move { find::search(&term, &mut re, &cancel) });
@@ -819,7 +833,7 @@ impl TerminalView {
                 let old = f.current_match();
                 f.current = match old {
                     Some(m) if keep => find::nearest(&found.matches, *m.start()),
-                    _ => find::initial(&v.session.term.lock(), &found.matches),
+                    _ => find::initial(&v.session.search_target().lock(), &found.matches),
                 };
                 f.found = found;
                 f.scanning = false;
@@ -834,7 +848,7 @@ impl TerminalView {
 
     fn reveal_current(&mut self) {
         if let Some(m) = self.find.as_ref().and_then(FindBar::current_match) {
-            find::scroll_to(&mut self.session.term.lock(), &m);
+            find::scroll_to(&mut self.session.search_target().lock(), &m);
         }
     }
 
@@ -847,7 +861,7 @@ impl TerminalView {
         }
         f.current = Some(match f.current {
             Some(i) => (i as isize + dir).rem_euclid(n as isize) as usize,
-            None => find::initial(&self.session.term.lock(), &f.found.matches).unwrap_or(0),
+            None => find::initial(&self.session.search_target().lock(), &f.found.matches).unwrap_or(0),
         });
         self.reveal_current();
         cx.notify();

@@ -12,6 +12,11 @@ All notable changes to Dirigent are recorded here. The format follows
   (1–2 × the font size, also in the editor and diffs). A program that picks its own cursor, like vim, still gets it.
 - Window background (#73): Settings → Appearance → Window background: Automatic, Opaque, Blur, or Mica (Windows 11;
   blur elsewhere). The sidebar and panels let it show through; it switches at once, without a restart.
+- Terminal history on disk (Settings → Performance, on by default): each session keeps its last 200 history lines
+  in memory and writes older ones to a file readable by your account only, deleted when the session closes.
+  Scrolling up past them reads them back, with colors; find, select and copy work there too. Three terminals with
+  10 000 lines each now take ~31 MB instead of ~100 MB. Scrollback lines shows under Performance as well (the same
+  setting as under Terminal).
 - ANSI colors (#73): Settings → Terminal → ANSI colors replaces the theme's 16 terminal colors (`#rrggbb` separated
   by spaces); the field shows the palette in use.
 - Density (#73): Settings → Appearance → Density: Compact, Normal or Comfortable row heights in the sidebar and the

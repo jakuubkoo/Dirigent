@@ -132,6 +132,11 @@ fn main() {
             None
         }
     };
+    // Holding the single-instance socket: what's in this state file's scrollback folder is left over from a run that
+    // ended without cleaning up. Without the socket another instance may be using those files.
+    if listener.is_some() {
+        persist::sweep_scrollback();
+    }
     let launch = cli::Launch { req, listener, sock };
     perf::process_started();
     // The only synchronous file IO: a small file, read before any window exists.

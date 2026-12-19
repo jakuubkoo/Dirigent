@@ -645,6 +645,8 @@ pub struct Workspace {
     /// A newer release than this build (the check every 3 hours, `update.rs`), and whether it is being downloaded.
     update: Option<(crate::update::Version, crate::update::Phase)>,
     _update_task: Option<Task<()>>,
+    /// Every 30 s: terminals with history on disk give back alacritty's spare rows (`Session::compact`).
+    _compact_task: Option<Task<()>>,
     _spin: Option<Task<()>>,
 }
 
@@ -797,8 +799,21 @@ impl Workspace {
             copied_plan: None,
             update: None,
             _update_task: None,
+            _compact_task: None,
             _spin: None,
         };
+        this._compact_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                let Ok(()) = this.update(cx, |w, cx| {
+                    for v in w.terminals() {
+                        v.read(cx).session.compact();
+                    }
+                }) else {
+                    return;
+                };
+            }
+        }));
         this._update_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let Ok(on) = this.update(cx, |w, _| w.settings.check_updates) else { return };
@@ -1597,7 +1612,7 @@ impl Workspace {
     fn new_view(&mut self, id: usize, dir: &Path, _: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalView> {
         #[cfg(windows)]
         if let Some(session) = self.spawn_wsl(id, dir) {
-            session.set_options(self.settings.scrollback, self.settings.cursor_style());
+            session.set_options(self.settings.scrollback, self.settings.cursor_style(), self.history_dir().as_deref());
             let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
             return cx.new(|cx| {
                 let mut v = TerminalView::new(session, metrics, ws, cx);
@@ -1639,7 +1654,7 @@ impl Workspace {
             }
             session
         };
-        session.set_options(self.settings.scrollback, self.settings.cursor_style());
+        session.set_options(self.settings.scrollback, self.settings.cursor_style(), self.history_dir().as_deref());
         let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
         cx.new(|cx| TerminalView::new(session, metrics, ws, cx))
     }
@@ -2626,6 +2641,11 @@ impl Workspace {
     }
 
     /// Every spawned terminal: the sessions' own shells and their extra ones.
+    /// Where sessions put history beyond the rows kept in memory; None: `terminal.history_on_disk` is off.
+    fn history_dir(&self) -> Option<PathBuf> {
+        self.settings.history_on_disk.then(crate::persist::scrollback_dir)
+    }
+
     fn terminals(&self) -> Vec<Entity<TerminalView>> {
         self.tabs.iter().flat_map(|t| t.view.iter().chain(&t.terms)).cloned().collect()
     }
@@ -2665,7 +2685,7 @@ impl Workspace {
     /// An extra shell's view for tab `i` (not added to its terms, not shown).
     fn spawn_term(&self, i: usize, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
         let session = self.spawn_plain(i)?;
-        session.set_options(self.settings.scrollback, self.settings.cursor_style());
+        session.set_options(self.settings.scrollback, self.settings.cursor_style(), self.history_dir().as_deref());
         let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
         let unix = cfg!(unix) || self.tabs[i].wsl.is_some();
         Some(cx.new(|cx| {
@@ -3555,10 +3575,13 @@ impl Workspace {
         if old.font_size != new.font_size {
             self.flash(format!("Terminal font {} px", new.font_size), cx);
         }
-        if (old.scrollback, old.cursor_style()) != (new.scrollback, new.cursor_style()) {
+        if (old.scrollback, old.cursor_style(), old.history_on_disk)
+            != (new.scrollback, new.cursor_style(), new.history_on_disk)
+        {
+            let dir = self.history_dir();
             for view in self.terminals() {
                 view.update(cx, |v, cx| {
-                    v.session.set_options(new.scrollback, new.cursor_style());
+                    v.session.set_options(new.scrollback, new.cursor_style(), dir.as_deref());
                     cx.notify();
                 });
             }
