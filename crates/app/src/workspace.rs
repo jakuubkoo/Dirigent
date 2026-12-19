@@ -628,8 +628,10 @@ pub struct Workspace {
     dir_watched: HashSet<PathBuf>,
     /// Collapsed sidebar groups (repo roots; `""` = "Other"), persisted.
     collapsed: HashSet<PathBuf>,
-    /// The compositor blurs behind the window: the sidebar is painted translucent.
-    translucent: bool,
+    /// What `appearance.backdrop = auto` means here (`blur::decide`).
+    auto_blur: bool,
+    /// The window background last applied; render applies a changed setting (it needs the window).
+    backdrop: gpui::WindowBackgroundAppearance,
     /// The last render drew a "working" spinner (set during render, read by the spin tick).
     spinner_drawn: std::cell::Cell<bool>,
     /// The active session row's bottom-left as last painted (the anchor of Shift+F10's menu); None when not drawn.
@@ -647,12 +649,13 @@ impl Workspace {
         saved: Saved,
         state_path: PathBuf,
         (settings_path, loaded): (PathBuf, settings::Loaded),
-        translucent: bool,
+        auto_blur: bool,
         launch: crate::cli::Launch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         crate::theme::set_zoom(loaded.parsed.settings.ui_zoom as f32 / 100.);
+        let backdrop = crate::blur::appearance(loaded.parsed.settings.backdrop, auto_blur);
         window.set_rem_size(gpui::px(16. * crate::theme::zoom())); // unscaled: this is the scaling
         let metrics = Metrics::new(window, loaded.parsed.settings.font_size, loaded.parsed.settings.line_height);
         let last_dir =
@@ -782,7 +785,8 @@ impl Workspace {
             dir_watcher,
             dir_watched: HashSet::new(),
             collapsed: saved.collapsed_groups.iter().cloned().collect(),
-            translucent,
+            auto_blur,
+            backdrop,
             spinner_drawn: Default::default(),
             active_row: Default::default(),
             copied_plan: None,
@@ -3449,6 +3453,9 @@ impl Workspace {
         // Also after a reload of the theme files (new theme, same name).
         let (theme, _) = crate::theme::resolve(crate::theme::theme_id(&new.theme, new.modern_look), &self.user_themes);
         let theme = crate::theme::with_accent(theme, &new.accent);
+        let translucent =
+            crate::blur::appearance(new.backdrop, self.auto_blur) != gpui::WindowBackgroundAppearance::Opaque;
+        let theme = crate::theme::with_backdrop(theme, translucent);
         if (&old.ui_font, &old.mono_font) != (&new.ui_font, &new.mono_font) {
             crate::theme::set_fonts(&new.ui_font, &new.mono_font);
             self.metrics_stale = true;

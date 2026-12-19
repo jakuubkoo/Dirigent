@@ -508,6 +508,27 @@ pub fn with_accent(t: &'static Theme, accent: &str) -> &'static Theme {
     made.push((ptr, accent, m));
     m
 }
+/// `t` for a window with something behind it (blur, Mica): every panel paints `panel_translucent`, so the title
+/// bar, the docks and the status bar let it show through; the main area stays opaque. Built once per theme.
+pub fn with_backdrop(t: &'static Theme, translucent: bool) -> &'static Theme {
+    if !translucent {
+        return t;
+    }
+    static MADE: std::sync::Mutex<Vec<(usize, &'static Theme)>> = std::sync::Mutex::new(Vec::new());
+    let ptr = std::ptr::from_ref(t) as usize;
+    let mut made = MADE.lock().unwrap();
+    if let Some((_, m)) = made.iter().find(|(p, _)| *p == ptr) {
+        return m;
+    }
+    let mut m = t.clone();
+    // A quarter less cover than the theme's own translucent panel (~72 % → ~54 % in the dark themes): over a window
+    // backdrop the theme value hid it almost completely.
+    m.bg.panel = Rgba { a: t.bg.panel_translucent.a * 0.75, ..t.bg.panel_translucent };
+    let m: &'static Theme = Box::leak(Box::new(m));
+    made.push((ptr, m));
+    m
+}
+
 pub const TERMINAL_FONT_SIZE: f32 = 13.5;
 
 /// UI font sizes (px).

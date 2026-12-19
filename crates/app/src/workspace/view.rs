@@ -20,6 +20,12 @@ impl Render for Workspace {
         self.flush_pending_open(window, cx);
         self.spinner_drawn.set(false);
         self.refresh_metrics(window, cx);
+        let backdrop = crate::blur::appearance(self.settings.backdrop, self.auto_blur);
+        if backdrop != self.backdrop {
+            self.backdrop = backdrop;
+            crate::blur::apply(window, backdrop);
+        }
+        let translucent = self.translucent();
         self.schedule_resize(window, cx);
         self.arm_minute_timer(cx);
         let t = theme::get();
@@ -85,7 +91,7 @@ impl Render for Workspace {
             .text_size(z(text_size::MD))
             .text_color(t.text.primary)
             // With blur the window is transparent where nothing paints: every region paints its own background.
-            .when(!self.translucent, |d| d.bg(t.bg.base))
+            .when(!translucent, |d| d.bg(t.bg.base))
             .when(chrome.border > z(0.), |d| d.border(chrome.border).border_color(t.border.strong))
             // Capture phase: an open modal gets every key first, wherever focus ended up (a click can focus the diff).
             .capture_key_down(cx.listener(Self::modal_key))
@@ -165,29 +171,24 @@ impl Render for Workspace {
                     .child(
                         // Modern look: the main area floats as a rounded card on the panels' background (no rules
                         // between regions). `grid_size` counts its border and padding: keep the two in step.
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .when(modern, |d| d.pb(z(space::XS)).bg(self.panel_bg()))
-                            .child(
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_col()
-                                    .bg(t.bg.base)
-                                    .when(modern, |d| {
-                                        d.rounded(z(radius::LG))
-                                            .border_1()
-                                            .border_color(t.border.subtle)
-                                            // Clear of the rounded bottom corners: views paint square backgrounds.
-                                            .pb(z(radius::LG))
-                                    })
-                                    .overflow_hidden()
-                                    // Diff and preview belong to the session; Settings fills the main area from the top.
-                                    .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
-                                    .child(self.drop_target(main, cx)),
-                            ),
+                        div().flex_1().min_w_0().h_full().when(modern, |d| d.pb(z(space::XS)).bg(t.bg.panel)).child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .bg(t.bg.base)
+                                .when(modern, |d| {
+                                    d.rounded(z(radius::LG))
+                                        .border_1()
+                                        .border_color(t.border.subtle)
+                                        // Clear of the rounded bottom corners: views paint square backgrounds.
+                                        .pb(z(radius::LG))
+                                })
+                                .overflow_hidden()
+                                // Diff and preview belong to the session; Settings fills the main area from the top.
+                                .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
+                                .child(self.drop_target(main, cx)),
+                        ),
                     )
                     .children(right),
             )
@@ -512,9 +513,10 @@ impl Workspace {
         }
     }
 
-    fn panel_bg(&self) -> gpui::Rgba {
-        let t = theme::get();
-        if self.translucent { t.bg.panel_translucent } else { t.bg.panel }
+    /// Something shows behind the window (blur or Mica): only what paints its own background covers it (the theme's
+    /// panels are then translucent, `theme::with_backdrop`).
+    fn translucent(&self) -> bool {
+        self.backdrop != gpui::WindowBackgroundAppearance::Opaque
     }
 
     /// App mark, name, new session and settings: always at the left of the title bar, wherever the panels live.
@@ -777,7 +779,7 @@ impl Workspace {
                 .flex_none()
                 .w(z(if self.panel_drag { DROP_STRIP } else { COLLAPSED }))
                 .h_full()
-                .bg(self.panel_bg())
+                .bg(t.bg.panel)
                 .border_color(t.border.subtle)
                 .map(|e| if d == Dock::Left { e.border_r_1() } else { e.border_l_1() })
                 .when(strip, |e| {
@@ -802,7 +804,7 @@ impl Workspace {
             .pr(inset)
             .flex()
             .flex_col()
-            .bg(if lay.sessions == d { self.panel_bg() } else { t.bg.panel })
+            .bg(t.bg.panel)
             .child(self.panel_tabs(d, shown, cx))
             .child(div().flex_1().min_h_0().child(body));
         let content = target(content, cx);
