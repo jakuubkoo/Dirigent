@@ -124,7 +124,7 @@ const ITEMS: &[Item] = &[
         key: Key::CheckUpdates,
         cat: Cat::General,
         label: "Check for updates",
-        desc: "At start and once a day, ask github.com for the newest release; nothing else is sent. A newer version shows in the status bar: with the Windows installer a click installs it, otherwise it opens the release.",
+        desc: "At start and every 3 hours, ask github.com for the newest release; nothing else is sent. A newer version shows in the status bar: with the Windows installer a click installs it, otherwise it opens the release.",
         ctl: Ctl::Toggle,
     },
     Item {

@@ -642,7 +642,7 @@ pub struct Workspace {
     active_row: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
     /// The plan last copied from a session header: its button says "Copied" until another plan comes.
     copied_plan: Option<Arc<str>>,
-    /// A newer release than this build (the daily check, `update.rs`), and whether it is being downloaded.
+    /// A newer release than this build (the check every 3 hours, `update.rs`), and whether it is being downloaded.
     update: Option<(crate::update::Version, crate::update::Phase)>,
     _update_task: Option<Task<()>>,
     _spin: Option<Task<()>>,
@@ -813,7 +813,7 @@ impl Workspace {
                         });
                     }
                 }
-                cx.background_executor().timer(Duration::from_secs(24 * 3600)).await;
+                cx.background_executor().timer(Duration::from_secs(3 * 3600)).await;
             }
         }));
         this._changes_task = Some(cx.spawn(async move |this, cx| {
