@@ -991,7 +991,8 @@ impl Render for GitPanel {
                     .into_any_element()
             }
         };
-        div().flex().flex_col().size_full().bg(t.bg.panel).child(body)
+        // The dock paints the panel background (twice would stack a translucent one).
+        div().flex().flex_col().size_full().child(body)
     }
 }
 

@@ -30,6 +30,28 @@ pub enum SplitStyle {
     Clean,
 }
 
+/// `appearance.backdrop`: what shows behind the window's panels. Auto = blur where a Wayland compositor offers it,
+/// else opaque; Mica is Windows 11's material (blur elsewhere).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Backdrop {
+    #[default]
+    Auto,
+    Opaque,
+    Blur,
+    Mica,
+}
+
+/// The terminal cursor when the running program doesn't ask for one (vim and Claude Code may change it).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Cursor {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
 /// How a review comment shows in the diff: Card = a box under its line (title, actions, text); Row = one compact
 /// row under its line.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,6 +145,8 @@ pub struct Settings {
     /// `general.check_updates`: once a day, ask github.com for the newest release; a newer one shows in the status
     /// bar (`update.rs`). Dirigent's only request of its own to the internet.
     pub check_updates: bool,
+    /// `general.limits_remaining`: the status bar's Claude limits show what's left instead of what's used.
+    pub limits_remaining: bool,
     /// The whole UI in percent (Ctrl+= / Ctrl+- / Ctrl+0); multiplies every size, the terminal font included.
     pub ui_zoom: u32,
     pub font_size: f32,
@@ -131,6 +155,11 @@ pub struct Settings {
     /// `terminal.ctrl_t_new_terminal`: Ctrl+T opens another terminal in the session; off, it reaches the shell and
     /// Claude Code (its task list toggle) as before.
     pub ctrl_t_new_terminal: bool,
+    /// `terminal.cursor`, `terminal.cursor_blink`: the default cursor; a program can still set its own.
+    pub cursor: Cursor,
+    pub cursor_blink: bool,
+    /// `terminal.line_height`: line height as a multiple of the font size, for the terminal, editor and diffs.
+    pub line_height: f32,
     pub notifications: Notifications,
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
@@ -160,12 +189,14 @@ pub struct Settings {
     /// `appearance.modern_look`: the floating main card, pill tabs and quieter chrome; off = the flat, ruled layout
     /// and, with the default theme, its earlier palette.
     pub modern_look: bool,
+    pub backdrop: Backdrop,
     /// Sections and keys this build doesn't know (an older or newer build's): written back as they are.
     pub extra: serde_json::Map<String, Value>,
 }
 
 pub const FONT_SIZE: (f32, f32) = (8., 32.);
 pub const SCROLLBACK: (usize, usize) = (0, 100_000);
+pub const LINE_HEIGHT: (f32, f32) = (1., 2.);
 pub const UI_ZOOM: (u32, u32) = (50, 200);
 pub const FETCH_MINUTES: (u32, u32) = (0, 120);
 /// Ctrl+= / Ctrl+- step, percent.
@@ -204,11 +235,15 @@ impl Default for Settings {
             name_with_claude: true,
             plus_opens: PlusOpens::Dialog,
             check_updates: true,
+            limits_remaining: false,
             ui_zoom: 100,
             font_size: crate::theme::TERMINAL_FONT_SIZE,
             scrollback: 10_000,
             shell: Shell::Auto,
             ctrl_t_new_terminal: true,
+            cursor: Cursor::Block,
+            cursor_blink: false,
+            line_height: 1.2,
             notifications: Notifications::default(),
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
@@ -225,6 +260,7 @@ impl Default for Settings {
             mono_font: String::new(),
             accent: String::new(),
             modern_look: true,
+            backdrop: Backdrop::Auto,
             extra: serde_json::Map::new(),
         }
     }
@@ -233,16 +269,30 @@ impl Default for Settings {
 /// Every key: (section, key). Anything else in the file gets an "unknown" note.
 const KEYS: &[(&str, &[&str])] = &[
     ("plugins", &["disabled", "trusted"]),
-    ("general", &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates"]),
-    ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal"]),
+    (
+        "general",
+        &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates", "limits_remaining"],
+    ),
+    ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal", "cursor", "cursor_blink", "line_height"]),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
     ("git", &["fetch_minutes", "hosts"]),
-    ("appearance", &["theme", "custom_title_bar", "ui_font", "mono_font", "accent", "modern_look"]),
+    ("appearance", &["theme", "custom_title_bar", "ui_font", "mono_font", "accent", "modern_look", "backdrop"]),
 ];
 
 impl Settings {
+    /// The terminal's default cursor style (a program can set another).
+    pub fn cursor_style(&self) -> session::alacritty_terminal::vte::ansi::CursorStyle {
+        use session::alacritty_terminal::vte::ansi::CursorShape as Shape;
+        let shape = match self.cursor {
+            Cursor::Block => Shape::Block,
+            Cursor::Bar => Shape::Beam,
+            Cursor::Underline => Shape::Underline,
+        };
+        session::alacritty_terminal::vte::ansi::CursorStyle { shape, blinking: self.cursor_blink }
+    }
+
     /// Only the values that differ from the defaults (a later default change reaches everyone who never set it;
     /// a reset removes the key). Nothing set: `{}`.
     pub fn to_json(&self) -> String {
@@ -255,12 +305,16 @@ impl Settings {
                     "plus_opens": s.plus_opens,
                     "ui_zoom": s.ui_zoom,
                     "check_updates": s.check_updates,
+                    "limits_remaining": s.limits_remaining,
                 },
                 "terminal": {
                     "font_size": s.font_size,
                     "scrollback": s.scrollback,
                     "shell": s.shell,
                     "ctrl_t_new_terminal": s.ctrl_t_new_terminal,
+                    "cursor": s.cursor,
+                    "cursor_blink": s.cursor_blink,
+                    "line_height": s.line_height,
                 },
                 "notifications": {
                     "needs_you": s.notifications.needs_you,
@@ -289,6 +343,7 @@ impl Settings {
                     "mono_font": s.mono_font,
                     "accent": s.accent,
                     "modern_look": s.modern_look,
+                    "backdrop": s.backdrop,
                 },
             })
         };
@@ -347,6 +402,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         trust_auto_accept: g.get("general", "trust_auto_accept", d.trust_auto_accept, "true or false", |_| true),
         name_with_claude: g.get("general", "name_with_claude", d.name_with_claude, "true or false", |_| true),
         check_updates: g.get("general", "check_updates", d.check_updates, "true or false", |_| true),
+        limits_remaining: g.get("general", "limits_remaining", d.limits_remaining, "true or false", |_| true),
         plus_opens: g.get(
             "general",
             "plus_opens",
@@ -371,6 +427,11 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             |_| true,
         ),
         ctrl_t_new_terminal: g.get("terminal", "ctrl_t_new_terminal", d.ctrl_t_new_terminal, "true or false", |_| true),
+        cursor: g.get("terminal", "cursor", d.cursor, "\"block\", \"bar\" or \"underline\"", |_| true),
+        cursor_blink: g.get("terminal", "cursor_blink", d.cursor_blink, "true or false", |_| true),
+        line_height: g.get("terminal", "line_height", d.line_height, "a number 1–2", |n: &f32| {
+            (LINE_HEIGHT.0..=LINE_HEIGHT.1).contains(n)
+        }),
         notifications: Notifications {
             needs_you: g.get("notifications", "needs_you", d.notifications.needs_you, "true or false", |_| true),
             done: g.get("notifications", "done", d.notifications.done, "true or false", |_| true),
@@ -411,6 +472,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             crate::theme::parse_accent(a).is_some()
         }),
         modern_look: g.get("appearance", "modern_look", d.modern_look, "true or false", |_| true),
+        backdrop: g.get("appearance", "backdrop", d.backdrop, "\"auto\", \"opaque\", \"blur\" or \"mica\"", |_| true),
         extra: serde_json::Map::new(),
         fetch_minutes: g.get(
             "git",
@@ -723,6 +785,7 @@ mod tests {
             name_with_claude: false,
             plus_opens: PlusOpens::Claude,
             check_updates: false,
+            limits_remaining: true,
             ui_zoom: 130,
             plugins_disabled: vec!["acme.dusk".into()],
             plugins_trusted: [("acme.run".to_string(), "0123".to_string())].into(),
@@ -732,6 +795,9 @@ mod tests {
             ctrl_t_new_terminal: false,
             notifications: Notifications { needs_you: false, done: true, sound: true },
             diff_mode: DiffMode::Split,
+            cursor: Cursor::Underline,
+            cursor_blink: true,
+            line_height: 1.5,
             split_style: SplitStyle::Classic,
             diff_engine: DiffEngine::Word,
             comment_style: CommentStyle::Row,
@@ -755,6 +821,7 @@ mod tests {
             mono_font: "Cascadia Code".into(),
             accent: "#ff8800".into(),
             modern_look: false,
+            backdrop: Backdrop::Mica,
             extra: serde_json::Map::new(),
         };
         let p = parse(&s.to_json(), &Settings::default());
@@ -919,7 +986,7 @@ mod tests {
     #[test]
     fn unknown_sections_and_keys_are_written_back() {
         let text = r#"{"themes": {"name": "nord", "list": [1, 2]}, "git": {"fetch_minutes": 5, "auto_prune": true},
-            "terminal": {"cursor": "beam"}}"#;
+            "terminal": {"bell": "visual"}}"#;
         let p = parse(text, &Settings::default());
         assert_eq!(p.settings.fetch_minutes, 5);
         assert_eq!(p.notes.len(), 3, "{:?}", p.notes);
@@ -930,7 +997,7 @@ mod tests {
         let saved: Value = serde_json::from_str(&s.to_json()).unwrap();
         assert_eq!(saved["themes"], json!({"name": "nord", "list": [1, 2]}));
         assert_eq!(saved["git"], json!({"fetch_minutes": 5, "auto_prune": true}));
-        assert_eq!(saved["terminal"], json!({"font_size": 16.0, "cursor": "beam"}));
+        assert_eq!(saved["terminal"], json!({"font_size": 16.0, "bell": "visual"}));
         // Read back by this build: the same settings and the same extras.
         assert_eq!(parse(&s.to_json(), &Settings::default()).settings, s);
         // Only an unknown key in a section that's otherwise all defaults: the section stays for it.

@@ -17,7 +17,8 @@ use crate::layout::{self, Dock, Layout, Panel};
 use crate::line_edit::{Edit, LineEdit};
 use crate::projects::{Project, Typed};
 use crate::settings::{
-    CommentStyle, DiffEngine, DiffMode, FETCH_MINUTES, FONT_SIZE, PlusOpens, SCROLLBACK, Settings, SplitStyle, UI_ZOOM,
+    Backdrop, CommentStyle, Cursor, DiffEngine, DiffMode, FETCH_MINUTES, FONT_SIZE, LINE_HEIGHT, PlusOpens, SCROLLBACK,
+    Settings, SplitStyle, UI_ZOOM,
 };
 use crate::theme::{self, height, radius, space, text_size, z};
 use crate::ui::{self, icon, tip};
@@ -55,6 +56,7 @@ enum Key {
     Trust,
     NameWithClaude,
     CheckUpdates,
+    LimitsRemaining,
     Zoom,
     Plus,
     FontSize,
@@ -62,6 +64,9 @@ enum Key {
     #[cfg(windows)]
     Shell,
     CtrlT,
+    Cursor,
+    CursorBlink,
+    LineHeight,
     NeedsYou,
     Done,
     Sound,
@@ -78,6 +83,7 @@ enum Key {
     MonoFont,
     Accent,
     ModernLook,
+    Backdrop,
 }
 
 enum Ctl {
@@ -118,6 +124,13 @@ const ITEMS: &[Item] = &[
         label: "Check for updates",
         desc: "At start and once a day, ask github.com for the newest release; nothing else is sent. A newer version shows in the status bar: with the Windows installer a click installs it, otherwise it opens the release.",
         ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::LimitsRemaining,
+        cat: Cat::General,
+        label: "Claude limits show",
+        desc: "The status bar's 5h and Week meters: how much of each window is used, or how much is left.",
+        ctl: Ctl::Choice(&["Used", "Remaining"]),
     },
     Item {
         key: Key::Plus,
@@ -161,6 +174,27 @@ const ITEMS: &[Item] = &[
         label: "Ctrl+T opens a new terminal",
         desc: "Another shell in the session, as a tab in its header. Off: Ctrl+T reaches the terminal as before (Claude Code's task list, the shell's transpose); the + in the session header still opens one.",
         ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::Cursor,
+        cat: Cat::Terminal,
+        label: "Cursor",
+        desc: "The cursor's shape when the program in the terminal doesn't pick one; vim and Claude Code may change it.",
+        ctl: Ctl::Choice(&["Block", "Bar", "Underline"]),
+    },
+    Item {
+        key: Key::CursorBlink,
+        cat: Cat::Terminal,
+        label: "Blinking cursor",
+        desc: "In the terminal that has the keys; typing shows it steady again.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::LineHeight,
+        cat: Cat::Terminal,
+        label: "Line height",
+        desc: "A multiple of the font size (1–2) for the terminal, editor and diffs. 1.2 is the default.",
+        ctl: Ctl::Number,
     },
     Item {
         key: Key::NeedsYou,
@@ -269,6 +303,13 @@ const ITEMS: &[Item] = &[
         ctl: Ctl::Toggle,
     },
     Item {
+        key: Key::Backdrop,
+        cat: Cat::Appearance,
+        label: "Window background",
+        desc: "Behind the sidebar and panels. Blur shows the desktop blurred through them; Mica is Windows 11's tinted material (blur elsewhere). Automatic: blur on Wayland desktops that offer it, otherwise opaque.",
+        ctl: Ctl::Choice(&["Automatic", "Opaque", "Blur", "Mica"]),
+    },
+    Item {
         key: Key::Accent,
         cat: Cat::Appearance,
         label: "Accent color",
@@ -314,6 +355,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::Trust => Val::Bool(s.trust_auto_accept),
         Key::NameWithClaude => Val::Bool(s.name_with_claude),
         Key::CheckUpdates => Val::Bool(s.check_updates),
+        Key::LimitsRemaining => Val::Choice(s.limits_remaining as usize),
         Key::Plus => Val::Choice(match s.plus_opens {
             PlusOpens::Dialog => 0,
             PlusOpens::Project => 1,
@@ -326,6 +368,9 @@ fn get(s: &Settings, k: Key) -> Val {
         #[cfg(windows)]
         Key::Shell => Val::Choice(SHELLS.iter().position(|&x| x == s.shell).unwrap_or(0)),
         Key::CtrlT => Val::Bool(s.ctrl_t_new_terminal),
+        Key::Cursor => Val::Choice(s.cursor as usize),
+        Key::CursorBlink => Val::Bool(s.cursor_blink),
+        Key::LineHeight => Val::Num(s.line_height as f64),
         Key::NeedsYou => Val::Bool(n.needs_you),
         Key::Done => Val::Bool(n.done),
         Key::Sound => Val::Bool(n.sound),
@@ -339,6 +384,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::FetchMinutes => Val::Num(s.fetch_minutes as f64),
         Key::CustomTitleBar => Val::Bool(s.custom_title_bar),
         Key::ModernLook => Val::Bool(s.modern_look),
+        Key::Backdrop => Val::Choice(s.backdrop as usize),
         Key::UiFont => Val::Text(s.ui_font.clone().into()),
         Key::MonoFont => Val::Text(s.mono_font.clone().into()),
         Key::Accent => Val::Text(s.accent.clone().into()),
@@ -350,6 +396,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::Trust, Val::Bool(b)) => s.trust_auto_accept = b,
         (Key::NameWithClaude, Val::Bool(b)) => s.name_with_claude = b,
         (Key::CheckUpdates, Val::Bool(b)) => s.check_updates = b,
+        (Key::LimitsRemaining, Val::Choice(i)) => s.limits_remaining = i == 1,
         (Key::Plus, Val::Choice(i)) => {
             s.plus_opens = [PlusOpens::Dialog, PlusOpens::Project, PlusOpens::Shell, PlusOpens::Claude][i.min(3)]
         }
@@ -359,6 +406,9 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         #[cfg(windows)]
         (Key::Shell, Val::Choice(i)) => s.shell = SHELLS[i.min(SHELLS.len() - 1)],
         (Key::CtrlT, Val::Bool(b)) => s.ctrl_t_new_terminal = b,
+        (Key::Cursor, Val::Choice(i)) => s.cursor = [Cursor::Block, Cursor::Bar, Cursor::Underline][i.min(2)],
+        (Key::CursorBlink, Val::Bool(b)) => s.cursor_blink = b,
+        (Key::LineHeight, Val::Num(n)) => s.line_height = n as f32,
         (Key::NeedsYou, Val::Bool(b)) => s.notifications.needs_you = b,
         (Key::Done, Val::Bool(b)) => s.notifications.done = b,
         (Key::Sound, Val::Bool(b)) => s.notifications.sound = b,
@@ -376,6 +426,9 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::FetchMinutes, Val::Num(n)) => s.fetch_minutes = n as u32,
         (Key::CustomTitleBar, Val::Bool(b)) => s.custom_title_bar = b,
         (Key::ModernLook, Val::Bool(b)) => s.modern_look = b,
+        (Key::Backdrop, Val::Choice(i)) => {
+            s.backdrop = [Backdrop::Auto, Backdrop::Opaque, Backdrop::Blur, Backdrop::Mica][i.min(3)]
+        }
         (Key::UiFont, Val::Text(t)) => s.ui_font = t.into(),
         (Key::MonoFont, Val::Text(t)) => s.mono_font = t.into(),
         (Key::Accent, Val::Text(t)) => s.accent = t.into(),
@@ -438,6 +491,12 @@ fn parse_num(k: Key, text: &str) -> Result<f64, String> {
             .filter(|n| (FONT_SIZE.0..=FONT_SIZE.1).contains(n))
             .map(|n| n as f64)
             .ok_or_else(|| format!("Needs a number from {} to {}", FONT_SIZE.0, FONT_SIZE.1)),
+        Key::LineHeight => t
+            .parse::<f32>()
+            .ok()
+            .filter(|n| (LINE_HEIGHT.0..=LINE_HEIGHT.1).contains(n))
+            .map(|n| n as f64)
+            .ok_or_else(|| format!("Needs a number from {} to {}", LINE_HEIGHT.0, LINE_HEIGHT.1)),
         Key::Zoom => t
             .trim_end_matches('%')
             .trim()
@@ -2257,6 +2316,7 @@ mod tests {
                 (Val::Choice(i), Ctl::Choice(l)) => Val::Choice((i + 1) % l.len()),
                 (Val::Num(_), _) => Val::Num(match item.key {
                     Key::FontSize => 16.,
+                    Key::LineHeight => 1.5,
                     Key::Zoom => 150.,
                     Key::LeftWidth | Key::RightWidth => 300.,
                     Key::FetchMinutes => 15.,

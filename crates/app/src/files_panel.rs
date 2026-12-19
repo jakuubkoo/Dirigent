@@ -252,7 +252,7 @@ impl Render for FilesPanel {
             .flex()
             .flex_col()
             .size_full()
-            .bg(t.bg.panel)
+            // The dock paints the panel background (twice would stack a translucent one).
             .track_focus(&self.focus)
             .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                 let ks = &ev.keystroke;

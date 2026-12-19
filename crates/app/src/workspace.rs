@@ -587,6 +587,8 @@ pub struct Workspace {
     seed_projects: bool,
     /// An open dropdown (sidebar group header).
     menu: Option<Menu>,
+    /// The Claude usage popover over the status bar's limits is open.
+    usage_open: bool,
     /// A file `dirigent <file>` asked for in a new tab: shown once that tab's repo is resolved (tab id, file).
     pending_open: Option<(usize, PathBuf)>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -630,8 +632,10 @@ pub struct Workspace {
     dir_watched: HashSet<PathBuf>,
     /// Collapsed sidebar groups (repo roots; `""` = "Other"), persisted.
     collapsed: HashSet<PathBuf>,
-    /// The compositor blurs behind the window: the sidebar is painted translucent.
-    translucent: bool,
+    /// What `appearance.backdrop = auto` means here (`blur::decide`).
+    auto_blur: bool,
+    /// The window background last applied; render applies a changed setting (it needs the window).
+    backdrop: gpui::WindowBackgroundAppearance,
     /// The last render drew a "working" spinner (set during render, read by the spin tick).
     spinner_drawn: std::cell::Cell<bool>,
     /// The active session row's bottom-left as last painted (the anchor of Shift+F10's menu); None when not drawn.
@@ -649,14 +653,15 @@ impl Workspace {
         saved: Saved,
         state_path: PathBuf,
         (settings_path, loaded): (PathBuf, settings::Loaded),
-        translucent: bool,
+        auto_blur: bool,
         launch: crate::cli::Launch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         crate::theme::set_zoom(loaded.parsed.settings.ui_zoom as f32 / 100.);
+        let backdrop = crate::blur::appearance(loaded.parsed.settings.backdrop, auto_blur);
         window.set_rem_size(gpui::px(16. * crate::theme::zoom())); // unscaled: this is the scaling
-        let metrics = Metrics::new(window, loaded.parsed.settings.font_size);
+        let metrics = Metrics::new(window, loaded.parsed.settings.font_size, loaded.parsed.settings.line_height);
         let last_dir =
             saved.last_dir.clone().filter(|d| d.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_else(home);
         let (tracker, tracker_wake) = crate::changes::Tracker::new();
@@ -754,6 +759,7 @@ impl Workspace {
             },
             seed_projects: saved.projects.is_none(),
             menu: None,
+            usage_open: false,
             pending_open: None,
             _subscriptions: Vec::new(),
             state_path,
@@ -784,7 +790,8 @@ impl Workspace {
             dir_watcher,
             dir_watched: HashSet::new(),
             collapsed: saved.collapsed_groups.iter().cloned().collect(),
-            translucent,
+            auto_blur,
+            backdrop,
             spinner_drawn: Default::default(),
             active_row: Default::default(),
             copied_plan: None,
@@ -1115,6 +1122,25 @@ impl Workspace {
                     if let Some(on) = on {
                         w.plugin_event(w.active, on, Some("harness".into()), cx);
                     }
+                });
+            })
+            .detach();
+        }
+
+        if let Ok(spec) = std::env::var("DIRIGENT_PERF_USAGE") {
+            // Screenshot harness: `<ms>:<file>` applies a statusLine input (JSON file) to the active session, as the
+            // hook would, and opens the usage popover.
+            let (ms, file) = spec.split_once(':').unwrap_or(("1000", &spec));
+            let (ms, file) = (ms.parse().unwrap_or(1000), file.to_string());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
+                let _ = this.update(cx, |w, cx| {
+                    let kind = std::fs::read_to_string(&file).ok().and_then(|j| hook::parse("status", &j));
+                    if let (Some(kind), Some(h), Some(t)) = (kind, &w.agents, w.tabs.get(w.active)) {
+                        h.board.lock().unwrap().apply(hook::Msg { tab: t.id as u32, kind, seq: None });
+                    }
+                    w.usage_open = true;
+                    cx.notify();
                 });
             })
             .detach();
@@ -1571,9 +1597,7 @@ impl Workspace {
     fn new_view(&mut self, id: usize, dir: &Path, _: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalView> {
         #[cfg(windows)]
         if let Some(session) = self.spawn_wsl(id, dir) {
-            if self.settings.scrollback != Settings::default().scrollback {
-                session.set_scrollback(self.settings.scrollback);
-            }
+            session.set_options(self.settings.scrollback, self.settings.cursor_style());
             let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
             return cx.new(|cx| {
                 let mut v = TerminalView::new(session, metrics, ws, cx);
@@ -1615,9 +1639,7 @@ impl Workspace {
             }
             session
         };
-        if self.settings.scrollback != Settings::default().scrollback {
-            session.set_scrollback(self.settings.scrollback);
-        }
+        session.set_options(self.settings.scrollback, self.settings.cursor_style());
         let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
         cx.new(|cx| TerminalView::new(session, metrics, ws, cx))
     }
@@ -2145,6 +2167,11 @@ impl Workspace {
 
     fn modal_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if self.usage_open && ks.key == "escape" {
+            self.usage_open = false;
+            cx.stop_propagation();
+            return cx.notify();
+        }
         if self.menu.is_some() {
             self.menu_key(&ks.key, window, cx);
             cx.stop_propagation(); // a dropdown is open: keys go nowhere else
@@ -2638,9 +2665,7 @@ impl Workspace {
     /// An extra shell's view for tab `i` (not added to its terms, not shown).
     fn spawn_term(&self, i: usize, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
         let session = self.spawn_plain(i)?;
-        if self.settings.scrollback != Settings::default().scrollback {
-            session.set_scrollback(self.settings.scrollback);
-        }
+        session.set_options(self.settings.scrollback, self.settings.cursor_style());
         let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
         let unix = cfg!(unix) || self.tabs[i].wsl.is_some();
         Some(cx.new(|cx| {
@@ -3499,6 +3524,9 @@ impl Workspace {
         // Also after a reload of the theme files (new theme, same name).
         let (theme, _) = crate::theme::resolve(crate::theme::theme_id(&new.theme, new.modern_look), &self.user_themes);
         let theme = crate::theme::with_accent(theme, &new.accent);
+        let translucent =
+            crate::blur::appearance(new.backdrop, self.auto_blur) != gpui::WindowBackgroundAppearance::Opaque;
+        let theme = crate::theme::with_backdrop(theme, translucent);
         if (&old.ui_font, &old.mono_font) != (&new.ui_font, &new.mono_font) {
             crate::theme::set_fonts(&new.ui_font, &new.mono_font);
             self.metrics_stale = true;
@@ -3513,7 +3541,7 @@ impl Workspace {
             crate::theme::set(theme);
             self.repaint_all(cx);
         }
-        if old.font_size != new.font_size || old.ui_zoom != new.ui_zoom {
+        if old.font_size != new.font_size || old.ui_zoom != new.ui_zoom || old.line_height != new.line_height {
             self.metrics_stale = true; // rebuilt in render (needs the window)
         }
         if old.ui_zoom != new.ui_zoom {
@@ -3523,9 +3551,12 @@ impl Workspace {
         if old.font_size != new.font_size {
             self.flash(format!("Terminal font {} px", new.font_size), cx);
         }
-        if old.scrollback != new.scrollback {
+        if (old.scrollback, old.cursor_style()) != (new.scrollback, new.cursor_style()) {
             for view in self.terminals() {
-                view.read(cx).session.set_scrollback(new.scrollback);
+                view.update(cx, |v, cx| {
+                    v.session.set_options(new.scrollback, new.cursor_style());
+                    cx.notify();
+                });
             }
         }
         if (old.diff_mode, old.split_style, old.diff_engine) != (new.diff_mode, new.split_style, new.diff_engine) {
@@ -3781,7 +3812,7 @@ impl Workspace {
         self.flush_resize = true;
         // gpui's own rem-based helpers (`.px_2()` …) follow the zoom too.
         window.set_rem_size(gpui::px(16. * crate::theme::zoom())); // unscaled: this is the scaling
-        self.metrics = Metrics::new(window, self.settings.font_size);
+        self.metrics = Metrics::new(window, self.settings.font_size, self.settings.line_height);
         let m = self.metrics.clone();
         for view in self.terminals() {
             let m = m.clone();

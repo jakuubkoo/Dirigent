@@ -62,6 +62,9 @@ pub struct TerminalView {
     /// shell's echo of its command line.
     _name_check: Option<Task<()>>,
     _wakeups: Task<()>,
+    /// Blinking cursor: phases count from here (a key press restarts it on); the task redraws at the next phase.
+    blink_from: Instant,
+    _blink: Option<Task<()>>,
 }
 
 /// After new output the whole scrollback is searched again once output was quiet this long, or at the latest
@@ -201,6 +204,8 @@ impl TerminalView {
             proc_name,
             _name_check: None,
             _wakeups: wakeups,
+            blink_from: Instant::now(),
+            _blink: None,
         }
     }
 
@@ -247,7 +252,28 @@ impl TerminalView {
         self.session.resize(Size { rows: self.grid.rows - reserved, ..self.grid })
     }
 
+    /// A blinking cursor (the setting, or the program asked) in the focused terminal: whether it's in its off phase
+    /// now. Schedules one redraw at the next phase change; any other terminal draws it steady and schedules nothing.
+    fn blink(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        const PHASE: u128 = 530;
+        if !(window.is_window_active()
+            && self.focus.is_focused(window)
+            && self.session.term.lock().cursor_style().blinking)
+        {
+            self._blink = None;
+            return false;
+        }
+        let t = self.blink_from.elapsed().as_millis();
+        let wait = Duration::from_millis((PHASE - t % PHASE) as u64);
+        self._blink = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        (t / PHASE) % 2 == 1
+    }
+
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.blink_from = Instant::now();
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         if m.platform {
@@ -1019,6 +1045,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::event("term view render");
         let t = theme::get();
+        let cursor_off = self.blink(window, cx);
         let banner = self.banner.as_ref().map(|b| {
             let (glyph, label, cmd, hint) = match b {
                 Banner::Resume(cmd) => {
@@ -1117,6 +1144,7 @@ impl Render for TerminalView {
                         self.hover.as_ref().map(|l| (l.start, l.end)),
                         self.press.is_some().then(|| cx.entity().downgrade()),
                         self.find.as_ref().and_then(|f| Some((f.re.clone()?, f.current_match()))),
+                        cursor_off,
                     )),
             )
             .children(exited)

@@ -288,9 +288,14 @@ impl Session {
         self.flags.expecting.store(true, Ordering::Release);
     }
 
-    /// Scrollback limit in lines (alacritty's default is 10 000). Shrinking drops the oldest history lines now.
-    pub fn set_scrollback(&self, lines: usize) {
-        self.term.lock().set_options(Config { scrolling_history: lines, ..Config::default() });
+    /// Scrollback limit in lines (alacritty's default is 10 000; shrinking drops the oldest history lines now) and
+    /// the cursor a program gets until it asks for another.
+    pub fn set_options(&self, lines: usize, cursor: alacritty_terminal::vte::ansi::CursorStyle) {
+        self.term.lock().set_options(Config {
+            scrolling_history: lines,
+            default_cursor_style: cursor,
+            ..Config::default()
+        });
     }
 
     pub fn write(&self, bytes: &[u8]) {
@@ -489,9 +494,9 @@ mod tests {
     fn scrollback_limit_applies_live() {
         let s = Session::spawn_command(sh("seq 1 500; sleep 2"), Path::new("/"), SIZE).unwrap();
         wait_until("output", || s.term.lock().grid().history_size() >= 400);
-        s.set_scrollback(100);
+        s.set_options(100, Default::default());
         assert_eq!(s.term.lock().grid().history_size(), 100, "shrinking drops the oldest lines now");
-        s.set_scrollback(0);
+        s.set_options(0, Default::default());
         assert_eq!(s.term.lock().grid().history_size(), 0);
     }
 

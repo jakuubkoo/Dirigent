@@ -44,10 +44,7 @@ mod update;
 mod window_chrome;
 mod workspace;
 
-use gpui::{
-    App, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, point, prelude::*, px,
-    size,
-};
+use gpui::{App, Bounds, WindowBounds, WindowDecorations, WindowOptions, point, prelude::*, px, size};
 use workspace::*;
 
 use std::path::PathBuf;
@@ -157,12 +154,13 @@ fn main() {
         }
     }
     plugins::set_icons(&loaded.plugins, &loaded.parsed.settings.plugins_disabled);
-    let translucent = blur::decide(std::env::var("DIRIGENT_BLUR").ok().as_deref(), blur::wayland_globals);
+    let auto_blur = blur::decide(std::env::var("DIRIGENT_BLUR").ok().as_deref(), blur::wayland_globals);
+    let backdrop = blur::appearance(loaded.parsed.settings.backdrop, auto_blur);
     let s = &loaded.parsed.settings;
     theme::set_modern(s.modern_look);
-    theme::set(theme::with_accent(
-        theme::resolve(theme::theme_id(&s.theme, s.modern_look), &loaded.themes).0,
-        &s.accent,
+    theme::set(theme::with_backdrop(
+        theme::with_accent(theme::resolve(theme::theme_id(&s.theme, s.modern_look), &loaded.themes).0, &s.accent),
+        backdrop != gpui::WindowBackgroundAppearance::Opaque,
     ));
     theme::set_fonts(&s.ui_font, &s.mono_font);
     loaded.parsed.notes.extend(theme::notes(&loaded.themes, &loaded.parsed.settings.theme));
@@ -205,11 +203,7 @@ fn main() {
                 } else {
                     WindowDecorations::Server
                 }),
-                window_background: if translucent {
-                    WindowBackgroundAppearance::Blurred
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
+                window_background: backdrop,
                 app_id: Some("dirigent".into()),
                 // X11 only; on Wayland the dock takes the icon from dirigent.desktop (`--install-desktop`).
                 icon: image::load_from_memory(assets::APP_ICON_PNG).ok().map(|i| std::sync::Arc::new(i.into_rgba8())),
@@ -223,7 +217,7 @@ fn main() {
                         saved.clone(),
                         state_path.clone(),
                         (settings_path, loaded),
-                        translucent,
+                        auto_blur,
                         launch,
                         window,
                         cx,
