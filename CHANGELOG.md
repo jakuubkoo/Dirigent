@@ -14,6 +14,11 @@ All notable changes to Dirigent are recorded here. The format follows
   blur elsewhere). The sidebar and panels let it show through; it switches at once, without a restart.
 - Density (#73): Settings → Appearance → Density: Compact, Normal or Comfortable row heights in the sidebar and the
   files, changes and search panels.
+- Terminal tabs are named after the program running in them (`bash`, `zsh`, `htop`, `vim`, ...) and follow it as it
+  changes, instead of "Terminal 2". (Linux; on Windows they keep their number.)
+- A terminal tab closes itself when its shell exits (Ctrl+D, `exit`).
+- With extra terminals open, the session's own terminal tab has an x too: its shell ends and the next terminal takes
+  its place (asks first when claude runs in it). Its shell exiting does the same.
 - Split panes (#77), like Windows Terminal: drag a session from the sidebar, or a terminal tab from the session
   header, onto the terminal and drop it on a side (the side lights up while you drag); every pane splits again the
   same way. Drag the bars between panes to share the room; a click in a pane gives it the keys (and makes its
