@@ -652,7 +652,7 @@ impl Workspace {
     ) -> Self {
         crate::theme::set_zoom(loaded.parsed.settings.ui_zoom as f32 / 100.);
         window.set_rem_size(gpui::px(16. * crate::theme::zoom())); // unscaled: this is the scaling
-        let metrics = Metrics::new(window, loaded.parsed.settings.font_size);
+        let metrics = Metrics::new(window, loaded.parsed.settings.font_size, loaded.parsed.settings.line_height);
         let last_dir =
             saved.last_dir.clone().filter(|d| d.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_else(home);
         let (tracker, tracker_wake) = crate::changes::Tracker::new();
@@ -1566,9 +1566,7 @@ impl Workspace {
     fn new_view(&mut self, id: usize, dir: &Path, _: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalView> {
         #[cfg(windows)]
         if let Some(session) = self.spawn_wsl(id, dir) {
-            if self.settings.scrollback != Settings::default().scrollback {
-                session.set_scrollback(self.settings.scrollback);
-            }
+            session.set_options(self.settings.scrollback, self.settings.cursor_style());
             let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
             return cx.new(|cx| {
                 let mut v = TerminalView::new(session, metrics, ws, cx);
@@ -1610,9 +1608,7 @@ impl Workspace {
             }
             session
         };
-        if self.settings.scrollback != Settings::default().scrollback {
-            session.set_scrollback(self.settings.scrollback);
-        }
+        session.set_options(self.settings.scrollback, self.settings.cursor_style());
         let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
         cx.new(|cx| TerminalView::new(session, metrics, ws, cx))
     }
@@ -2633,9 +2629,7 @@ impl Workspace {
     /// An extra shell's view for tab `i` (not added to its terms, not shown).
     fn spawn_term(&self, i: usize, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
         let session = self.spawn_plain(i)?;
-        if self.settings.scrollback != Settings::default().scrollback {
-            session.set_scrollback(self.settings.scrollback);
-        }
+        session.set_options(self.settings.scrollback, self.settings.cursor_style());
         let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
         let unix = cfg!(unix) || self.tabs[i].wsl.is_some();
         Some(cx.new(|cx| {
@@ -3442,7 +3436,7 @@ impl Workspace {
             crate::theme::set(theme);
             self.repaint_all(cx);
         }
-        if old.font_size != new.font_size || old.ui_zoom != new.ui_zoom {
+        if old.font_size != new.font_size || old.ui_zoom != new.ui_zoom || old.line_height != new.line_height {
             self.metrics_stale = true; // rebuilt in render (needs the window)
         }
         if old.ui_zoom != new.ui_zoom {
@@ -3452,9 +3446,12 @@ impl Workspace {
         if old.font_size != new.font_size {
             self.flash(format!("Terminal font {} px", new.font_size), cx);
         }
-        if old.scrollback != new.scrollback {
+        if (old.scrollback, old.cursor_style()) != (new.scrollback, new.cursor_style()) {
             for view in self.terminals() {
-                view.read(cx).session.set_scrollback(new.scrollback);
+                view.update(cx, |v, cx| {
+                    v.session.set_options(new.scrollback, new.cursor_style());
+                    cx.notify();
+                });
             }
         }
         if (old.diff_mode, old.split_style, old.diff_engine) != (new.diff_mode, new.split_style, new.diff_engine) {
@@ -3710,7 +3707,7 @@ impl Workspace {
         self.flush_resize = true;
         // gpui's own rem-based helpers (`.px_2()` …) follow the zoom too.
         window.set_rem_size(gpui::px(16. * crate::theme::zoom())); // unscaled: this is the scaling
-        self.metrics = Metrics::new(window, self.settings.font_size);
+        self.metrics = Metrics::new(window, self.settings.font_size, self.settings.line_height);
         let m = self.metrics.clone();
         for view in self.terminals() {
             let m = m.clone();
