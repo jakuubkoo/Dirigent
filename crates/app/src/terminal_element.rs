@@ -183,7 +183,8 @@ impl Element for TerminalElement {
         let mut cursor = None;
         let default_bg: Hsla = theme::get().terminal.bg.into();
         {
-            let term = self.session.term.lock();
+            let shown = self.session.shown();
+            let term = shown.lock();
             let content = term.renderable_content();
             let offset = content.display_offset as i32;
             let screen_lines = term.screen_lines();
