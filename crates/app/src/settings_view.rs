@@ -302,6 +302,13 @@ const ITEMS: &[Item] = &[
         ctl: DOCKS,
     },
     Item {
+        key: Key::Dock(Panel::Database),
+        cat: Cat::Layout,
+        label: "Database",
+        desc: "The database browser's dock.",
+        ctl: DOCKS,
+    },
+    Item {
         key: Key::LeftWidth,
         cat: Cat::Layout,
         label: "Left dock width",

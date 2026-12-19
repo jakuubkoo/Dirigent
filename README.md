@@ -34,8 +34,10 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
   reloads, or asks when you have unsaved edits), with completion (Godot's language server for `.gd` files, words
   from the file elsewhere) and search in files. Pictures, PDFs, Markdown and CSV open as previews: zoomable images
   (and image diffs side by side), PDF pages, rendered Markdown and CSV tables (their text, and an SVG's, a click away).
-- **Layout:** two docks around the terminal; Sessions, Files, Changes and Search go in either one (drag a tab to the
-  other dock, or right click it). Settings → Layout sets docks and widths, and resets them.
+- **Database:** browse a MySQL or MariaDB database (connection from the project's `.env`, editable): its databases,
+  tables, and a table's rows over the terminal, a page at a time. Read-only, connects only on a click, no TLS yet.
+- **Layout:** two docks around the terminal; Sessions, Files, Changes, Search and Database go in either one (drag a
+  tab to the other dock, or right click it). Settings → Layout sets docks and widths, and resets them.
 - **Settings:** a searchable page (Ctrl+,) over `settings.json`; hand edits of the file apply live.
 - **Plugins:** themes and file icons from a folder or a git URL (Settings → Plugins), see
   [docs/plugins.md](docs/plugins.md).
@@ -167,9 +169,9 @@ launcher entry with its icon. `dirigent --version` shows the installed build.
 ## Update
 
 At start and every 3 hours Dirigent asks github.com for the newest release (its only request of its own to the
-internet; Settings → General → Check for updates turns it off). A newer version shows in the status bar. Installed
-with the Windows installer or into `~/.local` (a release tarball's `install.sh --prebuilt`, or `scripts/install.sh`),
-a click installs it: Dirigent downloads the installer or tarball, checks it against the release's `SHA256SUMS`,
+internet, besides a database you connect to; Settings → General → Check for updates turns it off). A newer version
+shows in the status bar. Installed with the Windows installer or into `~/.local` (a release tarball's
+`install.sh --prebuilt`, or `scripts/install.sh`), a click installs it: Dirigent downloads the installer or tarball, checks it against the release's `SHA256SUMS`,
 installs it, closes and starts the new version. Otherwise the click opens the release page; apt updates as usual.
 
 ```sh

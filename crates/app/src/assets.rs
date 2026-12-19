@@ -18,6 +18,8 @@ pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/dirigent-256.png"
 
 static ICONS: &[(&str, &[u8])] = icons![
     "check",
+    "database",
+    "table",
     "trash-2",
     "pencil",
     "zoom-in",

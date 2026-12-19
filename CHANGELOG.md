@@ -6,6 +6,14 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Database panel (#99): a new dock tab browses a MySQL or MariaDB database. It fills the connection in from the
+  project's `.env` (`DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`); edit
+  it, then Connect. It lists the databases and their tables; a table opens over the terminal, 200 rows a page. The
+  connection is read-only (the server refuses writes) and connects only when you click; the password stays in
+  memory. No TLS yet.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added

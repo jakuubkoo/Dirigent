@@ -41,6 +41,7 @@ impl Render for Workspace {
             (Some(Overlay::Settings(v)), _) => {
                 v.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
+            (Some(Overlay::Table(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (None, Some(_)) if let Some(split) = self.split_main(window, cx) => split,
             (None, Some(Tab { view: Some(view), .. })) => {
                 view.clone().cached(StyleRefinement::default().size_full()).into_any_element()
@@ -796,6 +797,7 @@ impl Workspace {
             Panel::Search => {
                 self.search_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
+            Panel::Database => self.db_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
         };
         let content = div()
             .id(if d == Dock::Left { "dock-left" } else { "dock-right" })
@@ -1342,6 +1344,7 @@ impl Workspace {
                     Panel::Files => (icon::FILES, "Files  Ctrl+Shift+E"),
                     Panel::Changes => (icon::CHANGES, "Changes  Ctrl+Shift+G"),
                     Panel::Search => (icon::SEARCH, "Search in files  Ctrl+Shift+F"),
+                    Panel::Database => (icon::DATABASE, "Database"),
                 };
                 let ws = ws.clone();
                 div()
