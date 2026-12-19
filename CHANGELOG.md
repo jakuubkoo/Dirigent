@@ -63,6 +63,7 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Changed
 
+- The update check runs every 3 hours instead of once a day, so a new release shows the same day.
 - The main area floats as a rounded card next to the panels, with no rules between the title bar, the panels and the
   status bar; tabs above the terminal (session, extra terminals, open files) are pills instead of an accent line.
   The line under the session header meets the panels' tab bars, the terminal text starts in line with the header

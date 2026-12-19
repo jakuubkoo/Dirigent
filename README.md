@@ -166,7 +166,7 @@ launcher entry with its icon. `dirigent --version` shows the installed build.
 
 ## Update
 
-At start and once a day Dirigent asks github.com for the newest release (its only request of its own to the
+At start and every 3 hours Dirigent asks github.com for the newest release (its only request of its own to the
 internet; Settings → General → Check for updates turns it off). A newer version shows in the status bar. Installed
 with the Windows installer or into `~/.local` (a release tarball's `install.sh --prebuilt`, or `scripts/install.sh`),
 a click installs it: Dirigent downloads the installer or tarball, checks it against the release's `SHA256SUMS`,
