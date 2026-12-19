@@ -85,6 +85,7 @@ enum Key {
     ModernLook,
     Backdrop,
     Density,
+    Ansi,
 }
 
 enum Ctl {
@@ -196,6 +197,13 @@ const ITEMS: &[Item] = &[
         label: "Line height",
         desc: "A multiple of the font size (1–2) for the terminal, editor and diffs. 1.2 is the default.",
         ctl: Ctl::Number,
+    },
+    Item {
+        key: Key::Ansi,
+        cat: Cat::Terminal,
+        label: "ANSI colors",
+        desc: "The 16 colors programs print in, replacing the theme's: black, red, green, yellow, blue, magenta, cyan, white, then the bright ones, as #rrggbb separated by spaces. Empty: the theme's.",
+        ctl: Ctl::Text("The theme's"),
     },
     Item {
         key: Key::NeedsYou,
@@ -397,6 +405,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::UiFont => Val::Text(s.ui_font.clone().into()),
         Key::MonoFont => Val::Text(s.mono_font.clone().into()),
         Key::Accent => Val::Text(s.accent.clone().into()),
+        Key::Ansi => Val::Text(s.ansi.clone().into()),
     }
 }
 
@@ -444,6 +453,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::UiFont, Val::Text(t)) => s.ui_font = t.into(),
         (Key::MonoFont, Val::Text(t)) => s.mono_font = t.into(),
         (Key::Accent, Val::Text(t)) => s.accent = t.into(),
+        (Key::Ansi, Val::Text(t)) => s.ansi = t.into(),
         _ => {}
     }
 }
@@ -470,6 +480,17 @@ fn parse_text(k: Key, text: &str, fonts: &[String], mono: &[String]) -> Result<S
     let t = text.trim();
     if t.is_empty() {
         return Ok(String::new());
+    }
+    if k == Key::Ansi {
+        return match crate::theme::parse_ansi(t) {
+            Some(_) => Ok(t
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()),
+            None => Err("Needs 16 colors like #3b82f6, separated by spaces (empty: the theme's)".into()),
+        };
     }
     if k == Key::Accent {
         return match crate::theme::parse_accent(t) {
@@ -886,7 +907,7 @@ impl Form {
     fn commit(&mut self, s: &Settings, projects: &[Project]) -> Option<Apply> {
         let edit = self.edit.take()?;
         match self.field.clone() {
-            Field::Item(k) if matches!(k, Key::UiFont | Key::MonoFont | Key::Accent) => {
+            Field::Item(k) if matches!(k, Key::UiFont | Key::MonoFont | Key::Accent | Key::Ansi) => {
                 match parse_text(k, &edit.text, &self.fonts, &self.mono) {
                     Ok(t) if Val::Text(t.clone().into()) != get(s, k) => Some(Apply::Settings(k, Val::Text(t.into()))),
                     Ok(_) => None,
@@ -1709,6 +1730,26 @@ impl SettingsView {
                         .border_color(t.border.strong)
                         .bg(t.accent)
                 });
+                // The 16 colors in use, normal over bright.
+                let palette = (item.key == Key::Ansi).then(|| {
+                    let own = val == Val::Text("".into());
+                    div()
+                        .id("ansi-swatches")
+                        .tooltip(tip(if own { "The theme's ANSI colors" } else { "Your ANSI colors" }))
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .children(
+                            t.terminal
+                                .ansi
+                                .chunks(8)
+                                .map(|row| div().flex().children(row.iter().map(|c| div().size(z(7.)).bg(*c)))),
+                        )
+                        .rounded(z(radius::SM))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(t.border.strong)
+                });
                 let list = focused.then(|| self.font_list(item.key, &val, view, ws)).flatten();
                 div()
                     .id(item.label)
@@ -1716,8 +1757,15 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap(z(space::SM))
-                    .w(z(if hint.is_empty() { 110. } else { 220. }))
+                    .w(z(if item.key == Key::Ansi {
+                        320.
+                    } else if hint.is_empty() {
+                        110.
+                    } else {
+                        220.
+                    }))
                     .children(swatch)
+                    .children(palette)
                     .cursor_text()
                     .child(div().flex_1().min_w_0().child(shown))
                     .on_click(focus_click(view.clone(), ws.clone(), field.clone()))
@@ -2366,6 +2414,9 @@ mod tests {
         assert_eq!(parse_text(Key::UiFont, "Segoe UI", &fonts, &mono), Ok("Segoe UI".into()));
         assert_eq!(parse_text(Key::Accent, "#FF8800", &fonts, &mono), Ok("#ff8800".into()));
         assert!(parse_text(Key::Accent, "orange", &fonts, &mono).is_err());
+        let ansi = parse_text(Key::Ansi, &format!("#FFF,{}", " #000".repeat(15)), &fonts, &mono);
+        assert_eq!(ansi, Ok(format!("#fff{}", " #000".repeat(15))), "commas or spaces, one space kept");
+        assert!(parse_text(Key::Ansi, "#000 #fff", &fonts, &mono).is_err(), "not 16");
         // The font list: default first, code font only monospaced, narrowed once typed.
         let mut form = Form { fonts: fonts.to_vec(), mono, ..Form::default() };
         let _ = form.focus_field(Field::Item(Key::MonoFont), &Settings::default(), &[]);

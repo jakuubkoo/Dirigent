@@ -170,6 +170,9 @@ pub struct Settings {
     pub cursor_blink: bool,
     /// `terminal.line_height`: line height as a multiple of the font size, for the terminal, editor and diffs.
     pub line_height: f32,
+    /// `terminal.ansi`: the 16 ANSI colors (black, red, green, yellow, blue, magenta, cyan, white, then the bright
+    /// ones) as `#rrggbb` separated by spaces, replacing the theme's; empty = the theme's.
+    pub ansi: String,
     pub notifications: Notifications,
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
@@ -255,6 +258,7 @@ impl Default for Settings {
             cursor: Cursor::Block,
             cursor_blink: false,
             line_height: 1.2,
+            ansi: String::new(),
             notifications: Notifications::default(),
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
@@ -285,7 +289,10 @@ const KEYS: &[(&str, &[&str])] = &[
         "general",
         &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates", "limits_remaining"],
     ),
-    ("terminal", &["font_size", "scrollback", "shell", "ctrl_t_new_terminal", "cursor", "cursor_blink", "line_height"]),
+    (
+        "terminal",
+        &["font_size", "scrollback", "shell", "ctrl_t_new_terminal", "cursor", "cursor_blink", "line_height", "ansi"],
+    ),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
@@ -330,6 +337,7 @@ impl Settings {
                     "cursor": s.cursor,
                     "cursor_blink": s.cursor_blink,
                     "line_height": s.line_height,
+                    "ansi": s.ansi,
                 },
                 "notifications": {
                     "needs_you": s.notifications.needs_you,
@@ -448,6 +456,13 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         line_height: g.get("terminal", "line_height", d.line_height, "a number 1–2", |n: &f32| {
             (LINE_HEIGHT.0..=LINE_HEIGHT.1).contains(n)
         }),
+        ansi: g.get(
+            "terminal",
+            "ansi",
+            d.ansi.clone(),
+            "16 colors as #rrggbb separated by spaces, or \"\"",
+            |a: &String| crate::theme::parse_ansi(a).is_some(),
+        ),
         notifications: Notifications {
             needs_you: g.get("notifications", "needs_you", d.notifications.needs_you, "true or false", |_| true),
             done: g.get("notifications", "done", d.notifications.done, "true or false", |_| true),
@@ -815,6 +830,7 @@ mod tests {
             cursor: Cursor::Underline,
             cursor_blink: true,
             line_height: 1.5,
+            ansi: ["#000000"; 16].join(" "),
             split_style: SplitStyle::Classic,
             diff_engine: DiffEngine::Word,
             comment_style: CommentStyle::Row,

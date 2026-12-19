@@ -160,7 +160,10 @@ fn main() {
     theme::set_modern(s.modern_look);
     theme::set_density(s.density);
     theme::set(theme::with_backdrop(
-        theme::with_accent(theme::resolve(theme::theme_id(&s.theme, s.modern_look), &loaded.themes).0, &s.accent),
+        theme::with_ansi(
+            theme::with_accent(theme::resolve(theme::theme_id(&s.theme, s.modern_look), &loaded.themes).0, &s.accent),
+            &s.ansi,
+        ),
         backdrop != gpui::WindowBackgroundAppearance::Opaque,
     ));
     theme::set_fonts(&s.ui_font, &s.mono_font);
