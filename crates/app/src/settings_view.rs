@@ -56,6 +56,7 @@ enum Key {
     Trust,
     NameWithClaude,
     CheckUpdates,
+    LimitsRemaining,
     Zoom,
     Plus,
     FontSize,
@@ -122,6 +123,13 @@ const ITEMS: &[Item] = &[
         label: "Check for updates",
         desc: "At start and once a day, ask github.com for the newest release; nothing else is sent. A newer version shows in the status bar: with the Windows installer a click installs it, otherwise it opens the release.",
         ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::LimitsRemaining,
+        cat: Cat::General,
+        label: "Claude limits show",
+        desc: "The status bar's 5h and Week meters: how much of each window is used, or how much is left.",
+        ctl: Ctl::Choice(&["Used", "Remaining"]),
     },
     Item {
         key: Key::Plus,
@@ -339,6 +347,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::Trust => Val::Bool(s.trust_auto_accept),
         Key::NameWithClaude => Val::Bool(s.name_with_claude),
         Key::CheckUpdates => Val::Bool(s.check_updates),
+        Key::LimitsRemaining => Val::Choice(s.limits_remaining as usize),
         Key::Plus => Val::Choice(match s.plus_opens {
             PlusOpens::Dialog => 0,
             PlusOpens::Project => 1,
@@ -378,6 +387,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::Trust, Val::Bool(b)) => s.trust_auto_accept = b,
         (Key::NameWithClaude, Val::Bool(b)) => s.name_with_claude = b,
         (Key::CheckUpdates, Val::Bool(b)) => s.check_updates = b,
+        (Key::LimitsRemaining, Val::Choice(i)) => s.limits_remaining = i == 1,
         (Key::Plus, Val::Choice(i)) => {
             s.plus_opens = [PlusOpens::Dialog, PlusOpens::Project, PlusOpens::Shell, PlusOpens::Claude][i.min(3)]
         }

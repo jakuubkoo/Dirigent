@@ -149,6 +149,9 @@ pub enum Kind {
         /// The session `session_name` belongs to (a status can arrive before SessionStart or after `/clear`).
         #[serde(default)]
         session_id: Option<String>,
+        /// Claude Code's own estimate of what this session cost at API prices (`cost.total_cost_usd`).
+        #[serde(default)]
+        cost_usd: Option<f64>,
     },
 }
 
@@ -226,6 +229,7 @@ pub fn parse(mode: &str, json: &str) -> Option<Kind> {
                 seven_day: limit(&v["rate_limits"]["seven_day"]),
                 session_name: s(&v["session_name"]).filter(|n| !n.trim().is_empty()),
                 session_id: s(&v["session_id"]),
+                cost_usd: v["cost"]["total_cost_usd"].as_f64(),
             })
         }
         _ => None,
@@ -583,6 +587,7 @@ mod tests {
                 seven_day: None,
                 session_name: None,
                 session_id: Some("00000000-0000-4000-8000-000000000003".into()),
+                cost_usd: Some(0.),
             }
         );
         let after = parse("status", &fixture("status_after_response")).unwrap();
@@ -595,6 +600,7 @@ mod tests {
                 seven_day: Some(Limit { used_pct: 23., resets_at: 1793941200 }),
                 session_name: Some("Ok".into()),
                 session_id: Some("00000000-0000-4000-8000-000000000003".into()),
+                cost_usd: Some(0.00604739),
             }
         );
     }

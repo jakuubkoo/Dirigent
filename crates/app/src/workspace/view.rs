@@ -198,6 +198,10 @@ impl Render for Workspace {
                     .map(|m| ui::fade_in(div().absolute().size_full().child(m), "menu-in", ui::motion::FAST)),
             )
             .children(
+                self.usage_view(cx)
+                    .map(|m| ui::fade_in(div().absolute().size_full().child(m), "usage-in", ui::motion::FAST)),
+            )
+            .children(
                 self.cc_view(window, cx)
                     .map(|m| ui::fade_in(div().absolute().size_full().child(m), "cc-in", ui::motion::FAST)),
             )
@@ -1392,22 +1396,39 @@ impl Workspace {
             let b = h.board.lock().unwrap();
             (b.five_hour, b.seven_day)
         });
+        let left = self.settings.limits_remaining;
         let limit = |label: &'static str, l: Option<hook::Limit>| {
             l.map(|l| {
-                let (pct, detail) = if l.resets_at > now {
-                    (l.used_pct, format!("{:.0}% · {}", l.used_pct, fmt_remaining(l.resets_at - now)))
+                let pct = limit_pct(l, now);
+                let detail = if l.resets_at > now {
+                    format!("{} · {}", pct_text(pct, left), fmt_remaining(l.resets_at - now))
                 } else {
-                    (0., "reset".to_string())
+                    "reset".to_string()
                 };
                 div()
                     .flex()
                     .items_center()
                     .gap(z(space::SM))
                     .child(div().text_color(t.text.dim).child(label))
-                    .child(ui::meter(pct, 56.))
+                    .child(ui::meter(pct, left, 56.))
                     .child(div().text_color(t.text.muted).child(detail))
             })
         };
+        let limits = (five.is_some() || seven.is_some()).then(|| {
+            div()
+                .id("limits")
+                .flex()
+                .items_center()
+                .gap(z(space::XL))
+                .cursor_pointer()
+                .children(limit("5h", five))
+                .children(limit("Week", seven))
+                .tooltip(tip("Claude usage by window and session"))
+                .on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                    w.usage_open = !w.usage_open;
+                    cx.notify();
+                }))
+        });
         let needs = self.needs_you_count();
         let branch = match self.tabs.get(self.active).map(|t| &t.repo) {
             Some(TabRepo::Repo(root)) => self.repos.status(root).map(|s| (s.branch.clone(), s.ab)),
@@ -1424,8 +1445,7 @@ impl Workspace {
             .bg(t.bg.panel)
             .when(!theme::modern(), |d| d.border_t_1().border_color(t.border.strong))
             .text_size(z(text_size::XS))
-            .children(limit("5h", five))
-            .children(limit("Week", seven))
+            .children(limits)
             .child(div().flex_1())
             .children(self.plugin_bar.iter().enumerate().filter_map(|(i, b)| {
                 let (text, color, why) = match b.text.as_ref()? {
@@ -1810,6 +1830,137 @@ fn defaults_field(input: gpui::AnyElement, n: u8, cx: &mut Context<Workspace>) -
 /// Collapsed-state key of a group (`""` for "Other").
 pub(super) fn group_id(key: &Option<PathBuf>) -> PathBuf {
     key.clone().unwrap_or_default()
+}
+
+/// A window's used percent; a window past its reset time counts as empty until Claude reports it again.
+fn limit_pct(l: hook::Limit, now: i64) -> f32 {
+    if l.resets_at > now { l.used_pct } else { 0. }
+}
+
+/// "62% used" or "38% left".
+fn pct_text(used: f32, left: bool) -> String {
+    if left { format!("{:.0}% left", 100. - used) } else { format!("{:.0}% used", used) }
+}
+
+impl Workspace {
+    /// The popover over the status bar's limits: each window with its reset, then every session Claude reported on
+    /// (model, context, cost by Claude Code's own count). Click outside or Esc closes it; a session row opens it.
+    pub(super) fn usage_view(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.usage_open {
+            return None;
+        }
+        let t = theme::get();
+        let now = now_secs();
+        let left = self.settings.limits_remaining;
+        let board = self.agents.as_ref()?.board.lock().unwrap();
+        let window = |label: &'static str, l: Option<hook::Limit>| {
+            l.map(|l| {
+                let pct = limit_pct(l, now);
+                let reset = if l.resets_at > now {
+                    format!("Resets in {}", fmt_remaining(l.resets_at - now))
+                } else {
+                    "Reset; the new numbers come with Claude's next reply".to_string()
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(z(space::XS))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(z(space::SM))
+                            .child(div().flex_1().text_color(t.text.primary).child(label))
+                            .child(div().text_color(t.text.muted).child(pct_text(pct, left))),
+                    )
+                    .child(ui::meter(pct, left, 268.))
+                    .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(reset))
+            })
+        };
+        let sessions: Vec<_> = (0..self.tabs.len())
+            .filter_map(|i| {
+                let a = board.get(self.tabs[i].id as u32);
+                (a.model.is_some() || a.cost_usd.is_some()).then_some((i, a))
+            })
+            .collect();
+        let rows = sessions.into_iter().map(|(i, a)| {
+            let facts: Vec<String> = [
+                a.model.clone(),
+                a.context_pct.map(|p| format!("{p}% context")),
+                a.cost_usd.map(|c| format!("≈ ${c:.2}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            div()
+                .id(("usage-session", i))
+                .flex()
+                .items_center()
+                .gap(z(space::MD))
+                .mx(z(-space::SM))
+                .px(z(space::SM))
+                .h(z(26.))
+                .rounded(z(radius::SM))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg.hover))
+                .child(div().flex_1().min_w_0().truncate().text_color(t.text.primary).child(self.tab_title(i)))
+                .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child(facts.join(" · ")))
+                .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                    w.usage_open = false;
+                    w.activate(i, window, cx);
+                }))
+        });
+        let rows: Vec<_> = rows.collect();
+        let has_rows = !rows.is_empty();
+        let heading = |text: &'static str| {
+            div().text_size(z(text_size::XS)).font_weight(FontWeight::MEDIUM).text_color(t.text.dim).child(text)
+        };
+        let card = div()
+            .id("usage-card")
+            .occlude()
+            .absolute()
+            .left(z(space::SM))
+            .bottom(z(height::STATUS_BAR + space::XS))
+            .w(z(300.))
+            .flex()
+            .flex_col()
+            .gap(z(space::LG))
+            .p(z(space::LG))
+            .rounded(z(radius::LG))
+            .bg(t.bg.elevated)
+            .border_1()
+            .border_color(t.border.strong)
+            .shadow_lg()
+            .text_size(z(text_size::SM))
+            .child(heading("Claude plan"))
+            .children(window("5-hour window", board.five_hour))
+            .children(window("Weekly window", board.seven_day))
+            .when(has_rows, |d| {
+                d.child(div().h(z(1.)).bg(t.border.subtle))
+                    .child(heading("Sessions"))
+                    .child(div().flex().flex_col().children(rows))
+                    .child(
+                        div()
+                            .text_size(z(text_size::XS))
+                            .text_color(t.text.faint)
+                            .child("Costs are Claude Code's estimate at API prices; a plan doesn't bill per token."),
+                    )
+            });
+        let close = |w: &mut Self, _: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+            w.usage_open = false;
+            cx.notify();
+        };
+        Some(
+            div()
+                .absolute()
+                .size_full()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
+                .child(card)
+                .into_any_element(),
+        )
+    }
 }
 
 #[cfg(test)]

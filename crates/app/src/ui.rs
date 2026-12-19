@@ -628,8 +628,10 @@ pub fn fmt_ago(secs: i64) -> String {
 }
 
 /// A thin horizontal meter (limits).
-pub fn meter(pct: f32, width: f32) -> impl IntoElement {
+/// A thin usage bar colored by `pct` used; `left` fills it with what remains instead.
+pub fn meter(pct: f32, left: bool, width: f32) -> impl IntoElement {
     let m = &theme::get().meter;
+    let fill = if left { 100. - pct } else { pct };
     let color = if pct >= 90. {
         m.crit
     } else if pct >= 70. {
@@ -643,7 +645,7 @@ pub fn meter(pct: f32, width: f32) -> impl IntoElement {
         .h(z(4.))
         .rounded_full()
         .bg(m.track)
-        .child(div().h_full().rounded_full().bg(color).w(gpui::relative(pct.clamp(0., 100.) / 100.)))
+        .child(div().h_full().rounded_full().bg(color).w(gpui::relative(fill.clamp(0., 100.) / 100.)))
 }
 
 /// "+12 −3" (git colors), "bin" for binary/too-big files.
