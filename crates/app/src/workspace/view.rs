@@ -20,6 +20,12 @@ impl Render for Workspace {
         self.flush_pending_open(window, cx);
         self.spinner_drawn.set(false);
         self.refresh_metrics(window, cx);
+        let backdrop = crate::blur::appearance(self.settings.backdrop, self.auto_blur);
+        if backdrop != self.backdrop {
+            self.backdrop = backdrop;
+            window.set_background_appearance(backdrop);
+        }
+        let translucent = self.translucent();
         self.schedule_resize(window, cx);
         self.arm_minute_timer(cx);
         let t = theme::get();
@@ -85,7 +91,7 @@ impl Render for Workspace {
             .text_size(z(text_size::MD))
             .text_color(t.text.primary)
             // With blur the window is transparent where nothing paints: every region paints its own background.
-            .when(!self.translucent, |d| d.bg(t.bg.base))
+            .when(!translucent, |d| d.bg(t.bg.base))
             .when(chrome.border > z(0.), |d| d.border(chrome.border).border_color(t.border.strong))
             // Capture phase: an open modal gets every key first, wherever focus ended up (a click can focus the diff).
             .capture_key_down(cx.listener(Self::modal_key))
@@ -512,9 +518,14 @@ impl Workspace {
         }
     }
 
+    /// Something shows behind the window (blur or Mica): the panels paint translucent, the rest stays opaque.
+    fn translucent(&self) -> bool {
+        self.backdrop != gpui::WindowBackgroundAppearance::Opaque
+    }
+
     fn panel_bg(&self) -> gpui::Rgba {
         let t = theme::get();
-        if self.translucent { t.bg.panel_translucent } else { t.bg.panel }
+        if self.translucent() { t.bg.panel_translucent } else { t.bg.panel }
     }
 
     /// App mark, name, new session and settings: always at the left of the title bar, wherever the panels live.

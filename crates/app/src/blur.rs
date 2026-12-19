@@ -14,6 +14,19 @@ pub fn decide(env: Option<&str>, globals: impl FnOnce() -> Vec<String>) -> bool 
     }
 }
 
+/// The window background `b` asks for; `auto_blur`: what `decide` said (Automatic follows it).
+pub fn appearance(b: crate::settings::Backdrop, auto_blur: bool) -> gpui::WindowBackgroundAppearance {
+    use crate::settings::Backdrop;
+    use gpui::WindowBackgroundAppearance as A;
+    match b {
+        Backdrop::Auto if auto_blur => A::Blurred,
+        Backdrop::Auto | Backdrop::Opaque => A::Opaque,
+        Backdrop::Blur => A::Blurred,
+        Backdrop::Mica if cfg!(windows) => A::MicaBackdrop,
+        Backdrop::Mica => A::Blurred,
+    }
+}
+
 /// No Wayland: opaque unless `DIRIGENT_BLUR=force`.
 #[cfg(not(target_os = "linux"))]
 pub fn wayland_globals() -> Vec<String> {

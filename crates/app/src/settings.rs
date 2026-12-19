@@ -30,6 +30,18 @@ pub enum SplitStyle {
     Clean,
 }
 
+/// `appearance.backdrop`: what shows behind the window's panels. Auto = blur where a Wayland compositor offers it,
+/// else opaque; Mica is Windows 11's material (blur elsewhere).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Backdrop {
+    #[default]
+    Auto,
+    Opaque,
+    Blur,
+    Mica,
+}
+
 /// How a review comment shows in the diff: Card = a box under its line (title, actions, text); Row = one compact
 /// row under its line.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,6 +174,7 @@ pub struct Settings {
     /// `appearance.modern_look`: the floating main card, pill tabs and quieter chrome; off = the flat, ruled layout
     /// and, with the default theme, its earlier palette.
     pub modern_look: bool,
+    pub backdrop: Backdrop,
     /// Sections and keys this build doesn't know (an older or newer build's): written back as they are.
     pub extra: serde_json::Map<String, Value>,
 }
@@ -228,6 +241,7 @@ impl Default for Settings {
             mono_font: String::new(),
             accent: String::new(),
             modern_look: true,
+            backdrop: Backdrop::Auto,
             extra: serde_json::Map::new(),
         }
     }
@@ -245,7 +259,7 @@ const KEYS: &[(&str, &[&str])] = &[
     ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "left_width", "right_width"]),
     ("git", &["fetch_minutes", "hosts"]),
-    ("appearance", &["theme", "custom_title_bar", "ui_font", "mono_font", "accent", "modern_look"]),
+    ("appearance", &["theme", "custom_title_bar", "ui_font", "mono_font", "accent", "modern_look", "backdrop"]),
 ];
 
 impl Settings {
@@ -296,6 +310,7 @@ impl Settings {
                     "mono_font": s.mono_font,
                     "accent": s.accent,
                     "modern_look": s.modern_look,
+                    "backdrop": s.backdrop,
                 },
             })
         };
@@ -419,6 +434,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             crate::theme::parse_accent(a).is_some()
         }),
         modern_look: g.get("appearance", "modern_look", d.modern_look, "true or false", |_| true),
+        backdrop: g.get("appearance", "backdrop", d.backdrop, "\"auto\", \"opaque\", \"blur\" or \"mica\"", |_| true),
         extra: serde_json::Map::new(),
         fetch_minutes: g.get(
             "git",
@@ -764,6 +780,7 @@ mod tests {
             mono_font: "Cascadia Code".into(),
             accent: "#ff8800".into(),
             modern_look: false,
+            backdrop: Backdrop::Mica,
             extra: serde_json::Map::new(),
         };
         let p = parse(&s.to_json(), &Settings::default());
