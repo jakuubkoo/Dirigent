@@ -27,6 +27,32 @@ pub fn appearance(b: crate::settings::Backdrop, auto_blur: bool) -> gpui::Window
     }
 }
 
+/// Switches a live window to `a`. On Windows gpui leaves the previous effect on (blur under Mica, Mica under
+/// everything else): Opaque clears the blur, and Mica is turned off with DWM itself first.
+pub fn apply(window: &gpui::Window, a: gpui::WindowBackgroundAppearance) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
+        if let Ok(h) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(w) = h.as_raw()
+        {
+            let none = DWMSBT_NONE;
+            // SAFETY: our own live window's handle and a u32 the size says; older Windows just returns an error.
+            unsafe {
+                DwmSetWindowAttribute(
+                    w.hwnd.get() as _,
+                    DWMWA_SYSTEMBACKDROP_TYPE as _,
+                    std::ptr::from_ref(&none).cast(),
+                    size_of_val(&none) as u32,
+                )
+            };
+        }
+        window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+    }
+    window.set_background_appearance(a);
+}
+
 /// No Wayland: opaque unless `DIRIGENT_BLUR=force`.
 #[cfg(not(target_os = "linux"))]
 pub fn wayland_globals() -> Vec<String> {
