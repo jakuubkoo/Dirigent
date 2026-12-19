@@ -272,6 +272,8 @@ enum Then {
     /// Close / restart the tab with this id (claude runs in it).
     Close(usize),
     Restart(usize),
+    /// Close the session's own shell of the tab with this id (claude runs in it); an extra one takes its place.
+    CloseShell(usize),
     /// History: resume this session in a new tab (it may run elsewhere).
     Resume {
         dir: PathBuf,
@@ -490,6 +492,8 @@ impl Render for DragGhost {
 }
 
 pub struct Workspace {
+    /// The window this workspace fills (for work that needs it after an await: a shell exiting).
+    pub(crate) window: gpui::AnyWindowHandle,
     tabs: Vec<Tab>,
     active: usize,
     next_id: usize,
@@ -686,6 +690,7 @@ impl Workspace {
             .ok();
         let (notifier, clicks) = notify::start(agent::runtime_dir().join("icon.svg"), cx);
         let mut this = Self {
+            window: window.window_handle(),
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -2689,6 +2694,72 @@ impl Workspace {
         self.remove_pane(Pane::Term(view_id), cx);
         if matches!(&self.overlay, Some(Overlay::Terminal(v, _)) if v.entity_id() == view_id) {
             self.close_overlay(window, cx);
+        }
+        self.mark_dirty(cx);
+        cx.notify();
+    }
+
+    /// A shell exited (Ctrl+D, `exit`). An extra one: its tab closes. The session's own, with extra ones open: the
+    /// first of them takes its place. The session's own, alone: it stays, offering a restart (Enter).
+    pub(crate) fn shell_exited(&mut self, view_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|t| t.terms.iter().any(|v| v.entity_id() == view_id)) {
+            return self.close_term(view_id, window, cx);
+        }
+        if let Some(i) = self.tab_of_view(view_id)
+            && !self.tabs[i].terms.is_empty()
+        {
+            self.close_own_shell(i, window, cx);
+        }
+    }
+
+    /// The session tab's x in the terminal tab row (shown with extra terminals open): asks first when claude runs
+    /// in the session's own shell.
+    pub(super) fn ask_close_own_shell(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() || self.tabs[i].terms.is_empty() {
+            return;
+        }
+        if !self.agent_running(i, cx) {
+            return self.close_own_shell(i, window, cx);
+        }
+        let (id, name) = (self.tabs[i].id, self.tab_title(i));
+        self.menu = None;
+        self.modal = Some(Modal::Confirm {
+            title: "Close terminal?".to_string(),
+            body: format!("claude is running in {name}; it will be stopped."),
+            files: Vec::new(),
+            ok: "Close terminal",
+            danger: true,
+            then: Then::CloseShell(id),
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Ends the session's own shell (killed off-thread, on drop); the first extra one becomes the session's
+    /// terminal (the session itself stays: its name, its directory, its Claude session to resume after a restart).
+    pub(super) fn close_own_shell(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() || self.tabs[i].terms.is_empty() {
+            return;
+        }
+        let next = self.tabs[i].terms.remove(0);
+        // It is the session's pane now, no longer one of its own; shown over the terminal: the terminal it is.
+        self.remove_pane(Pane::Term(next.entity_id()), cx);
+        if matches!(&self.overlay, Some(Overlay::Terminal(v, _)) if *v == next) {
+            self.drop_overlay();
+        }
+        if let Some(hub) = &self.agents {
+            hub.board.lock().unwrap().reset_live(self.tabs[i].id as u32);
+        }
+        next.update(cx, |v, cx| v.set_banner(None, cx));
+        let before = self.screen_terminals();
+        if let Some(old) = self.tabs[i].view.replace(next) {
+            old.read(cx).session.set_visible(false);
+        }
+        if i == self.active {
+            self.active = usize::MAX; // its old terminal is gone; nothing to hide
+            self.activate(i, window, cx);
+        } else {
+            self.sync_screen(before, cx);
         }
         self.mark_dirty(cx);
         cx.notify();

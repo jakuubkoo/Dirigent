@@ -1108,6 +1108,27 @@ impl Workspace {
                 tab_pill(d.px(z(space::MD)).ml(z(space::XS)), on_terminal).when(!on_terminal, |d| {
                     d.on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_overlay(window, cx)))
                 })
+            })
+            // With extra terminals open the session's own is one terminal tab among them: it closes too (the
+            // first extra one takes its place; the session stays).
+            .when(!tab.terms.is_empty(), |d| {
+                let i = self.active;
+                d.group("session-tab").pr(z(space::SM)).child(
+                    div()
+                        .id("session-tab-close")
+                        .flex_none()
+                        .p(z(space::XXS))
+                        .rounded(z(radius::SM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg.selected))
+                        .when(!on_terminal, |d| d.invisible().group_hover("session-tab", |s| s.visible()))
+                        .tooltip(tip("Close this terminal (ends the shell; the next one takes its place)"))
+                        .child(ui::icon(icon::CLOSE, 11., t.text.muted))
+                        .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            w.ask_close_own_shell(i, window, cx);
+                        })),
+                )
             });
         let mut files = self.term_tab_list(shown, cx);
         files.extend(self.file_tab_list(shown, cx));
@@ -1190,7 +1211,8 @@ impl Workspace {
             }))
     }
 
-    /// The active session's extra shells (Ctrl+T) for the header row, "Terminal 2" on: the session's own is 1.
+    /// The active session's extra shells (Ctrl+T) for the header row, each named after the program in front in it
+    /// (`bash`, `vim`, ...; "Terminal 2" on where that can't be read: the session's own is 1).
     fn term_tab_list(&self, shown: Option<gpui::EntityId>, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
         let t = theme::get();
         let Some(tab) = self.tabs.get(self.active) else { return Vec::new() };
@@ -1201,6 +1223,11 @@ impl Workspace {
                 let id = v.entity_id();
                 let active = Some(id) == shown;
                 let view = v.clone();
+                let label: SharedString = match &v.read(cx).proc_name {
+                    Some(p) => p.clone().into(),
+                    None => format!("Terminal {}", n + 2).into(),
+                };
+                let ghost = label.clone();
                 div()
                     .id(gpui::ElementId::NamedInteger("term-tab".into(), id.as_u64()))
                     .group("term-tab")
@@ -1212,7 +1239,7 @@ impl Workspace {
                     .pr(z(space::SM))
                     .map(|d| tab_pill(d, active))
                     .child(ui::icon(icon::TERMINAL, 13., t.text.dim))
-                    .child(format!("Terminal {}", n + 2))
+                    .child(div().max_w(z(200.)).truncate().child(label))
                     .child(
                         div()
                             .id(gpui::ElementId::NamedInteger("term-tab-close".into(), id.as_u64()))
@@ -1231,9 +1258,7 @@ impl Workspace {
                     )
                     .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.show_term(view.clone(), window, cx)))
                     // Dragged onto the terminal: into a split.
-                    .on_drag(TermDrag(id), move |_, _, _, cx| {
-                        cx.new(|_| RowGhost(format!("Terminal {}", n + 2).into()))
-                    })
+                    .on_drag(TermDrag(id), move |_, _, _, cx| cx.new(|_| RowGhost(ghost.clone())))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |w, _: &MouseDownEvent, window, cx| {

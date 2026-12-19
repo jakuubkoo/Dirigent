@@ -741,6 +741,11 @@ impl Workspace {
                     self.restart_tab(i, window, cx);
                 }
             }
+            Then::CloseShell(id) => {
+                if let Some(i) = self.tab_idx(id) {
+                    self.close_own_shell(i, window, cx);
+                }
+            }
             Then::Resume { dir, id, project } => self.resume_new(dir, id, project, window, cx),
             Then::Review(root, scope) => self.start_review(root, scope, window, cx),
             Then::Update(v) => self.install_update(v, cx),
