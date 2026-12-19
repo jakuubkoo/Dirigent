@@ -240,9 +240,12 @@ impl DbPanel {
         let connecting = matches!(self.conn, Conn::Connecting);
         let local = db::is_local(self.fields[0].text.trim());
         let source = match (&self.project, self.from_env) {
-            (_, true) => "From the project's .env: check the host and port reach the server from here.",
-            (Some(_), false) => "No MySQL / MariaDB in the project's .env: enter the server.",
-            (None, false) => "Enter a MySQL / MariaDB server.",
+            (_, true) => Some((
+                ".env",
+                "Filled in from the project's .env. A Compose service name (like db) only resolves inside Docker: \
+                 use 127.0.0.1 and the published port.",
+            )),
+            _ => None,
         };
         let field = |i: usize, cx: &mut Context<Self>| {
             let edit = &self.fields[i];
@@ -258,7 +261,7 @@ impl DbPanel {
                 .id(("db-field", i))
                 .flex()
                 .flex_col()
-                .gap(z(space::XXS))
+                .gap(z(space::XS))
                 .on_click(cx.listener(move |p, _: &ClickEvent, window, cx| {
                     p.field = i;
                     window.focus(&p.focus, cx);
@@ -267,12 +270,51 @@ impl DbPanel {
                 .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(FIELDS[i]))
                 .child(ui::text_input(shown, focused && self.field == i, ""))
         };
+        // A tinted card: the remote-host warning, a connection error.
+        let notice = |glyph: &'static str, color: gpui::Rgba, text: String| {
+            div()
+                .flex()
+                .items_start()
+                .gap(z(space::SM))
+                .p(z(space::SM))
+                .rounded(z(radius::MD))
+                .bg(gpui::Rgba { a: 0.1, ..color })
+                .border_1()
+                .border_color(gpui::Rgba { a: 0.3, ..color })
+                .text_size(z(text_size::XS))
+                .text_color(t.text.primary)
+                .child(div().flex_none().pt(z(1.)).child(ui::icon(glyph, 13., color)))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(z(space::SM))
+            .child(ui::icon(icon::DATABASE, 14., t.text.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text.primary)
+                    .child("MySQL / MariaDB"),
+            )
+            .children(source.map(|(label, hint)| {
+                div()
+                    .id("db-source")
+                    .px(z(space::SM))
+                    .rounded_full()
+                    .bg(t.bg.hover)
+                    .text_size(z(text_size::XS))
+                    .text_color(t.text.muted)
+                    .child(label)
+                    .tooltip(tip(hint))
+            }));
         div()
             .flex()
             .flex_col()
-            .gap(z(space::SM))
+            .gap(z(space::MD))
             .p(z(space::MD))
-            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(source))
+            .child(title)
             .child(
                 div()
                     .flex()
@@ -284,32 +326,34 @@ impl DbPanel {
             .child(field(3, cx))
             .child(field(4, cx))
             .when(!local, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(z(space::SM))
-                        .text_size(z(text_size::XS))
-                        .text_color(t.state.needs_you)
-                        .child(ui::icon(icon::WARNING, 13., t.state.needs_you))
-                        .child(div().flex_1().min_w_0().child(
-                            "Not on this computer: without TLS (not supported yet) the table data crosses the network \
-                             unencrypted. The password itself is not sent in the clear.",
-                        )),
-                )
+                d.child(notice(
+                    icon::WARNING,
+                    t.state.needs_you,
+                    "This server isn't on this computer. Without TLS (not supported yet) table data travels \
+                     unencrypted."
+                        .into(),
+                ))
             })
-            .children(self.error.clone().map(|e| div().text_size(z(text_size::XS)).text_color(t.state.error).child(e)))
-            .child(
-                div().flex().items_center().gap(z(space::SM)).child(
-                    ui::button("db-connect", if connecting { "Connecting…" } else { "Connect" }, true, !connecting)
-                        .when(!connecting, |b| b.on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.connect(cx)))),
-                ),
-            )
+            .children(self.error.clone().map(|e| notice(icon::WARNING, t.state.error, e)))
             .child(
                 div()
-                    .text_size(z(text_size::XS))
-                    .text_color(t.text.faint)
-                    .child("Read-only: the session refuses writes. No TLS yet; the password stays in memory."),
+                    .flex()
+                    .items_center()
+                    .gap(z(space::MD))
+                    .child(
+                        ui::button("db-connect", if connecting { "Connecting…" } else { "Connect" }, true, !connecting)
+                            .when(!connecting, |b| b.on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.connect(cx)))),
+                    )
+                    .child(
+                        div()
+                            .id("db-readonly")
+                            .text_size(z(text_size::XS))
+                            .text_color(t.text.dim)
+                            .child("Read-only")
+                            .tooltip(tip(
+                                "The server refuses writes on this connection. The password stays in memory.",
+                            )),
+                    ),
             )
     }
 
