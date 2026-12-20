@@ -51,6 +51,9 @@ pub struct DbPanel {
     /// Typed into since the last prefill: a project switch keeps the form.
     edited: bool,
     fields: [LineEdit; 5],
+    tls: db::Tls,
+    /// Picked by hand: a host edit no longer picks it.
+    tls_set: bool,
     field: usize,
     conn: Conn,
     error: Option<String>,
@@ -68,6 +71,8 @@ impl DbPanel {
             from_env: false,
             edited: false,
             fields: Default::default(),
+            tls: db::Tls::Off,
+            tls_set: false,
             field: 0,
             conn: Conn::Off,
             error: None,
@@ -110,7 +115,7 @@ impl DbPanel {
                 for (f, v) in p.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db]) {
                     *f = LineEdit::new(v.as_str());
                 }
-                p.error = None;
+                (p.tls, p.tls_set, p.error) = (t.tls, false, None);
                 cx.notify();
             });
         }));
@@ -125,7 +130,13 @@ impl DbPanel {
             user: user.text.clone(),
             pass: pass.text.clone(),
             db: db.text.trim().to_string(),
+            tls: self.tls,
         })
+    }
+
+    fn set_tls(&mut self, tls: db::Tls, cx: &mut Context<Self>) {
+        (self.tls, self.tls_set, self.edited) = (tls, true, true);
+        cx.notify();
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -243,6 +254,9 @@ impl DbPanel {
             _ => match self.fields[self.field].key(ks, cx) {
                 Edit::Changed => {
                     self.edited = true;
+                    if self.field == 0 && !self.tls_set {
+                        self.tls = db::default_tls(self.fields[0].text.trim());
+                    }
                     cx.notify();
                 }
                 Edit::Moved => cx.notify(),
@@ -343,13 +357,12 @@ impl DbPanel {
             .child(field(2, cx))
             .child(field(3, cx))
             .child(field(4, cx))
-            .when(!local, |d| {
+            .child(self.tls_row(cx))
+            .when(!local && self.tls == db::Tls::Off, |d| {
                 d.child(notice(
                     icon::WARNING,
                     t.state.needs_you,
-                    "This server isn't on this computer. Without TLS (not supported yet) table data travels \
-                     unencrypted."
-                        .into(),
+                    "This server isn't on this computer and TLS is off: the table data travels unencrypted.".into(),
                 ))
             })
             .children(self.error.clone().map(|e| notice(icon::WARNING, t.state.error, e)))
@@ -372,6 +385,51 @@ impl DbPanel {
                                 "The server refuses writes on this connection. The password stays in memory.",
                             )),
                     ),
+            )
+    }
+
+    /// Encrypt (TLS) and, with it, Verify certificate: two checkboxes.
+    fn tls_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = theme::get();
+        let on = self.tls != db::Tls::Off;
+        let check = |id: &'static str, label: &'static str, checked: bool, enabled: bool, hint: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .text_size(z(text_size::XS))
+                .text_color(if enabled { t.text.primary } else { t.text.faint })
+                .when(enabled, |d| d.cursor_pointer())
+                .when(!enabled, |d| d.cursor_not_allowed())
+                .tooltip(tip(hint))
+                .child(ui::check_box(checked))
+                .child(label)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(z(space::LG))
+            .child(
+                check("db-tls", "Encrypt (TLS)", on, true, "Off for local and Docker servers; on for anything else")
+                    .on_click(cx.listener(move |p, _: &ClickEvent, _, cx| {
+                        p.set_tls(if on { db::Tls::Off } else { db::Tls::Verified }, cx)
+                    })),
+            )
+            .child(
+                check(
+                    "db-verify",
+                    "Verify certificate",
+                    self.tls == db::Tls::Verified,
+                    on,
+                    "Off for a self-signed certificate or a private CA: still encrypted, but the server isn't checked",
+                )
+                .when(on, |d| {
+                    let verified = self.tls == db::Tls::Verified;
+                    d.on_click(cx.listener(move |p, _: &ClickEvent, _, cx| {
+                        p.set_tls(if verified { db::Tls::Unverified } else { db::Tls::Verified }, cx)
+                    }))
+                }),
             )
     }
 
@@ -469,12 +527,12 @@ impl Render for DbPanel {
             .border_b_1()
             .border_color(t.border.subtle)
             .child(div().size(z(7.)).rounded_full().bg(t.state.done))
-            .when(!db::is_local(&target.host), |d| {
+            .when(!db::is_local(&target.host) && target.tls == db::Tls::Off, |d| {
                 d.child(
                     div()
                         .id("db-unencrypted")
                         .child(ui::icon(icon::WARNING, 13., t.state.needs_you))
-                        .tooltip(tip("Unencrypted: no TLS yet, the table data crosses the network in the clear")),
+                        .tooltip(tip("Unencrypted: TLS is off, the table data crosses the network in the clear")),
                 )
             })
             .child(

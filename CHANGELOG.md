@@ -16,6 +16,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - Database queries (#99): Query (in the Database panel, or on an open table) opens a SQL editor over the terminal;
   Ctrl+Enter runs it on the read-only connection and shows up to 1000 rows. Send to Claude pastes the statement and
   up to 50 result rows (or its error) into the session's Claude prompt.
+- Database TLS (#99): Encrypt (TLS) and Verify certificate in the connection form. On by default for servers that
+  aren't local, off for local and Docker ones; `ssl-mode` in `DATABASE_URL` sets them. Unencrypted remote
+  connections show a warning.
 
 ## [0.7.0] - 2026-12-19
 
