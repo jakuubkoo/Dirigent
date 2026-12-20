@@ -21,6 +21,8 @@ All notable changes to Dirigent are recorded here. The format follows
 - Saved database connections (#99): a connection that the project's `.env` doesn't describe is remembered for the
   project after it connects; its password goes to the Windows Credential Manager (the keyring on Linux), never into
   Dirigent's files. Forget goes back to `.env`.
+- Table structure (#99): an open table switches between Rows, Columns (type, null, default, key, extra, comment) and
+  Indexes (columns in order, unique, type). Send to Claude pastes the one shown.
 
 ## [0.7.0] - 2026-12-19
 
