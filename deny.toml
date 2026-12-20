@@ -21,6 +21,8 @@ allow = [
     "CC0-1.0",
     "BSL-1.0",
     "0BSD",
+    # webpki-roots (the Database panel's TLS root certificates): permissive, attribution only.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 exceptions = [

@@ -1,5 +1,5 @@
 //! The Database panel's data side: where a project's MySQL / MariaDB lives (its `.env`), and a read-only client
-//! for browsing it. The client is blocking: call it off the UI thread. No TLS yet: local and Docker databases.
+//! for browsing it. The client is blocking: call it off the UI thread. TLS through rustls (`Tls`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,6 +16,23 @@ pub struct Target {
     pub pass: String,
     /// The database the project uses (expanded first); empty: none named.
     pub db: String,
+    pub tls: Tls,
+}
+
+/// Encryption of the connection.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub enum Tls {
+    #[default]
+    Off,
+    /// TLS, the server's certificate checked against the public roots (and its name against the host).
+    Verified,
+    /// TLS without checking the certificate (a self-signed one, a private CA): encrypted, not authenticated.
+    Unverified,
+}
+
+/// Local servers: no TLS (Docker's MySQL has only a self-signed certificate); others: verified TLS.
+pub fn default_tls(host: &str) -> Tls {
+    if is_local(host) { Tls::Off } else { Tls::Verified }
 }
 
 impl std::fmt::Debug for Target {
@@ -100,6 +117,7 @@ pub fn from_vars(vars: &HashMap<String, String>) -> Option<Target> {
         return None;
     }
     Some(Target {
+        tls: default_tls(&host),
         host,
         port: get(&["DB_PORT"]).parse().unwrap_or(DEFAULT_PORT),
         user: get(&["DB_USERNAME", "DB_USER"]),
@@ -114,7 +132,8 @@ pub fn parse_url(url: &str) -> Option<Target> {
     if !matches!(scheme, "mysql" | "mariadb") {
         return None;
     }
-    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let rest = rest.split('#').next().unwrap_or("");
     // The password may hold an unencoded `@` or `/`: the host starts after the last `@`.
     let (auth, hostpart) = rest.rsplit_once('@').unwrap_or(("", rest));
     let (user, pass) = auth.split_once(':').unwrap_or((auth, ""));
@@ -123,8 +142,21 @@ pub fn parse_url(url: &str) -> Option<Target> {
         Some((h, p)) if !h.is_empty() => (h, p.parse().ok()?),
         _ => (hostport, DEFAULT_PORT),
     };
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    // `ssl-mode` (MySQL's names), `sslmode` or `ssl_mode`; absent: the host decides.
+    let mode = query.split(['&', '#']).find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        matches!(k.to_ascii_lowercase().as_str(), "ssl-mode" | "sslmode" | "ssl_mode").then(|| v.to_ascii_lowercase())
+    });
+    let tls = match mode.as_deref() {
+        Some("disabled" | "disable" | "false" | "0") => Tls::Off,
+        Some("required" | "require" | "preferred" | "prefer" | "true" | "1") => Tls::Unverified,
+        Some(_) => Tls::Verified,
+        None => default_tls(host),
+    };
     Some(Target {
-        host: if host.is_empty() { "127.0.0.1".into() } else { host.into() },
+        host: host.into(),
+        tls,
         port,
         user: decode(user),
         pass: decode(pass),
@@ -208,7 +240,12 @@ pub fn connect(t: &Target) -> Result<Client, String> {
         .tcp_connect_timeout(Some(Duration::from_secs(5)))
         .read_timeout(Some(Duration::from_secs(30)))
         .write_timeout(Some(Duration::from_secs(30)))
-        .init(vec!["SET NAMES utf8mb4", "SET SESSION TRANSACTION READ ONLY"]);
+        .init(vec!["SET NAMES utf8mb4", "SET SESSION TRANSACTION READ ONLY"])
+        .ssl_opts(match t.tls {
+            Tls::Off => None,
+            Tls::Verified => Some(mysql::SslOpts::default()),
+            Tls::Unverified => Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true)),
+        });
     let mut conn = mysql::Conn::new(opts).map_err(|e| clean(e, &t.pass))?;
     // One of the two exists; the other fails harmlessly.
     let _ = conn.query_drop("SET SESSION max_execution_time = 15000");
@@ -223,6 +260,15 @@ fn clean(e: mysql::Error, pass: &str) -> String {
         mysql::Error::DriverError(e) => e.to_string(),
         mysql::Error::IoError(e) => e.to_string(),
         e => e.to_string(),
+    };
+    // rustls' certificate errors arrive wrapped ("CodecError { IO error: `invalid peer certificate: …` }").
+    let s = match s.split_once("invalid peer certificate: ") {
+        Some((_, why)) => format!(
+            "The server's certificate isn't trusted ({}). For a self-signed one or a private CA, turn off Verify \
+             certificate.",
+            why.trim_end_matches([' ', '}', '`', '\''])
+        ),
+        None => s,
     };
     if pass.is_empty() { s } else { s.replace(pass, "•••") }
 }
@@ -407,10 +453,22 @@ mod tests {
         // An unencoded @ in the password: the host comes after the last one.
         let t = parse_url("mariadb://root:a@b@127.0.0.1/x").unwrap();
         assert_eq!((t.pass.as_str(), t.host.as_str(), t.port), ("a@b", "127.0.0.1", 3306));
+        assert_eq!(t.tls, Tls::Off, "local: no TLS unless asked");
         assert!(parse_url("postgresql://u:p@h/db").is_none());
         assert!(parse_url("mysql://u:p@h:port/db").is_none());
         // The password never shows in Debug (logs).
         assert!(!format!("{t:?}").contains("a@b"));
+    }
+
+    #[test]
+    fn tls_follows_ssl_mode_else_the_host() {
+        let tls = |u: &str| parse_url(u).unwrap().tls;
+        assert_eq!(tls("mysql://u@db.example.com/x"), Tls::Verified);
+        assert_eq!(tls("mysql://u@db.example.com/x?ssl-mode=DISABLED"), Tls::Off);
+        assert_eq!(tls("mysql://u@db.example.com/x?charset=utf8&sslmode=required"), Tls::Unverified);
+        assert_eq!(tls("mysql://u@127.0.0.1/x?ssl-mode=VERIFY_IDENTITY"), Tls::Verified);
+        let v = env("DB_HOST=10.0.0.5\nDB_DATABASE=a");
+        assert_eq!(from_vars(&v).unwrap().tls, Tls::Verified);
     }
 
     #[test]
