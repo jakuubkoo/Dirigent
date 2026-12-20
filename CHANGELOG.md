@@ -23,6 +23,8 @@ All notable changes to Dirigent are recorded here. The format follows
   Dirigent's files. Forget goes back to `.env`.
 - Table structure (#99): an open table switches between Rows, Columns (type, null, default, key, extra, comment) and
   Indexes (columns in order, unique, type). Send to Claude pastes the one shown.
+- Database tree refresh (#99): the refresh button next to Query lists the databases again and reloads the tables of
+  the expanded ones, which stay expanded.
 
 ## [0.7.0] - 2026-12-19
 
