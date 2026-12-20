@@ -32,6 +32,12 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "dwrote" },
 ]
 
+[[licenses.clarify]]
+# mysql's TLS: the ISC-style LICENSE without a license field in Cargo.toml.
+crate = "webpki"
+expression = "ISC"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
 [licenses.private]
 # Our own workspace crates (MIT, not published).
 ignore = true
@@ -48,6 +54,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant: folded into zbus upstream; we and gpui use zbus 5" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: folded into zbus upstream; we and gpui use zbus 5" },
     { id = "RUSTSEC-2026-0543", reason = "chrono: gpui and its scheduler use it; follows gpui" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: mysql's TLS reads PEM files with it; follows mysql" },
 ]
 
 [bans]
