@@ -43,6 +43,9 @@ pub struct Project {
     /// Index into the theme's project palette (group header dot, branch icons); picked when first remembered.
     #[serde(default)]
     pub color: Option<u8>,
+    /// The Database panel's last connection, when `.env` didn't describe it (the password is in the OS keyring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<crate::db::Saved>,
 }
 
 /// Colors in a theme's project palette (`Theme::project`).

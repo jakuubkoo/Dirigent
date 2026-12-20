@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use mysql::prelude::Queryable;
+use serde::{Deserialize, Serialize};
 
 /// Where to connect. The password stays in memory: never in settings, state, the log or error text.
 #[derive(Clone, Default, PartialEq)]
@@ -20,7 +21,8 @@ pub struct Target {
 }
 
 /// Encryption of the connection.
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Tls {
     #[default]
     Off,
@@ -42,6 +44,30 @@ impl std::fmt::Debug for Target {
 }
 
 pub const DEFAULT_PORT: u16 = 3306;
+
+/// A project's last connection that `.env` didn't describe (state.json). No password field: that one goes to the
+/// OS keyring (`crate::keyring`) under `key()`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    #[serde(default)]
+    pub db: String,
+    #[serde(default)]
+    pub tls: Tls,
+}
+
+impl Saved {
+    pub fn of(t: &Target) -> Self {
+        Self { host: t.host.clone(), port: t.port, user: t.user.clone(), db: t.db.clone(), tls: t.tls }
+    }
+
+    /// The keyring entry's name.
+    pub fn key(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+}
 
 /// The project's database from `.env` (overridden by `.env.local`): `DATABASE_URL` (`mysql://` / `mariadb://`), else
 /// Laravel-style `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`. None: no MySQL there.
@@ -425,6 +451,21 @@ fn cell(v: mysql::Value, binary: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_connection_has_no_password() {
+        let t = Target {
+            host: "db.example.com".into(),
+            port: 3307,
+            user: "app".into(),
+            pass: "hunter2".into(),
+            ..Default::default()
+        };
+        let p = crate::projects::Project { db: Some(Saved::of(&t)), ..Default::default() };
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("db.example.com") && !json.contains("hunter2"), "{json}");
+        assert_eq!(Saved::of(&t).key(), "app@db.example.com:3307");
+    }
 
     fn env(text: &str) -> HashMap<String, String> {
         let mut v = HashMap::new();

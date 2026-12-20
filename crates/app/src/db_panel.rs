@@ -44,10 +44,21 @@ struct Schema {
     tables: Option<Result<Vec<db::Table>, String>>,
 }
 
+#[cfg(windows)]
+const KEYRING_HINT: &str = "Your last connection here (.env describes another one). Its password is in the Windows \
+                            Credential Manager, never in Dirigent's files.";
+#[cfg(not(windows))]
+const KEYRING_HINT: &str = "Your last connection here (.env describes another one). Its password is in your keyring, never in Dirigent's files.";
+
 pub struct DbPanel {
     project: Option<PathBuf>,
     /// The project's `.env` named this target (the form shows where it came from).
     from_env: bool,
+    /// What `.env` says (None: no `.env` connection): a connection that differs gets saved.
+    env: Option<Target>,
+    /// The project's saved connection; `from_saved`: the form shows it (its password comes from the keyring).
+    saved: Option<db::Saved>,
+    from_saved: bool,
     /// Typed into since the last prefill: a project switch keeps the form.
     edited: bool,
     fields: [LineEdit; 5],
@@ -69,6 +80,9 @@ impl DbPanel {
         Self {
             project: None,
             from_env: false,
+            env: None,
+            saved: None,
+            from_saved: false,
             edited: false,
             fields: Default::default(),
             tls: db::Tls::Off,
@@ -84,10 +98,11 @@ impl DbPanel {
         }
     }
 
-    /// The active session's project: while disconnected (and the form untouched), its `.env` prefills the form.
-    pub fn set_project(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+    /// The active session's project and its saved connection: while disconnected (and the form untouched), that or
+    /// its `.env` prefills the form.
+    pub fn set_project(&mut self, root: Option<PathBuf>, saved: Option<db::Saved>, cx: &mut Context<Self>) {
         if root != self.project {
-            self.project = root;
+            (self.project, self.saved) = (root, saved);
             self.prefill(cx);
         }
     }
@@ -105,17 +120,29 @@ impl DbPanel {
                 if !matches!(p.conn, Conn::Off) || p.edited || p.project != root {
                     return;
                 }
-                p.from_env = t.is_some();
-                let t = t.unwrap_or_else(|| Target {
-                    host: "127.0.0.1".into(),
-                    port: db::DEFAULT_PORT,
-                    ..Default::default()
-                });
+                p.env = t.clone();
+                p.from_saved = p.saved.is_some();
+                p.from_env = t.is_some() && !p.from_saved;
+                let t = match &p.saved {
+                    Some(s) => Target {
+                        host: s.host.clone(),
+                        port: s.port,
+                        user: s.user.clone(),
+                        pass: String::new(),
+                        db: s.db.clone(),
+                        tls: s.tls,
+                    },
+                    None => t.unwrap_or_else(|| Target {
+                        host: "127.0.0.1".into(),
+                        port: db::DEFAULT_PORT,
+                        ..Default::default()
+                    }),
+                };
                 let port = t.port.to_string();
                 for (f, v) in p.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db]) {
                     *f = LineEdit::new(v.as_str());
                 }
-                (p.tls, p.tls_set, p.error) = (t.tls, false, None);
+                (p.tls, p.tls_set, p.error) = (t.tls, p.from_saved, None);
                 cx.notify();
             });
         }));
@@ -151,17 +178,24 @@ impl DbPanel {
         (self.conn, self.error) = (Conn::Connecting, None);
         cx.notify();
         let wanted = t.db.clone();
+        // The saved connection's password, unless one was typed over it.
+        let key = (self.from_saved && t.pass.is_empty()).then(|| db::Saved::of(&t).key());
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let mut t = t;
+                    if let Some(key) = key {
+                        t.pass = crate::keyring::read(&key).await?.unwrap_or_default();
+                    }
                     let mut c = db::connect(&t)?;
                     let dbs = c.databases()?;
-                    Ok::<_, String>((c, dbs))
+                    Ok::<_, String>((c, dbs, t))
                 })
                 .await;
             let _ = this.update(cx, |p, cx| match result {
-                Ok((c, dbs)) => {
+                Ok((c, dbs, t)) => {
+                    p.remember(&t, cx);
                     p.conn = Conn::On(Arc::new(Mutex::new(Some(c))));
                     p.schemas = dbs.into_iter().map(|name| Schema { name, open: false, tables: None }).collect();
                     if let Some(i) = p.schemas.iter().position(|s| s.name == wanted) {
@@ -175,6 +209,64 @@ impl DbPanel {
                 }
             });
         }));
+    }
+
+    /// After a connect: a connection `.env` doesn't describe is saved for the project (the password typed into the
+    /// form goes to the keyring); one it does describe forgets the saved one.
+    fn remember(&mut self, t: &Target, cx: &mut Context<Self>) {
+        let new = (self.env.as_ref() != Some(t)).then(|| db::Saved::of(t));
+        let typed = !self.fields[3].text.is_empty();
+        if new == self.saved && !typed {
+            return;
+        }
+        let old = self.saved.as_ref().map(db::Saved::key).filter(|k| new.as_ref().is_none_or(|n| n.key() != *k));
+        let write = new.as_ref().filter(|_| typed).map(|n| (n.key(), t.pass.clone()));
+        self.store(new, old, write, cx);
+    }
+
+    /// Back to the project's `.env` (or the defaults): drops the saved connection and its password.
+    fn forget(&mut self, cx: &mut Context<Self>) {
+        let old = self.saved.as_ref().map(db::Saved::key);
+        self.store(None, old, None, cx);
+        (self.edited, self.from_saved) = (false, false);
+        self.prefill(cx);
+    }
+
+    /// Saves `saved` into the project (state.json); `delete` / `write`: keyring entries to drop / set.
+    fn store(
+        &mut self,
+        saved: Option<db::Saved>,
+        delete: Option<String>,
+        write: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved = saved.clone();
+        if let Some(root) = self.project.clone() {
+            let _ = self.workspace.update(cx, |w, cx| w.save_db(&root, saved, cx));
+        }
+        if delete.is_none() && write.is_none() {
+            return;
+        }
+        let ws = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(k) = delete {
+                        crate::keyring::delete(&k).await?;
+                    }
+                    match write {
+                        Some((k, pass)) if pass.is_empty() => crate::keyring::delete(&k).await,
+                        Some((k, pass)) => crate::keyring::write(&k, &pass).await,
+                        None => Ok(()),
+                    }
+                })
+                .await;
+            if let Err(e) = r {
+                let _ = ws.update(cx, |w, cx| w.flash(format!("The password wasn't saved: {e}"), cx));
+            }
+        })
+        .detach();
     }
 
     fn fail(&mut self, e: String, cx: &mut Context<Self>) {
@@ -271,13 +363,16 @@ impl DbPanel {
         let t = theme::get();
         let connecting = matches!(self.conn, Conn::Connecting);
         let local = db::is_local(self.fields[0].text.trim());
-        let source = match (&self.project, self.from_env) {
-            (_, true) => Some((
+        let source = if self.from_saved {
+            Some(("Saved", KEYRING_HINT))
+        } else if self.from_env {
+            Some((
                 ".env",
                 "Filled in from the project's .env. A Compose service name (like db) only resolves inside Docker: \
                  use 127.0.0.1 and the published port.",
-            )),
-            _ => None,
+            ))
+        } else {
+            None
         };
         let field = |i: usize, cx: &mut Context<Self>| {
             let edit = &self.fields[i];
@@ -300,7 +395,11 @@ impl DbPanel {
                     cx.notify();
                 }))
                 .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(FIELDS[i]))
-                .child(ui::text_input(shown, focused && self.field == i, ""))
+                .child(ui::text_input(
+                    shown,
+                    focused && self.field == i,
+                    if i == 3 && self.from_saved { "Saved" } else { "" },
+                ))
         };
         // A tinted card: the remote-host warning, a connection error.
         let notice = |glyph: &'static str, color: gpui::Rgba, text: String| {
@@ -340,7 +439,20 @@ impl DbPanel {
                     .text_color(t.text.muted)
                     .child(label)
                     .tooltip(tip(hint))
-            }));
+            }))
+            .when(self.from_saved, |d| {
+                d.child(
+                    div()
+                        .id("db-forget")
+                        .text_size(z(text_size::XS))
+                        .text_color(t.text.muted)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(t.text.primary))
+                        .child("Forget")
+                        .tooltip(tip("Drop the saved connection and its password; back to the project's .env"))
+                        .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.forget(cx))),
+                )
+            });
         div()
             .flex()
             .flex_col()
@@ -381,9 +493,7 @@ impl DbPanel {
                             .text_size(z(text_size::XS))
                             .text_color(t.text.dim)
                             .child("Read-only")
-                            .tooltip(tip(
-                                "The server refuses writes on this connection. The password stays in memory.",
-                            )),
+                            .tooltip(tip("The server refuses writes on this connection.")),
                     ),
             )
     }

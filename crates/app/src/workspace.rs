@@ -3471,6 +3471,23 @@ impl Workspace {
         .detach();
     }
 
+    /// The Database panel's connection for the project holding `dir` (None: forget it).
+    pub(crate) fn save_db(&mut self, dir: &Path, db: Option<crate::db::Saved>, cx: &mut Context<Self>) {
+        let root = self.projects.of_dir(dir).map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
+        if self.projects.get(&root).is_none() {
+            if db.is_none() {
+                return;
+            }
+            self.projects.touch(&root, now_secs());
+        }
+        if let Some(p) = self.projects.get_mut(&root)
+            && p.db != db
+        {
+            p.db = db;
+            self.mark_dirty(cx);
+        }
+    }
+
     pub(crate) fn flash(&mut self, text: String, cx: &mut Context<Self>) {
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
@@ -4542,7 +4559,8 @@ impl Workspace {
         };
         self.files_panel.update(cx, |p, cx| p.set(data, reveal, cx));
         let root = self.tabs.get(self.active).and_then(Self::tree_root);
-        self.db_panel.update(cx, |p, cx| p.set_project(root, cx));
+        let saved = root.as_deref().and_then(|r| self.projects.of_dir(r)).and_then(|p| p.db.clone());
+        self.db_panel.update(cx, |p, cx| p.set_project(root, saved, cx));
     }
 
     fn change_tree(&mut self, f: impl FnOnce(&mut file_tree::TreeState), cx: &mut Context<Self>) {
