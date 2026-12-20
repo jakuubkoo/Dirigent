@@ -1203,6 +1203,7 @@ dependencies = [
  "memchr",
  "mysql",
  "notify",
+ "oo7",
  "pulldown-cmark",
  "raw-window-handle",
  "ropey",

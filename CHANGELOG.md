@@ -18,6 +18,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - Database TLS (#99): Encrypt (TLS) and Verify certificate in the connection form. On by default for servers that
   aren't local, off for local and Docker ones; `ssl-mode` in `DATABASE_URL` sets them. Unencrypted remote
   connections show a warning.
+- Saved database connections (#99): a connection that the project's `.env` doesn't describe is remembered for the
+  project after it connects; its password goes to the Windows Credential Manager (the keyring on Linux), never into
+  Dirigent's files. Forget goes back to `.env`.
 
 ## [0.7.0] - 2026-12-19
 
