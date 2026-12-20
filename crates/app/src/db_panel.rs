@@ -673,6 +673,8 @@ pub struct TableView {
     pub db: String,
     /// The table being paged; None: a query.
     pub table: Option<String>,
+    /// What a table shows: its rows, columns or indexes.
+    mode: Mode,
     /// Query mode: the statement being edited.
     query: Option<TextArea>,
     /// This frame's editor line layouts (clicks, cursor).
@@ -691,6 +693,13 @@ pub struct TableView {
     cell_width: Pixels,
     font_size: Pixels,
     _task: Option<Task<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Rows,
+    Columns,
+    Indexes,
 }
 
 /// Grid rows (header first), column widths (characters, numeric), and whether another page follows.
@@ -715,6 +724,7 @@ impl TableView {
             db,
             query: table.is_none().then(TextArea::default),
             table,
+            mode: Mode::Rows,
             layouts: Default::default(),
             ran: String::new(),
             raw: None,
@@ -752,6 +762,7 @@ impl TableView {
     /// The table's Query button: an editor with a SELECT of it, run at once.
     fn open_query(&mut self, cx: &mut Context<Self>) {
         let Some(table) = self.table.take() else { return };
+        self.mode = Mode::Rows;
         let mut area = TextArea::default();
         area.set_text(&format!("SELECT * FROM {} LIMIT 100", db::quote(&table)));
         self.query = Some(area);
@@ -765,11 +776,30 @@ impl TableView {
         self.fetch(sql, cx, |c, db, sql| c.query(db, sql), 0);
     }
 
+    /// Rows from `offset`, or the table's columns / indexes (the row page kept for going back).
     fn load(&mut self, offset: usize, cx: &mut Context<Self>) {
         let Some(table) = &self.table else { return };
-        let sql = db::page_sql(&self.db, table, offset);
         let table = table.clone();
-        self.fetch(sql, cx, move |c, db, _| c.page(db, &table, offset), offset);
+        match self.mode {
+            Mode::Rows => {
+                let sql = db::page_sql(&self.db, &table, offset);
+                self.fetch(sql, cx, move |c, db, _| c.page(db, &table, offset), offset)
+            }
+            Mode::Columns | Mode::Indexes => {
+                let sql = match self.mode {
+                    Mode::Columns => db::columns_sql(&self.db, &table),
+                    _ => db::indexes_sql(&self.db, &table),
+                };
+                self.fetch(sql, cx, |c, _, sql| c.query("", sql), self.offset)
+            }
+        }
+    }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.load(self.offset, cx);
+        }
     }
 
     /// Runs `f` off the UI thread and shows what it returns.
@@ -895,6 +925,15 @@ impl Render for TableView {
             (true, _) => "Running…".to_string(),
             (false, None) => "Ctrl+Enter runs".to_string(),
             (false, Some(Err(_))) => "Failed".to_string(),
+            (false, Some(Ok(_))) if self.mode == Mode::Columns => match shown {
+                1 => "1 column".to_string(),
+                n => format!("{n} columns"),
+            },
+            (false, Some(Ok(_))) if self.mode == Mode::Indexes => match shown {
+                0 => "No indexes".to_string(),
+                1 => "1 index".to_string(),
+                n => format!("{n} indexes"),
+            },
             (false, Some(Ok(_))) if querying => match (shown, more) {
                 (0, _) => "No rows".to_string(),
                 (1, _) => "1 row".to_string(),
@@ -907,6 +946,7 @@ impl Render for TableView {
                 n => format!("Rows {}–{}", self.offset + 1, self.offset + n),
             },
         };
+        let rows_mode = !querying && self.mode == Mode::Rows;
         let (prev, next) = (self.offset > 0 && !self.loading, more && !self.loading);
         let offset = self.offset;
         let can_send = self.raw.is_some() && !self.loading;
@@ -936,16 +976,32 @@ impl Render for TableView {
             .border_b_1()
             .border_color(t.border.subtle)
             .child(title)
+            .when(!querying, |d| {
+                let mode = self.mode;
+                let seg = |id, label, m: Mode| {
+                    crate::git_panel::segment(id, label, mode == m, true)
+                        .when(mode != m, |s| s.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.set_mode(m, cx))))
+                };
+                d.child(
+                    crate::git_panel::segmented()
+                        .ml(z(space::MD))
+                        .child(seg("db-rows", "Rows", Mode::Rows))
+                        .child(seg("db-columns", "Columns", Mode::Columns))
+                        .child(seg("db-indexes", "Indexes", Mode::Indexes)),
+                )
+            })
             .child(div().flex_1())
             .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(status))
-            .when(!querying, |d| {
+            .when(rows_mode, |d| {
                 d.child(ui::button("db-prev", "Previous", false, prev).when(prev, |b| {
                     b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.load(offset.saturating_sub(db::PAGE), cx)))
                 }))
                 .child(ui::button("db-next", "Next", false, next).when(next, |b| {
                     b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.load(offset + db::PAGE, cx)))
                 }))
-                .child(
+            })
+            .when(!querying, |d| {
+                d.child(
                     icon_button("db-reload", icon::REFRESH, "Reload")
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.load(offset, cx))),
                 )

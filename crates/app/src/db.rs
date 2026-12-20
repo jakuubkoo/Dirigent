@@ -396,6 +396,35 @@ pub fn page_sql(db: &str, table: &str, offset: usize) -> String {
     format!("SELECT * FROM {}.{} LIMIT {} OFFSET {offset}", quote(db), quote(table), PAGE + 1)
 }
 
+/// A string literal: quotes doubled, backslashes too (the server's default mode reads `\` as an escape).
+pub fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// A table's columns in order: type, nullability, default, key, extra, comment.
+pub fn columns_sql(db: &str, table: &str) -> String {
+    format!(
+        "SELECT COLUMN_NAME AS `Column`, COLUMN_TYPE AS `Type`, IS_NULLABLE AS `Null`, COLUMN_DEFAULT AS `Default`, \
+         COLUMN_KEY AS `Key`, EXTRA AS `Extra`, COLUMN_COMMENT AS `Comment` FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
+        literal(db),
+        literal(table)
+    )
+}
+
+/// A table's indexes, one row each (the primary key first): columns in order, a prefix length as `name(10)`.
+pub fn indexes_sql(db: &str, table: &str) -> String {
+    format!(
+        "SELECT INDEX_NAME AS `Index`, GROUP_CONCAT(COALESCE(CONCAT(COLUMN_NAME, IF(SUB_PART IS NULL, '', \
+         CONCAT('(', SUB_PART, ')'))), '(expression)') ORDER BY SEQ_IN_INDEX SEPARATOR ', ') AS `Columns`, \
+         IF(NON_UNIQUE = 0, 'YES', 'NO') AS `Unique`, INDEX_TYPE AS `Type` FROM information_schema.STATISTICS \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE \
+         ORDER BY INDEX_NAME <> 'PRIMARY', INDEX_NAME",
+        literal(db),
+        literal(table)
+    )
+}
+
 fn is_numeric(t: mysql::consts::ColumnType) -> bool {
     use mysql::consts::ColumnType as C;
     matches!(
@@ -549,5 +578,8 @@ mod tests {
     fn identifiers_are_quoted() {
         assert_eq!(quote("odd`name"), "`odd``name`");
         assert_eq!(page_sql("shop", "a`b", 400), "SELECT * FROM `shop`.`a``b` LIMIT 201 OFFSET 400");
+        assert_eq!(literal(r"it's a\b"), r"'it''s a\\b'");
+        assert!(columns_sql("shop", "o'k").contains("TABLE_SCHEMA = 'shop' AND TABLE_NAME = 'o''k'"));
+        assert!(indexes_sql("sh\\op", "t").contains("TABLE_SCHEMA = 'sh\\\\op' AND TABLE_NAME = 't'"));
     }
 }
