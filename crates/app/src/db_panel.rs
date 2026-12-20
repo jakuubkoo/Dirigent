@@ -286,6 +286,42 @@ impl DbPanel {
         cx.notify();
     }
 
+    /// Lists the databases again, and the tables of the expanded ones (they stay expanded).
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Conn::On(client) = &self.conn else { return };
+        let client = client.clone();
+        let open: Vec<String> = self.schemas.iter().filter(|s| s.open).map(|s| s.name.clone()).collect();
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    with(&client, |c| {
+                        let dbs = c.databases()?;
+                        let tables: Vec<_> =
+                            open.into_iter().filter(|d| dbs.contains(d)).map(|d| (c.tables(&d), d)).collect();
+                        Ok::<_, String>((dbs, tables))
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |p, cx| {
+                match result {
+                    Ok((dbs, mut tables)) => {
+                        p.error = None;
+                        p.schemas = dbs
+                            .into_iter()
+                            .map(|name| {
+                                let loaded = tables.iter().position(|(_, d)| *d == name).map(|i| tables.remove(i).0);
+                                Schema { open: loaded.is_some(), tables: loaded, name }
+                            })
+                            .collect();
+                    }
+                    Err(e) => p.error = Some(e),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     /// Expands or collapses a database (its tables load on the first expand).
     fn toggle(&mut self, i: usize, cx: &mut Context<Self>) {
         let Conn::On(client) = &self.conn else { return };
@@ -297,9 +333,11 @@ impl DbPanel {
         }
         let (client, name) = (client.clone(), s.name.clone());
         cx.spawn(async move |this, cx| {
-            let tables = cx.background_executor().spawn(async move { with(&client, |c| c.tables(&name)) }).await;
+            let n = name.clone();
+            let tables = cx.background_executor().spawn(async move { with(&client, |c| c.tables(&n)) }).await;
             let _ = this.update(cx, |p, cx| {
-                if let Some(s) = p.schemas.get_mut(i) {
+                // By name: a refresh meanwhile may have moved it.
+                if let Some(s) = p.schemas.iter_mut().find(|s| s.name == name) {
                     s.tables = Some(tables);
                     cx.notify();
                 }
@@ -561,6 +599,9 @@ impl DbPanel {
                 .hover(|s| s.bg(t.bg.hover))
         };
         let mut rows = Vec::new();
+        if let Some(e) = &self.error {
+            rows.push(ui::note(e.clone()).text_color(t.state.error).into_any_element());
+        }
         for (i, s) in self.schemas.iter().enumerate() {
             rows.push(
                 row(format!("db-{}", s.name).into())
@@ -652,6 +693,10 @@ impl Render for DbPanel {
                     .truncate()
                     .text_color(t.text.muted)
                     .child(format!("{}@{}:{}", target.user, target.host, target.port)),
+            )
+            .child(
+                icon_button("db-refresh", icon::REFRESH, "Refresh databases and tables")
+                    .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.refresh(cx))),
             )
             .child(
                 ui::button("db-new-query", "Query", false, true)
