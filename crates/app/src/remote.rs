@@ -669,7 +669,9 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                         Msg::Commit(_, message) => git::write::stage_all(&repo)
                             .and_then(|_| git::write::commit(&repo, &message, false))
                             .map(|_| "Committed".to_string()),
-                        _ => git::remote::push(&repo.root, &git::remote::Cancel::default()),
+                        // Publishes a branch without an upstream, like the local panel.
+                        _ => crate::git_ops::push(&repo.root, &Default::default())
+                            .map(|d| d.note.unwrap_or_default().to_string()),
                     };
                     let g = match r {
                         Ok(text) => {

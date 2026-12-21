@@ -521,8 +521,11 @@ impl Workspace {
         let result = match &r.git {
             Some(None) => Some((t.text.muted, "Running…".to_string())),
             Some(Some((ok, text))) => {
-                let last = text.lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
-                Some((if *ok { t.text.muted } else { t.state.needs_you }, last))
+                // The line that says why, not the hints git prints after it.
+                let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+                let why = lines.clone().find(|l| l.starts_with("fatal:") || l.starts_with("error:"));
+                let line = why.or(lines.next()).unwrap_or_default().to_string();
+                Some((if *ok { t.text.muted } else { t.state.needs_you }, line))
             }
             None => None,
         };
