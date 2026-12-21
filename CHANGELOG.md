@@ -48,7 +48,8 @@ All notable changes to Dirigent are recorded here. The format follows
   screens"; off, the side typed or clicked in last gets its size). The terminal header shows the agent's state, the
   status bar that machine's Claude limits, and the screen is drawn again from the host while it changes, so it
   can't stay garbled.
-  A `+` on a project there (or on the host's row) starts a new session on that machine and shows it.
+  A `+` on a project there (or on the host's row) starts a new session on that machine and shows it; a row's x
+  closes one there (a second click confirms while an agent runs in it).
   Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
   The Changes panel lists the shown session's changed files on that machine; a click shows the file's diff.
   A dropped connection (a laptop asleep, Wi-Fi gone) reconnects on its own and shows the same session again, and

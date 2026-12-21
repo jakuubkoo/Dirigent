@@ -835,8 +835,35 @@ impl Workspace {
         };
         let color = s.color.map_or(t.text.dim, theme::unpack);
         let id = s.id;
+        let asking = self.remote.as_ref().is_some_and(|r| r.confirm_close == Some(id));
+        let gname = SharedString::from(format!("remote-row-{id}"));
+        // Its x: closes the session there; with an agent in it, a second click confirms.
+        let close = div()
+            .id(("remote-close", id as usize))
+            .absolute()
+            .top(z(space::XS))
+            .right(z(space::XS))
+            .flex()
+            .items_center()
+            .gap(z(space::XS))
+            .px(z(space::XS))
+            .rounded(z(radius::SM))
+            .bg(t.bg.hover)
+            .cursor_pointer()
+            .when(!asking, |d| d.opacity(0.).group_hover(gname.clone(), |s| s.opacity(1.)))
+            .when(asking, |d| {
+                d.child(div().text_size(z(text_size::XS)).text_color(t.state.needs_you).child("Close? Click again"))
+            })
+            .child(ui::icon(icon::CLOSE, 12., if asking { t.state.needs_you } else { t.text.muted }))
+            .tooltip(tip("Close this session there"))
+            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                w.remote_close(id, cx);
+            }));
         div()
             .id(("remote-row", id as usize))
+            .group(gname)
+            .child(close)
             .relative()
             .h(z(height::session_row()))
             .mx(z(space::SM))

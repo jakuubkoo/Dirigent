@@ -114,6 +114,8 @@ pub enum Msg {
     New(String),
     /// A changed file's diff in a session's repo (`Changes`): answered with `Diff`.
     DiffOf(u64, String),
+    /// Close a session on the host, as its x there does (the client asked first when an agent runs in it).
+    Close(u64),
     // Host → client.
     Sessions(Vec<Info>),
     /// Claude's usage limits there (5 hours, week), for the status bar.
@@ -160,6 +162,7 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
             b.push(5);
             b.extend(dir.as_bytes());
         }
+        Msg::Close(t) => tab(&mut b, 7, *t),
         Msg::DiffOf(t, path) => {
             tab(&mut b, 6, *t);
             b.extend(path.as_bytes());
@@ -232,6 +235,7 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         3 => Msg::Input(u64_at(0)?, rest(8)?),
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
+        7 => Msg::Close(u64_at(0)?),
         6 => Msg::DiffOf(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         18 => Msg::Changes(serde_json::from_slice(p).map_err(|_| bad("changes"))?),
         19 => Msg::Diff(serde_json::from_slice(p).map_err(|_| bad("diff"))?),
@@ -253,6 +257,7 @@ pub enum HostReq {
     Limits(std::sync::mpsc::Sender<Limits>),
     /// A session's repo and its latest status (None: not in a repo, or no such session).
     Changes(u64, std::sync::mpsc::Sender<Option<(git::Repo, Arc<git::Status>)>>),
+    Close(u64),
     /// A new session in a directory: its id, None when the directory isn't there.
     New(String, std::sync::mpsc::Sender<Option<u64>>),
     Viewer(u64, std::sync::mpsc::Sender<Option<Viewer>>),
@@ -428,6 +433,11 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                         .collect();
                     send(&Msg::Diff(FileDiff { tab, path, lines, truncated: d.truncated }));
                 });
+            }
+            Ok(Msg::Close(tab)) => {
+                if ui.send_blocking(HostReq::Close(tab)).is_err() {
+                    break;
+                }
             }
             Ok(Msg::Input(tab, bytes)) => {
                 if let Some((t, v, _)) = &attached
@@ -625,6 +635,7 @@ mod tests {
             Msg::Resize(7, 120, 40),
             Msg::New("/srv/api".into()),
             Msg::DiffOf(7, "src/a b.rs".into()),
+            Msg::Close(7),
             Msg::Changes(Changes {
                 tab: 7,
                 branch: "main".into(),
@@ -675,6 +686,7 @@ mod tests {
                     HostReq::List(tx) => drop(tx.send(vec![Info { id: 1, title: "t".into(), ..Default::default() }])),
                     HostReq::Limits(tx) => drop(tx.send((None, Some(hook::Limit { used_pct: 39., resets_at: 1 })))),
                     HostReq::Changes(_, tx) => drop(tx.send(None)),
+                    HostReq::Close(_) => {}
                     HostReq::New(_, tx) => drop(tx.send(None)),
                     HostReq::Viewer(id, tx) => drop(tx.send((id == 1).then(|| viewer.clone()))),
                     HostReq::Resize(id, c, r) => drop(resized_tx.send((id, c, r))),

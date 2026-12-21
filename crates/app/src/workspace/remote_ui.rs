@@ -29,6 +29,8 @@ pub(super) struct Remote {
     pub shown: bool,
     /// The Sessions panel lists the host's sessions (its server tab) instead of the local ones.
     pub list: bool,
+    /// A session whose x was clicked once while an agent runs in it: the next click closes it.
+    pub confirm_close: Option<u64>,
     /// The session last shown: attached again after a reconnect.
     last: Option<u64>,
     /// Reconnects since the last working connection (the next one waits longer), and the timer for the next one.
@@ -106,6 +108,7 @@ impl Workspace {
             status,
             shown: true,
             list: true,
+            confirm_close: None,
             last: None,
             retries: 0,
             _retry: None,
@@ -324,6 +327,23 @@ impl Workspace {
                     .children(lines),
             )
             .into_any_element()
+    }
+
+    /// A host session's x: closes it there; asks first (a second click) when an agent runs in it.
+    pub(super) fn remote_close(&mut self, tab: u64, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.remote else { return };
+        let agent = r
+            .sessions
+            .iter()
+            .find(|s| s.id == tab)
+            .is_some_and(|s| !matches!(s.state, AgentState::None | AgentState::Resumable));
+        if agent && r.confirm_close != Some(tab) {
+            r.confirm_close = Some(tab);
+        } else if let Some(c) = &r.client {
+            r.confirm_close = None;
+            c.send(&Msg::Close(tab));
+        }
+        cx.notify();
     }
 
     pub(super) fn remote_attach(&mut self, tab: u64, cx: &mut Context<Self>) {
