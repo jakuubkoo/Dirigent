@@ -77,8 +77,8 @@ jobs:
       # Release builds compile gpui's shaders with fxc.exe (Windows SDK): checked here, not first at a release.
       - run: cargo build --release --locked
 
-  # Apple Silicon (not a required check yet). The release build comes first: its tarball (`dirigent` and
-  # `dirigent-hook`; a tarball keeps the exec bits an artifact zip drops) is what gets tried on a Mac.
+  # Apple Silicon (not a required check yet). The release build comes first: its Dirigent.app (in a tarball, which
+  # keeps the exec bits and the signature an artifact zip would break) is what gets tried on a Mac.
   macos:
     if: github.event_name != 'schedule'
     runs-on: macos-15
@@ -92,15 +92,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked
       - run: |
-          target/release/dirigent --version
-          d=dirigent-macos-arm64
-          mkdir "$d"
-          cp target/release/dirigent target/release/dirigent-hook "$d/"
-          tar -czf "$d.tar.gz" "$d"
+          brew install librsvg
+          version=$(target/release/dirigent --version | awk '{print $2}')
+          scripts/build-macos-app.sh "$version" target/release dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dirigent-macos-arm64
-          path: dirigent-macos-arm64.tar.gz
+          path: dist/*.tar.gz
           if-no-files-found: error
       - run: cargo clippy --all-targets --locked --keep-going -- -D warnings
       - run: cargo test --locked --no-fail-fast
