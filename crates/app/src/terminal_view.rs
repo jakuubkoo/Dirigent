@@ -107,6 +107,11 @@ enum Press {
     Report(Button),
 }
 
+/// Held over a link to make it clickable: Ctrl, Cmd on macOS (where Ctrl+click is a right click).
+fn link_mod(m: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") { m.platform } else { m.control }
+}
+
 fn mods(m: Modifiers) -> Mods {
     Mods { ctrl: m.control, alt: m.alt, shift: m.shift }
 }
@@ -276,10 +281,12 @@ impl TerminalView {
         self.blink_from = Instant::now();
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        // macOS: Cmd+C copies the selection, Cmd+V pastes text (Ctrl+V stays ^V for Claude Code's image paste).
+        // macOS: Cmd+C copies the selection, Cmd+V pastes text (Ctrl+V stays ^V for Claude Code's image paste); with
+        // Shift too, as Ctrl+Shift+C / V elsewhere.
         #[cfg(target_os = "macos")]
-        if m.platform && !m.control && !m.alt && !m.shift && matches!(ks.key.as_str(), "c" | "v") {
-            if ks.key == "c" {
+        if m.platform && !m.control && !m.alt && (ks.key.eq_ignore_ascii_case("c") || ks.key.eq_ignore_ascii_case("v"))
+        {
+            if ks.key.eq_ignore_ascii_case("c") {
                 self.copy(cx);
             } else {
                 self.paste_clipboard(cx);
@@ -536,7 +543,7 @@ impl TerminalView {
         let (col, row, side, _) = self.cell_at(ev.position);
         let m = ev.modifiers;
         // Ctrl+click on a link is always ours, also while the app takes the mouse.
-        if m.control
+        if link_mod(&m)
             && ev.button == MouseButton::Left
             && let Some(link) = self.link_at(ev.position, true)
         {
@@ -699,7 +706,7 @@ impl TerminalView {
         if self.press.is_some() {
             return; // the element's window listener has it
         }
-        self.pointer = Some((ev.position, ev.modifiers.control));
+        self.pointer = Some((ev.position, link_mod(&ev.modifiers)));
         let mode = *self.session.shown().lock().mode();
         if mode.contains(TermMode::MOUSE_MOTION) && !ev.modifiers.shift {
             let (col, row, side, _) = self.cell_at(ev.position);
@@ -710,16 +717,16 @@ impl TerminalView {
                 }
             }
         }
-        let link = self.link_at(ev.position, ev.modifiers.control);
+        let link = self.link_at(ev.position, link_mod(&ev.modifiers));
         self.set_hover(link, cx);
     }
 
     /// Ctrl pressed / released over the grid: paths start / stop being links.
     fn modifiers_changed(&mut self, ev: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some((pos, ctrl)) = self.pointer else { return };
-        if ctrl != ev.modifiers.control {
-            self.pointer = Some((pos, ev.modifiers.control));
-            let link = self.link_at(pos, ev.modifiers.control);
+        if ctrl != link_mod(&ev.modifiers) {
+            self.pointer = Some((pos, link_mod(&ev.modifiers)));
+            let link = self.link_at(pos, link_mod(&ev.modifiers));
             self.set_hover(link, cx);
         }
     }

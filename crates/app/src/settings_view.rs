@@ -1234,8 +1234,10 @@ impl Render for SettingsView {
                     let list = self.projects_of(&projects, &q);
                     if list.is_empty() {
                         rows.push(
-                            ui::note("No projects yet: open a session from the picker (Ctrl+Shift+T).")
-                                .into_any_element(),
+                            ui::note(crate::keys::sub(
+                                "No projects yet: open a session from the picker (Ctrl+Shift+T).",
+                            ))
+                            .into_any_element(),
                         );
                     }
                     for p in list {
@@ -1822,8 +1824,8 @@ impl SettingsView {
             .border_b_1()
             .border_color(t.border.subtle)
             .child(Self::row_text(
-                item.label.into(),
-                item.desc,
+                crate::keys::sub(item.label).into(),
+                crate::keys::sub(item.desc),
                 format!(
                     "Default: {}",
                     match (show(item, def.clone()), &item.ctl) {
@@ -2169,7 +2171,8 @@ fn theme_card(
 
 /// Settings that do nothing on this OS stay out of the list: Windows toasts are always silent (gpui), so Sound.
 fn shown(k: Key) -> bool {
-    !(cfg!(windows) && k == Key::Sound)
+    // macOS: Cmd+T always opens a terminal (it never was a terminal key there).
+    !(cfg!(windows) && k == Key::Sound) && !(cfg!(target_os = "macos") && k == Key::CtrlT)
 }
 
 /// "3 commands", "1 theme": the non-zero counts.
@@ -2401,7 +2404,8 @@ mod tests {
     #[test]
     fn sound_is_hidden_where_toasts_are_silent() {
         assert_eq!(shown(Key::Sound), !cfg!(windows));
-        assert!(ITEMS.iter().filter(|i| i.key != Key::Sound).all(|i| shown(i.key)));
+        assert_eq!(shown(Key::CtrlT), !cfg!(target_os = "macos"));
+        assert!(ITEMS.iter().filter(|i| ![Key::Sound, Key::CtrlT].contains(&i.key)).all(|i| shown(i.key)));
     }
 
     #[test]

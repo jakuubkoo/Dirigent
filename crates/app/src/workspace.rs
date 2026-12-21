@@ -2667,7 +2667,8 @@ impl Workspace {
 
     /// Ctrl+T: a new terminal, or (`terminal.ctrl_t_new_terminal` off) ^T to the terminal on screen, as if unbound.
     pub fn ctrl_t(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.ctrl_t_new_terminal {
+        // macOS: Cmd+T, which no terminal app needs.
+        if self.settings.ctrl_t_new_terminal || cfg!(target_os = "macos") {
             return self.new_terminal(window, cx);
         }
         let shown = match &self.overlay {
@@ -4126,7 +4127,7 @@ impl Workspace {
         let name = f.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         self.modal = Some(Modal::Confirm {
             title: format!("Discard unsaved changes to {name}?"),
-            body: "Your edits aren't saved. Cancel, then Ctrl+S in the editor keeps them.".into(),
+            body: crate::keys::sub("Your edits aren't saved. Cancel, then Ctrl+S in the editor keeps them.").into(),
             files: Vec::new(),
             ok: "Discard changes",
             danger: true,

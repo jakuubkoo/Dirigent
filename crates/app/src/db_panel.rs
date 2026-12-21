@@ -973,7 +973,7 @@ impl Render for TableView {
         let querying = self.query.is_some();
         let status = match (self.loading, &self.page) {
             (true, _) => "Running…".to_string(),
-            (false, None) => "Ctrl+Enter runs".to_string(),
+            (false, None) => crate::keys::sub("Ctrl+Enter runs").to_string(),
             (false, Some(Err(_))) => "Failed".to_string(),
             (false, Some(Ok(_))) if self.mode == Mode::Columns => match shown {
                 1 => "1 column".to_string(),
@@ -1103,7 +1103,7 @@ impl Render for TableView {
                                 .top(z(space::SM))
                                 .left(z(space::MD))
                                 .text_color(t.text.faint)
-                                .child("SELECT …  (Ctrl+Enter runs; read-only)"),
+                                .child(crate::keys::sub("SELECT …  (Ctrl+Enter runs; read-only)")),
                         )
                     }),
                 )

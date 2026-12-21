@@ -99,7 +99,7 @@ impl Workspace {
             "escape" => return self.close_modal(window, cx),
             "up" => moved(b, b.sel.saturating_sub(1)),
             "down" => moved(b, b.sel + 1),
-            "enter" if ks.modifiers.control => {
+            "enter" if crate::keys::primary(&ks.modifiers) => {
                 let name = b.edit.text.trim().to_string();
                 if !name.is_empty() {
                     return self.branch_create(name, window, cx);
@@ -225,7 +225,7 @@ impl Workspace {
                 .child(ui::icon(icon::CHANGES, 12., t.git.modified))
                 .child(format!("{dirty} uncommitted change{s} along to the branch you switch to"))
         });
-        let hint = "↑↓ select · Enter switch · Ctrl+Enter create · Esc";
+        let hint = crate::keys::sub("↑↓ select · Enter switch · Ctrl+Enter create · Esc");
         div()
             .w(z(560.))
             .h(h)
