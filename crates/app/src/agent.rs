@@ -590,8 +590,8 @@ fn remove_stale_dirs(runtime: &Path) {
 fn alive(pid: u32) -> bool {
     // Signal 0 only checks: EPERM = it exists under another user.
     // SAFETY: plain FFI call, no signal is sent.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let sent = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(windows)]
