@@ -644,10 +644,6 @@ impl Workspace {
     pub(super) fn remote_rows(&self, cx: &gpui::App) -> Vec<crate::remote::Info> {
         use crate::remote::{AgentState, Info};
         let now = now_secs();
-        let rgb = |c: gpui::Rgba| {
-            let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
-            (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
-        };
         let mut out = Vec::new();
         for (key, members) in self.groups() {
             let (group, color) = self.group_label(&key);
@@ -683,7 +679,7 @@ impl Workspace {
                     title: self.tab_title(i),
                     cwd: tab.cwd.display().to_string(),
                     group: group.clone(),
-                    color: color.map(rgb),
+                    color: color.map(theme::pack),
                     branch: branch.is_some(),
                     second: branch.unwrap_or_else(|| short_path(&tab.cwd)),
                     state,
@@ -718,7 +714,7 @@ impl Workspace {
                     .px(z(space::MD))
                     .mx(z(space::SM))
                     .text_size(z(if modern { text_size::SM } else { text_size::MD }))
-                    .children(members[0].color.map(|c| div().flex_none().size(z(8.)).rounded_full().bg(gpui::rgb(c))))
+                    .children(members[0].color.map(|c| div().flex_none().size(z(8.)).rounded_full().bg(theme::unpack(c))))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -797,7 +793,7 @@ impl Workspace {
         } else {
             None
         };
-        let color = s.color.map_or(t.text.dim, gpui::rgb);
+        let color = s.color.map_or(t.text.dim, theme::unpack);
         let id = s.id;
         div()
             .id(("remote-row", id as usize))
