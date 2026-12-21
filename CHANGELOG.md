@@ -27,6 +27,10 @@ All notable changes to Dirigent are recorded here. The format follows
   the expanded ones, which stay expanded.
 - Database table pages follow the primary key (#99): `ORDER BY` its columns, so the pages of a table don't come in
   whatever order the server picks. Tables without one keep the server's order.
+- Database over SSH (#99): an optional SSH tunnel field (`user@server` or a `~/.ssh/config` host) in the connection
+  form. Dirigent runs the system `ssh` with a port forward, so your keys, ssh-agent and `~/.ssh/config` apply; it
+  never asks for a password. Saved with the connection; Disconnect closes the tunnel. A project in WSL uses the
+  distro's `ssh` (its `~/.ssh` and agent).
 - Remote mode (#121): Remote: Connect… (Command Center) or `dirigent --connect user@server` shows the sessions of
   the Dirigent running on another machine: its sessions as tabs above the terminal, the picked one live, and what you
   type goes to it. Over `ssh` only (your keys and agent, no password prompt, no new port); the host runs the
