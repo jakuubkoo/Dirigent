@@ -12,7 +12,9 @@ All notable changes to Dirigent are recorded here. The format follows
   it takes PATH from your login shell (Homebrew's `gh`, language servers) and writes its output to `dirigent.log`.
   Shortcuts take Cmd where Linux and Windows take Ctrl (Cmd+Shift+T, Cmd+P, Cmd+1..9; Ctrl+Tab stays), Cmd+click
   opens links in the terminal, Cmd+C / Cmd+V copy and paste there, Cmd+Q quits. Saved database passwords go to the
-  Keychain, deleted files to the Trash (macOS 15 or newer). No notifications yet.
+  Keychain, deleted files to the Trash (macOS 15 or newer). Notifications (needs you / done) come from Dirigent.app,
+  silent, and a click brings the session forward. Characters made with Option (Czech `@`, `[`, `{`) type as
+  themselves in the terminal.
 - Database panel (#99): a new dock tab browses a MySQL or MariaDB database. It fills the connection in from the
   project's `.env` (`DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`); edit
   it, then Connect. It lists the databases and their tables; a table opens over the terminal, 200 rows a page. The

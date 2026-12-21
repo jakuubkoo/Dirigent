@@ -360,7 +360,12 @@ impl TerminalView {
             return;
         }
         let mode = *self.session.term.lock().mode(); // keys go to the program: its modes
-        let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift };
+        // macOS: Option makes characters (Czech `@`, `[`, `{`, `~`; `∫` for Option+B): one it made is typed as it is,
+        // not sent as Alt+key (ESC + it). Option still is Alt where it changes nothing (arrows, Enter, Backspace).
+        let composed = cfg!(target_os = "macos")
+            && ks.key.chars().count() == 1
+            && ks.key_char.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(&ks.key));
+        let mods = Mods { ctrl: m.control, alt: m.alt && !composed, shift: m.shift };
         if let Some(mut bytes) = encode(&ks.key, ks.key_char.as_deref(), mods, mode.contains(TermMode::APP_CURSOR)) {
             if self.unix && bytes == [0x08] && ks.key == "backspace" {
                 bytes = vec![0x17];
