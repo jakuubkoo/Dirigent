@@ -7,7 +7,7 @@ use gpui::{ClickEvent, FontWeight, StyleRefinement, UniformListScrollHandle, div
 use super::remote_code::{self, Code};
 use super::*;
 use crate::git_panel::{bar_button, shrink};
-use crate::remote::{AgentState, Client, Event, Info, Msg};
+use crate::remote::{AgentState, Client, Event, HostStatus, Info, Msg};
 use crate::theme::{height, radius, space, text_size, z};
 use crate::ui::{self, icon};
 
@@ -62,6 +62,13 @@ pub(super) const REMOTE_NOTICE: u32 = 1 << 31;
 
 /// `Remote::want` while a new session is starting on the host: whichever arrives is it.
 const NEW: u64 = u64::MAX;
+
+/// `dest` first among the saved hosts, once; ten at most.
+fn remember(hosts: &mut Vec<String>, dest: String) {
+    hosts.retain(|h| *h != dest);
+    hosts.insert(0, dest);
+    hosts.truncate(10);
+}
 
 impl Remote {
     /// The session shown or being attached.
@@ -126,8 +133,26 @@ impl Workspace {
     /// Remote: Connect… (Command Center): asks for the host.
     pub(super) fn open_connect(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
-        let last = self.remote.as_ref().map(|r| r.dest.clone()).unwrap_or_default();
+        let last = self.remote.as_ref().map(|r| &r.dest).or(self.remote_hosts.first()).cloned().unwrap_or_default();
         self.modal = Some(Modal::Connect { edit: LineEdit::new(&last) });
+        for host in self.remote_hosts.clone() {
+            if self.host_status.get(&host) == Some(&HostStatus::Checking) {
+                continue; // still being asked
+            }
+            self.host_status.insert(host.clone(), HostStatus::Checking);
+            // A thread each: one that is off takes seconds and must not hold up the others (or the app's workers).
+            let (tx, rx) = async_channel::bounded(1);
+            let dest = host.clone();
+            std::thread::spawn(move || tx.send_blocking(crate::remote::probe(&dest)));
+            cx.spawn(async move |this, cx| {
+                let status = rx.recv().await.unwrap_or(HostStatus::Offline);
+                let _ = this.update(cx, |w, cx| {
+                    w.host_status.insert(host, status);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -214,6 +239,29 @@ impl Workspace {
             self.drop_overlay();
         }
         self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    /// The `+` of a project there: the setup dialog or a session right away, as `plus_opens` has it for the ones here.
+    pub(super) fn remote_plus(
+        &mut self,
+        root: Option<String>,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match root {
+            Some(dir) if self.settings.plus_opens.claude(false, shift).is_none() => {
+                self.open_remote_setup(dir, window, cx)
+            }
+            root => self.remote_new(root.unwrap_or_default(), window, cx),
+        }
+    }
+
+    /// A saved host removed from the Connect… dialog.
+    fn forget_host(&mut self, host: &str, cx: &mut Context<Self>) {
+        self.remote_hosts.retain(|h| h != host);
+        self.mark_dirty(cx);
         cx.notify();
     }
 
@@ -639,6 +687,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The host's bar over the shown session ("Resume Claude session?") here too.
+    fn remote_banner(&self, cx: &mut Context<Self>) {
+        let Some(r) = &self.remote else { return };
+        if let Some((tab, view)) = &r.view
+            && let Some(s) = r.sessions.iter().find(|s| s.id == *tab)
+        {
+            view.update(cx, |v, cx| v.set_banner(s.banner.clone(), cx));
+        }
+    }
+
     pub(super) fn remote_attach(&mut self, tab: u64, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
         if r.view.as_ref().is_some_and(|(t, _)| *t == tab) {
@@ -683,6 +741,8 @@ impl Workspace {
                     self.branches_refilter(cx);
                 }
             }
+            Event::ProjectInfo(p) => self.remote_project(p, cx),
+            Event::Created(made) => self.remote_created(made, window, cx),
             Event::Found(f) => {
                 if let Some((id, tx)) = r.search.take() {
                     if id == f.id {
@@ -775,6 +835,13 @@ impl Workspace {
                     }
                 }
                 r.sessions = list;
+                // It answered: remembered for Connect… (a mistyped one never gets here).
+                let dest = r.dest.clone();
+                if self.remote_hosts.first() != Some(&dest) {
+                    remember(&mut self.remote_hosts, dest);
+                    self.mark_dirty(cx);
+                }
+                self.remote_banner(cx);
                 for n in notices {
                     self.notifier.show(n, cx);
                 }
@@ -817,7 +884,9 @@ impl Workspace {
                     r.tree_scroll = UniformListScrollHandle::new();
                 }
                 r.read_tree();
-                if r.shown {
+                let shown = r.shown;
+                self.remote_banner(cx);
+                if shown {
                     self.focus_main(window, cx);
                 }
             }
@@ -838,6 +907,12 @@ impl Workspace {
                 r.search = None; // its panel stops waiting
                 r.git = None;
                 r.view = None; // its terminal would offer a restart
+                if let Some(Modal::Setup(s)) = &mut self.modal
+                    && s.host.is_some()
+                {
+                    s.busy = false;
+                    s.error = Some((None, "The connection to the host was lost".into()));
+                }
                 let why = if why.is_empty() { "Disconnected".to_string() } else { why };
                 // Tried again on its own (a laptop asleep, Wi-Fi gone), waiting longer each time; not when the two
                 // Dirigents can't talk (versions) or ssh can't run.
@@ -1103,8 +1178,72 @@ impl Workspace {
     }
 
     /// The Connect… dialog.
-    pub(super) fn connect_view(&self, card: gpui::Div, edit: &LineEdit) -> gpui::AnyElement {
+    pub(super) fn connect_view(&self, card: gpui::Div, edit: &LineEdit, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
+        let hosts = self.remote_hosts.iter().enumerate().map(|(i, h)| {
+            let (to, gone) = (h.clone(), h.clone());
+            let gname = SharedString::from(format!("saved-host-{i}"));
+            let (dot, status) = match self.host_status.get(h) {
+                Some(HostStatus::Running) => (Some(t.state.done), "active"),
+                Some(HostStatus::NoDirigent) => (Some(t.state.needs_you), "on, Dirigent isn't running"),
+                Some(HostStatus::Refused) => (Some(t.state.error), "on, ssh refused the key"),
+                Some(HostStatus::Offline) => (None, "offline"),
+                Some(HostStatus::Checking) | None => (None, "checking…"),
+            };
+            div()
+                .id(("saved-host", i))
+                .group(gname.clone())
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .px(z(space::SM))
+                .py(z(space::XS))
+                .rounded(z(radius::MD))
+                .cursor_pointer()
+                .when(*h == edit.text, |d| d.bg(t.bg.selected))
+                .hover(|s| s.bg(t.bg.hover))
+                .text_size(z(text_size::SM))
+                .child(ui::icon(icon::SERVER, 13., t.text.muted))
+                .child(div().flex_1().min_w_0().truncate().child(h.clone()))
+                .child(div().flex_none().size(z(7.)).rounded_full().map(|d| match dot {
+                    Some(c) => d.bg(c),
+                    None => d.border_1().border_color(t.text.dim),
+                }))
+                .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.muted).child(status))
+                .child(
+                    div()
+                        .id(("forget-host", i))
+                        .flex_none()
+                        .size(z(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(z(radius::SM))
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover(gname, |s| s.opacity(1.))
+                        .hover(|s| s.bg(t.bg.selected))
+                        .child(ui::icon(icon::CLOSE, 12., t.text.muted))
+                        .tooltip(ui::tip("Forget this host"))
+                        .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            w.forget_host(&gone, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                    w.modal = None;
+                    w.connect_remote(to.clone(), window, cx);
+                }))
+        });
+        let saved = (!self.remote_hosts.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div().pb(z(space::XS)).text_size(z(text_size::XS)).text_color(t.text.dim).child("Connected before"),
+                )
+                .children(hosts)
+        });
         card.child(div().font_weight(FontWeight::SEMIBOLD).child("Connect to another machine's Dirigent"))
             .child(
                 div()
@@ -1113,13 +1252,32 @@ impl Workspace {
                     .child("user@server or a host from ~/.ssh/config. Dirigent must be running there; you see and type into its sessions, they keep running when you disconnect."),
             )
             .child(super::view::text_field(edit))
+            .children(saved)
             .child(
                 div()
                     .text_size(z(text_size::XS))
                     .text_color(t.text.dim)
                     .child("Uses your ssh keys and agent, never a password. A Windows host: ssh into its WSL."),
             )
-            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child("Enter to connect · Esc to cancel"))
+            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(if self.remote_hosts.is_empty() {
+                "Enter to connect · Esc to cancel"
+            } else {
+                "↑↓ saved hosts · Enter to connect · Esc to cancel"
+            }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn saved_hosts_are_latest_first_and_once() {
+        let mut h = Vec::new();
+        for d in ["a", "b", "a"] {
+            super::remember(&mut h, d.into());
+        }
+        assert_eq!(h, ["a", "b"]);
+        (0..20).for_each(|i| super::remember(&mut h, i.to_string()));
+        assert_eq!((h.len(), h[0].as_str()), (10, "19"));
     }
 }

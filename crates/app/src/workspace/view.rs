@@ -639,8 +639,7 @@ impl Workspace {
         }
     }
 
-    /// For an attached Dirigent (`crate::remote`): the spawned sessions as this Sessions panel shows them, in its
-    /// order.
+    /// For an attached Dirigent (`crate::remote`): the sessions as this Sessions panel shows them, in its order.
     pub(super) fn remote_rows(&self, cx: &gpui::App) -> Vec<crate::remote::Info> {
         use crate::remote::{AgentState, Info};
         let now = now_secs();
@@ -649,8 +648,8 @@ impl Workspace {
             let (group, color) = self.group_label(&key);
             for i in members {
                 let tab = &self.tabs[i];
-                let Some(view) = &tab.view else { continue };
-                let exited = view.read(cx).session.is_exited();
+                let view = tab.view.as_ref().map(|v| v.read(cx));
+                let exited = view.is_some_and(|v| v.session.is_exited());
                 let agent = if exited { agent::Agent::default() } else { self.agent(i) };
                 let state = match agent.state {
                     agent::State::Working => AgentState::Working,
@@ -688,6 +687,7 @@ impl Workspace {
                     ago: agent.last_activity.map(|a| ui::fmt_ago(now - a)),
                     since: agent.state_since.map(|s| fmt_for(now - s)),
                     changes,
+                    banner: view.and_then(|v| v.banner().cloned()),
                 });
             }
         }
@@ -769,10 +769,15 @@ impl Workspace {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.bg.selected))
                                     .child(ui::icon(icon::PLUS, 13., t.text.muted))
-                                    .tooltip(tip(format!("New session in {group} on {}", r.dest)))
-                                    .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                                    .tooltip(tip(match self.settings.plus_opens {
+                                        crate::settings::PlusOpens::Dialog if members[0].root.is_some() => {
+                                            format!("New session in {group} on {}… (Shift: right away)", r.dest)
+                                        }
+                                        _ => format!("New session in {group} on {}", r.dest),
+                                    }))
+                                    .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
-                                        w.remote_new(root.clone().unwrap_or_default(), window, cx);
+                                        w.remote_plus(root.clone(), ev.modifiers().shift, window, cx);
                                     })),
                             ),
                     )
@@ -1719,6 +1724,17 @@ impl Workspace {
                                 cx.new(|_| RowGhost(label.into()))
                             }),
                     )
+                    // Not connected, but a host was before: the way back to it.
+                    .when(p == Panel::Sessions && self.remote.is_none() && !self.remote_hosts.is_empty(), |d| {
+                        d.child(
+                            square_button(SharedString::from("remote-saved"), icon::SERVER, false)
+                                .tooltip(tip("Connect to another machine's Dirigent…"))
+                                .on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                                    w.open_connect(cx);
+                                    window.focus(&w.focus, cx);
+                                })),
+                        )
+                    })
                     // Connected to another machine: its sessions, one click away from these.
                     .when(p == Panel::Sessions && self.remote.is_some(), |d| {
                         let on = remote_list && here;
@@ -2142,7 +2158,9 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
-            Some(Modal::Connect { edit }) => Some(scrim().child(self.connect_view(card(), edit)).into_any_element()),
+            Some(Modal::Connect { edit }) => {
+                Some(scrim().child(self.connect_view(card(), edit, cx)).into_any_element())
+            }
             Some(Modal::RemoteCommit { edit }) => {
                 Some(scrim().child(self.remote_commit_view(card(), edit, cx)).into_any_element())
             }

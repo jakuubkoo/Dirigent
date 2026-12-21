@@ -119,7 +119,7 @@ fn mods(m: Modifiers) -> Mods {
     Mods { ctrl: m.control, alt: m.alt, shift: m.shift }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Banner {
     /// The tab had a Claude session before the restart; holds the exact command Enter will type.
     Resume(String),
@@ -307,10 +307,8 @@ impl TerminalView {
             && !m.shift
         {
             self.set_banner(None, cx);
-            if matches!(banner, Banner::Resume(_)) && ks.key == "enter" {
-                let id = cx.entity_id();
-                let _ = self.workspace.update(cx, |w, cx| w.resume(id, cx));
-            }
+            let (id, resume) = (cx.entity_id(), matches!(banner, Banner::Resume(_)) && ks.key == "enter");
+            let _ = self.workspace.update(cx, |w, cx| w.banner_answered(id, resume, cx));
             cx.notify();
             cx.stop_propagation();
             return;
@@ -372,7 +370,8 @@ impl TerminalView {
             && ks.key_char.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(&ks.key));
         let meta = composed && OPTION_AS_META.load(std::sync::atomic::Ordering::Relaxed);
         let plain_key = if m.shift { ks.key.to_uppercase() } else { ks.key.clone() };
-        let text = if meta { Some(plain_key.as_str()) } else { ks.key_char.as_deref() };
+        let typed = crate::keys::text(ks);
+        let text = if meta { Some(plain_key.as_str()) } else { typed.as_deref() };
         let mods = Mods { ctrl: m.control, alt: m.alt && (meta || !composed), shift: m.shift };
         if let Some(mut bytes) = encode(&ks.key, text, mods, mode.contains(TermMode::APP_CURSOR)) {
             if self.unix && bytes == [0x08] && ks.key == "backspace" {

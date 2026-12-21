@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use session::{Feed, Viewer};
 
 /// Bumped when the frames change: each side refuses another.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const MAX_FRAME: usize = 64 << 20;
 
 /// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
@@ -60,6 +60,9 @@ pub struct Info {
     /// Changed files (when its agent ran), lines added, removed.
     #[serde(default)]
     pub changes: Option<(Option<u64>, u64, u64)>,
+    /// The bar above its terminal ("Resume Claude session?").
+    #[serde(default)]
+    pub banner: Option<crate::terminal_view::Banner>,
 }
 
 /// The attached session's repo as the host's Changes panel has it.
@@ -172,6 +175,46 @@ pub struct FileText {
     pub error: Option<String>,
 }
 
+/// What the New session dialog needs to know about a project there (`Msg::Project`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub dir: String,
+    /// Its current branch and all of them (none: not a git repo).
+    pub current: String,
+    pub branches: Vec<String>,
+    /// The project's defaults: claude starts, the branch prefix.
+    pub claude: bool,
+    pub prefix: Option<String>,
+}
+
+/// The New session dialog's choices for a session in project `dir` there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NewReq {
+    pub dir: String,
+    pub name: Option<String>,
+    pub claude: bool,
+    pub prompt: Option<String>,
+    /// In a new worktree (where that project puts them): the branch to create and its base.
+    pub worktree: Option<(String, String)>,
+}
+
+/// A new session as `q` asks, its worktree first (git runs a while: not on the UI thread).
+fn create(ui: &async_channel::Sender<HostReq>, q: NewReq) -> Result<u64, String> {
+    let gone = || "the host is closing".to_string();
+    let root = PathBuf::from(&q.dir);
+    let path = match &q.worktree {
+        Some((branch, base)) => {
+            let d = ask(ui, |tx| HostReq::Defaults(root.clone(), tx)).ok_or_else(gone)?;
+            let path = crate::projects::worktree_path(&root, d.worktrees_dir.as_deref(), branch);
+            crate::git_ops::add_worktree(&root, branch, &path, base)?;
+            Some(path)
+        }
+        None => None,
+    };
+    let dir = q.dir.clone();
+    ask(ui, |tx| HostReq::Create(q, path, tx)).ok_or_else(gone)?.ok_or(format!("no such directory on the host: {dir}"))
+}
+
 /// The largest file sent whole.
 const MAX_FILE: u64 = 2 << 20;
 
@@ -240,6 +283,10 @@ pub enum Msg {
     Resize(u64, u16, u16),
     /// A new session in this directory on the host ("": where its last one opened); the client gets it attached.
     New(String),
+    /// The New session dialog for a project's directory there (`ProjectInfo` answers), and its Create (`Created`
+    /// answers: the new session's id, or why there is none).
+    Project(String),
+    Create(NewReq),
     /// A changed file's diff in a session's repo (`Changes`): answered with `Diff`.
     DiffOf(u64, String),
     /// A directory's entries / a file's text under a session's directory (`DirList`, `FileText`).
@@ -253,6 +300,8 @@ pub enum Msg {
     Branches(u64),
     Switch(u64, u8, String),
     Search(u64, SearchReq),
+    /// The bar above a session's terminal answered: resume its Claude session (true) or only put the bar away.
+    Banner(u64, bool),
     /// Close a session on the host, as its x there does (the client asked first when an agent runs in it).
     Close(u64),
     // Host → client.
@@ -267,6 +316,8 @@ pub enum Msg {
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
+    ProjectInfo(ProjectInfo),
+    Created(Result<u64, String>),
     Snapshot(u64, u16, u16, Vec<u8>),
     Out(u64, Vec<u8>),
     Size(u64, u16, u16),
@@ -305,6 +356,26 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
         Msg::New(dir) => {
             b.push(5);
             b.extend(dir.as_bytes());
+        }
+        Msg::Project(dir) => {
+            b.push(35);
+            b.extend(dir.as_bytes());
+        }
+        Msg::Create(q) => {
+            b.push(36);
+            b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
+        }
+        Msg::ProjectInfo(p) => {
+            b.push(25);
+            b.extend(serde_json::to_vec(p).map_err(io::Error::other)?);
+        }
+        Msg::Created(r) => {
+            b.push(26);
+            b.extend(serde_json::to_vec(r).map_err(io::Error::other)?);
+        }
+        Msg::Banner(t, resume) => {
+            tab(&mut b, 37, *t);
+            b.push(*resume as u8);
         }
         Msg::Close(t) => tab(&mut b, 7, *t),
         Msg::Commit(t, m) => {
@@ -423,6 +494,11 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
         7 => Msg::Close(u64_at(0)?),
+        37 => Msg::Banner(u64_at(0)?, rest(8)?.first() == Some(&1)),
+        35 => Msg::Project(String::from_utf8_lossy(p).into_owned()),
+        36 => Msg::Create(serde_json::from_slice(p).map_err(|_| bad("new session"))?),
+        25 => Msg::ProjectInfo(serde_json::from_slice(p).map_err(|_| bad("project"))?),
+        26 => Msg::Created(serde_json::from_slice(p).map_err(|_| bad("new session"))?),
         30 => Msg::Commit(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         31 => Msg::Push(u64_at(0)?),
         32 => Msg::Branches(u64_at(0)?),
@@ -461,10 +537,16 @@ pub enum HostReq {
     /// A session's repo and its latest status (None: not in a repo, or no such session).
     Changes(u64, std::sync::mpsc::Sender<Option<(git::Repo, Arc<git::Status>)>>),
     Close(u64),
+    /// `Msg::Banner`; also (false) when the client types into the session.
+    Banner(u64, bool),
     /// A session's directory: its repo's root, else where it runs.
     Root(u64, std::sync::mpsc::Sender<Option<PathBuf>>),
     /// A new session in a directory: its id, None when the directory isn't there.
     New(String, std::sync::mpsc::Sender<Option<u64>>),
+    /// A project's defaults (the default ones when it isn't remembered).
+    Defaults(PathBuf, std::sync::mpsc::Sender<crate::projects::Project>),
+    /// The dialog's session, in this new worktree if any: its id, None when the directory isn't there.
+    Create(NewReq, Option<PathBuf>, std::sync::mpsc::Sender<Option<u64>>),
     Viewer(u64, std::sync::mpsc::Sender<Option<Viewer>>),
     /// The client's columns and rows for a session (0, 0: it detached).
     Resize(u64, u16, u16),
@@ -729,8 +811,34 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     .name("attach-search".into())
                     .spawn(move || send(&Msg::Found(search(&root, q, &cancel))));
             }
+            Ok(Msg::Project(dir)) => {
+                let (ui, send) = (ui.clone(), send.clone());
+                let _ = std::thread::Builder::new().name("attach-git".into()).spawn(move || {
+                    let root = PathBuf::from(&dir);
+                    let Some(d) = ask(&ui, |tx| HostReq::Defaults(root.clone(), tx)) else { return };
+                    let (current, branches) = git::write::branches(&root).unwrap_or_default();
+                    send(&Msg::ProjectInfo(ProjectInfo {
+                        dir,
+                        current,
+                        branches,
+                        claude: d.auto_claude,
+                        prefix: d.branch_prefix,
+                    }));
+                });
+            }
+            Ok(Msg::Create(q)) => {
+                let (ui, send) = (ui.clone(), send.clone());
+                let _ = std::thread::Builder::new()
+                    .name("attach-git".into())
+                    .spawn(move || send(&Msg::Created(create(&ui, q))));
+            }
             Ok(Msg::Close(tab)) => {
                 if ui.send_blocking(HostReq::Close(tab)).is_err() {
+                    break;
+                }
+            }
+            Ok(Msg::Banner(tab, resume)) => {
+                if ui.send_blocking(HostReq::Banner(tab, resume)).is_err() {
                     break;
                 }
             }
@@ -738,6 +846,8 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                 if let Some((t, v, _)) = &attached
                     && *t == tab
                 {
+                    // Typing puts the bar away, as it does there (Enter must not resume after a typed line).
+                    let _ = ui.send_blocking(HostReq::Banner(tab, false));
                     v.write(&bytes);
                 }
             }
@@ -765,11 +875,69 @@ pub enum Event {
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
+    ProjectInfo(ProjectInfo),
+    Created(Result<u64, String>),
     /// The attached session's terminal: its host size and the queue its snapshot and output arrive on.
     Attached(u64, u16, u16, async_channel::Receiver<Feed>),
     Ended(u64),
     /// The connection is over: why.
     Closed(String),
+}
+
+/// How a saved host answers right now (the Connect… dialog).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostStatus {
+    Checking,
+    /// Its Dirigent answered.
+    Running,
+    /// ssh got in, but no Dirigent runs (or is installed) there.
+    NoDirigent,
+    /// ssh reached it and was refused (key, host key).
+    Refused,
+    Offline,
+}
+
+/// Knocks on `dest`: the same ssh as a connection, up to the host's Hello. Blocks up to 12 seconds.
+pub fn probe(dest: &str) -> HostStatus {
+    let Ok(mut child) = git::cmd("ssh")
+        .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "--", dest, ATTACH])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return HostStatus::Offline;
+    };
+    let (stdin, mut stdout, stderr) = (child.stdin.take(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let hello = matches!(read(&mut stdout), Ok(Msg::Hello(_)));
+        let mut said = String::new();
+        if !hello {
+            let _ = stderr.take(16 * 1024).read_to_string(&mut said);
+        }
+        let _ = tx.send((hello, said));
+    });
+    let answer = rx.recv_timeout(Duration::from_secs(12));
+    drop(stdin); // the host sees the client leave
+    let _ = child.kill();
+    let _ = child.wait();
+    match answer {
+        Ok((true, _)) => HostStatus::Running,
+        Ok((false, said)) => host_status(&said),
+        Err(_) => HostStatus::Offline,
+    }
+}
+
+/// What ssh's (or the host helper's) complaint says about the host.
+fn host_status(said: &str) -> HostStatus {
+    if said.contains("Permission denied") || said.contains("Host key verification failed") {
+        HostStatus::Refused
+    } else if said.contains("dirigent:") {
+        HostStatus::NoDirigent
+    } else {
+        HostStatus::Offline
+    }
 }
 
 /// The connection to a host: `ssh` running `ATTACH` there.
@@ -892,6 +1060,8 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
             Msg::GitDone(g) => Event::GitDone(g),
             Msg::BranchList(l) => Event::BranchList(l),
             Msg::Found(f) => Event::Found(f),
+            Msg::ProjectInfo(p) => Event::ProjectInfo(p),
+            Msg::Created(r) => Event::Created(r),
             Msg::File(f) => Event::File(f),
             Msg::Diff(d) => Event::Diff(d),
             Msg::Snapshot(tab, cols, rows, bytes) => {
@@ -942,6 +1112,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_knock_says_why() {
+        for (said, want) in [
+            ("me@pc: Permission denied (publickey,password).", HostStatus::Refused),
+            ("Host key verification failed.", HostStatus::Refused),
+            ("dirigent: no Dirigent is running on this machine", HostStatus::NoDirigent),
+            ("dirigent: not installed on this machine", HostStatus::NoDirigent),
+            ("ssh: connect to host pc port 22: Connection timed out", HostStatus::Offline),
+            ("", HostStatus::Offline),
+        ] {
+            assert_eq!(host_status(said), want, "{said}");
+        }
+    }
+
+    #[test]
     fn frames_round_trip() {
         let all = [
             Msg::Hello(VERSION),
@@ -949,8 +1133,27 @@ mod tests {
             Msg::Input(7, b"ls\r".to_vec()),
             Msg::Resize(7, 120, 40),
             Msg::New("/srv/api".into()),
+            Msg::Project("/srv/api".into()),
+            Msg::Create(NewReq {
+                dir: "/srv/api".into(),
+                name: Some("Esc key".into()),
+                claude: true,
+                prompt: Some("Fix Esc\nplease".into()),
+                worktree: Some(("fix/esc".into(), "main".into())),
+            }),
+            Msg::ProjectInfo(ProjectInfo {
+                dir: "/srv/api".into(),
+                current: "main".into(),
+                branches: vec!["main".into(), "dev".into()],
+                claude: true,
+                prefix: Some("fix/".into()),
+            }),
+            Msg::Created(Ok(9)),
+            Msg::Created(Err("already exists".into())),
             Msg::DiffOf(7, "src/a b.rs".into()),
             Msg::Close(7),
+            Msg::Banner(7, true),
+            Msg::Banner(7, false),
             Msg::Commit(7, "Fix the thing\n\nBody".into()),
             Msg::Push(7),
             Msg::GitDone(GitDone { tab: 7, ok: true, text: "Committed".into() }),
@@ -978,7 +1181,13 @@ mod tests {
                 more: 0,
             }),
             Msg::Diff(FileDiff { tab: 7, path: "a.rs".into(), lines: vec![('+', "x".into())], truncated: false }),
-            Msg::Sessions(vec![Info { id: 3, title: "api".into(), state: AgentState::Working, ..Default::default() }]),
+            Msg::Sessions(vec![Info {
+                id: 3,
+                title: "api".into(),
+                state: AgentState::Working,
+                banner: Some(crate::terminal_view::Banner::Resume("claude --resume x".into())),
+                ..Default::default()
+            }]),
             Msg::Limits((Some(hook::Limit { used_pct: 32., resets_at: 1_800_000_000 }), None)),
             Msg::Snapshot(7, 80, 24, b"\x1b[0mhi".to_vec()),
             Msg::Out(7, Vec::new()),
@@ -1021,9 +1230,14 @@ mod tests {
                     HostReq::List(tx) => drop(tx.send(vec![Info { id: 1, title: "t".into(), ..Default::default() }])),
                     HostReq::Limits(tx) => drop(tx.send((None, Some(hook::Limit { used_pct: 39., resets_at: 1 })))),
                     HostReq::Changes(_, tx) => drop(tx.send(None)),
-                    HostReq::Close(_) => {}
+                    HostReq::Close(_) | HostReq::Banner(..) => {}
                     HostReq::Root(_, tx) => drop(tx.send(None)),
                     HostReq::New(_, tx) => drop(tx.send(None)),
+                    HostReq::Defaults(_, tx) => drop(tx.send(Default::default())),
+                    HostReq::Create(q, path, tx) => {
+                        let made = q.dir == "/there" && path.is_none() && q.name.is_some();
+                        let _ = tx.send(made.then_some(1));
+                    }
                     HostReq::Viewer(id, tx) => drop(tx.send((id == 1).then(|| viewer.clone()))),
                     HostReq::Resize(id, c, r) => drop(resized_tx.send((id, c, r))),
                 }
@@ -1037,6 +1251,12 @@ mod tests {
         assert_eq!(read(&mut r).unwrap(), Msg::Hello(VERSION));
         assert!(matches!(read(&mut r).unwrap(), Msg::Limits((None, Some(l))) if l.used_pct == 39.));
         assert!(matches!(read(&mut r).unwrap(), Msg::Sessions(l) if l.len() == 1));
+        // The New session dialog: a made session answers its id, a missing directory why not.
+        let q = |dir: &str| Msg::Create(NewReq { dir: dir.into(), name: Some("n".into()), ..Default::default() });
+        write(&mut w, &q("/there")).unwrap();
+        assert_eq!(read(&mut r).unwrap(), Msg::Created(Ok(1)));
+        write(&mut w, &q("/gone")).unwrap();
+        assert!(matches!(read(&mut r).unwrap(), Msg::Created(Err(e)) if e.contains("/gone")));
         write(&mut w, &Msg::Attach(9)).unwrap();
         assert_eq!(read(&mut r).unwrap(), Msg::Ended(9), "no such session");
         write(&mut w, &Msg::Attach(1)).unwrap();

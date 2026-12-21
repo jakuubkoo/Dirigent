@@ -53,6 +53,8 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Saved database passwords in the Keychain (keyring.rs): gpui's own macOS backend, nothing new is built.
 gpui_apple.workspace = true
+# Whether a key press is a dead key (keys.rs); the version gpui_macos uses.
+objc2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # Process liveness for the stale runtime-dir sweep, console attach and the log handles; already in the graph.

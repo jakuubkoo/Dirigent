@@ -119,6 +119,107 @@ pub fn ctrl(ks: &gpui::Keystroke) -> bool {
     m.platform || (m.control && !(m.alt && ks.key_char.is_some()))
 }
 
+/// What the pressed key types, when the OS and gpui's `key_char` differ (macOS only: `press`).
+static TYPED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A dead key's accent waiting for its letter (macOS).
+#[cfg(target_os = "macos")]
+static ACCENT: std::sync::Mutex<Option<char>> = std::sync::Mutex::new(None);
+
+/// The text a key types. gpui's macOS `key_char` knows Shift and Option but neither Caps Lock nor dead keys
+/// (elsewhere the OS has applied them already).
+pub fn text(ks: &gpui::Keystroke) -> Option<String> {
+    TYPED.lock().unwrap().clone().or_else(|| ks.key_char.clone())
+}
+
+/// macOS, on every key press before anything reads it: `text` for it, with Caps Lock and the accent of a dead key
+/// before it. False: the key only starts (or, Backspace, drops) an accent and goes nowhere.
+#[cfg(target_os = "macos")]
+pub fn press(ks: &gpui::Keystroke, caps_lock: bool, dead: bool) -> bool {
+    let typed = ks.key_char.as_deref().map(|t| if caps_lock && !ks.modifiers.alt { caps(t) } else { t.to_string() });
+    let (text, goes_on) = accented(&mut ACCENT.lock().unwrap(), &ks.key, typed, dead);
+    *TYPED.lock().unwrap() = text;
+    goes_on
+}
+
+/// One key press with an accent maybe waiting: the text it types, and whether it goes on to the app.
+#[cfg(any(target_os = "macos", test))]
+fn accented(waiting: &mut Option<char>, key: &str, typed: Option<String>, dead: bool) -> (Option<String>, bool) {
+    let accent = waiting.take();
+    if dead && let Some(new) = typed.as_deref().and_then(|t| t.chars().next()) {
+        // Twice the same: the accent itself; another one: the first is typed, the new one waits.
+        *waiting = Some(new).filter(|n| Some(*n) != accent);
+        return (accent.map(String::from), accent.is_some());
+    }
+    let Some(accent) = accent else { return (typed, true) };
+    match typed.as_deref() {
+        Some(" ") => (Some(accent.to_string()), true),
+        Some(t) if !t.chars().any(char::is_control) => {
+            let mut c = t.chars();
+            let one = c.next().filter(|_| c.next().is_none()).and_then(|c| compose(accent, c));
+            (Some(one.map_or_else(|| format!("{accent}{t}"), String::from)), true)
+        }
+        None if key == "backspace" => (None, false),
+        _ => (typed, true),
+    }
+}
+
+/// Accents as dead keys give them, each with the letters it goes on, letter by letter with the result.
+#[cfg(any(target_os = "macos", test))]
+const ACCENTS: &[(&str, &str)] = &[
+    ("´'", "aáAÁcćCĆeéEÉgǵGǴiíIÍkḱKḰlĺLĹnńNŃoóOÓrŕRŔsśSŚuúUÚyýYÝzźZŹwẃWẂ"),
+    ("`", "aàAÀeèEÈiìIÌnǹNǸoòOÒuùUÙyỳYỲwẁWẀ"),
+    ("^ˆ", "aâAÂcĉCĈeêEÊgĝGĜhĥHĤiîIÎoôOÔsŝSŜuûUÛyŷYŶzẑZẐjĵJĴwŵWŴ"),
+    ("~˜", "aãAÃeẽEẼiĩIĨnñNÑoõOÕuũUŨyỹYỸ"),
+    ("¨\"", "aäAÄeëEËhḧHḦiïIÏoöOÖtẗuüUÜyÿYŸwẅWẄ"),
+    ("ˇ", "aǎAǍcčCČeěEĚgǧGǦhȟHȞiǐIǏkǩKǨlľLĽnňNŇoǒOǑrřRŘsšSŠtťTŤuǔUǓzžZŽdďDĎjǰ"),
+    ("°˚", "aåAÅuůUŮyẙwẘ"),
+    ("¸", "cçCÇeȩEȨgģGĢhḩHḨkķKĶlļLĻnņNŅrŗRŖsşSŞtţTŢdḑDḐ"),
+    ("˛", "aąAĄeęEĘiįIĮoǫOǪuųUŲ"),
+    ("˝", "oőOŐuűUŰ"),
+    ("˘", "aăAĂeĕEĔgğGĞiĭIĬoŏOŎuŭUŬ"),
+    ("¯", "aāAĀeēEĒgḡGḠiīIĪoōOŌuūUŪyȳYȲ"),
+    ("˙", "aȧAȦcċCĊeėEĖgġGĠhḣHḢIİnṅNṄoȯOȮrṙRṘsṡSṠtṫTṪyẏYẎzżZŻdḋDḊwẇWẆ"),
+];
+
+#[cfg(any(target_os = "macos", test))]
+fn compose(accent: char, letter: char) -> Option<char> {
+    let (_, pairs) = ACCENTS.iter().find(|(a, _)| a.contains(accent))?;
+    let pairs: Vec<char> = pairs.chars().collect();
+    pairs.chunks(2).find(|p| p[0] == letter).map(|p| p[1])
+}
+
+/// Whether the key being pressed is a dead key: AppKit gives it no characters of its own.
+#[cfg(target_os = "macos")]
+pub fn dead_key() -> bool {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    const KEY_DOWN: usize = 10;
+    // SAFETY: called on the main thread while it handles an event; `characters` is only asked of a key event (any
+    // other raises), and every object may be null.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let event: *mut AnyObject = msg_send![app, currentEvent];
+        if event.is_null() {
+            return false;
+        }
+        let kind: usize = msg_send![event, type];
+        if kind != KEY_DOWN {
+            return false;
+        }
+        let chars: *mut AnyObject = msg_send![event, characters];
+        let len: usize = if chars.is_null() { 1 } else { msg_send![chars, length] };
+        len == 0
+    }
+}
+
+/// `t` as Caps Lock types it on macOS: one letter in upper case (Shift doesn't turn it back), the rest as is.
+#[cfg(any(target_os = "macos", test))]
+fn caps(t: &str) -> String {
+    let up = t.to_uppercase();
+    if t.chars().count() == 1 && up.chars().count() == 1 { up } else { t.to_string() }
+}
+
 /// The shortcut modifier held: Cmd on macOS (Ctrl still works there), Ctrl elsewhere.
 pub fn primary(m: &gpui::Modifiers) -> bool {
     m.control || (cfg!(target_os = "macos") && m.platform)
@@ -190,6 +291,37 @@ pub fn listed() -> impl Iterator<Item = (String, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dead_keys_wait_for_their_letter() {
+        let mut w = None;
+        let mut key = |t: &str, dead| accented(&mut w, t, Some(t.to_string()), dead);
+        let typed = |t: &str| (Some(t.to_string()), true);
+        for (accent, letter, want) in
+            [("ˇ", "d", "ď"), ("ˇ", "T", "Ť"), ("´", "o", "ó"), ("¨", "u", "ü"), ("˚", "u", "ů"), ("^", "e", "ê")]
+        {
+            assert_eq!(key(accent, true), (None, false), "{accent} waits");
+            assert_eq!(key(letter, false), typed(want));
+            assert_eq!(key(letter, false), typed(letter), "once only");
+        }
+        assert_eq!((key("ˇ", true), key(" ", false)), ((None, false), typed("ˇ")), "space: the accent");
+        assert_eq!((key("ˇ", true), key("x", false)), ((None, false), typed("ˇx")), "no such letter");
+        assert_eq!((key("ˇ", true), key("ˇ", true)), ((None, false), typed("ˇ")), "twice");
+        assert_eq!((key("ˇ", true), key("\n", false)), ((None, false), typed("\n")), "Enter stays Enter");
+        assert_eq!(key("^", false), typed("^"), "typed directly (US layout): no waiting");
+        let mut w = Some('ˇ');
+        assert_eq!(accented(&mut w, "backspace", None, false), (None, false), "drops the accent only");
+        assert_eq!(accented(&mut w, "backspace", None, false), (None, true));
+        w = Some('ˇ');
+        assert_eq!((accented(&mut w, "left", None, false), w), ((None, true), None), "an arrow gives it up");
+    }
+
+    #[test]
+    fn caps_lock_types_capitals() {
+        for (t, want) in [("a", "A"), ("A", "A"), ("ě", "Ě"), ("1", "1"), ("@", "@"), ("ß", "ß"), ("\n", "\n")] {
+            assert_eq!(caps(t), want);
+        }
+    }
 
     #[test]
     fn keys_are_unique_and_shown_readably() {

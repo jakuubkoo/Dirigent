@@ -1363,7 +1363,7 @@ impl FileView {
                     e.buf.paste(&text);
                 }
             }
-            _ => match e.buf.key(&ks.key, ks.key_char.as_deref(), ctrl, m.shift, page) {
+            _ => match e.buf.key(&ks.key, crate::keys::text(ks).as_deref(), ctrl, m.shift, page) {
                 EditKey::Ignored => return false,
                 EditKey::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                 EditKey::Changed | EditKey::Moved => {}
