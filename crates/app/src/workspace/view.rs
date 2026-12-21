@@ -639,8 +639,7 @@ impl Workspace {
         }
     }
 
-    /// For an attached Dirigent (`crate::remote`): the spawned sessions as this Sessions panel shows them, in its
-    /// order.
+    /// For an attached Dirigent (`crate::remote`): the sessions as this Sessions panel shows them, in its order.
     pub(super) fn remote_rows(&self, cx: &gpui::App) -> Vec<crate::remote::Info> {
         use crate::remote::{AgentState, Info};
         let now = now_secs();
@@ -649,8 +648,8 @@ impl Workspace {
             let (group, color) = self.group_label(&key);
             for i in members {
                 let tab = &self.tabs[i];
-                let Some(view) = &tab.view else { continue };
-                let exited = view.read(cx).session.is_exited();
+                let view = tab.view.as_ref().map(|v| v.read(cx));
+                let exited = view.is_some_and(|v| v.session.is_exited());
                 let agent = if exited { agent::Agent::default() } else { self.agent(i) };
                 let state = match agent.state {
                     agent::State::Working => AgentState::Working,
@@ -688,6 +687,7 @@ impl Workspace {
                     ago: agent.last_activity.map(|a| ui::fmt_ago(now - a)),
                     since: agent.state_since.map(|s| fmt_for(now - s)),
                     changes,
+                    banner: view.and_then(|v| v.banner().cloned()),
                 });
             }
         }

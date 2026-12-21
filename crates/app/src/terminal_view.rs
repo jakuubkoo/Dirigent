@@ -119,7 +119,7 @@ fn mods(m: Modifiers) -> Mods {
     Mods { ctrl: m.control, alt: m.alt, shift: m.shift }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Banner {
     /// The tab had a Claude session before the restart; holds the exact command Enter will type.
     Resume(String),
@@ -307,10 +307,8 @@ impl TerminalView {
             && !m.shift
         {
             self.set_banner(None, cx);
-            if matches!(banner, Banner::Resume(_)) && ks.key == "enter" {
-                let id = cx.entity_id();
-                let _ = self.workspace.update(cx, |w, cx| w.resume(id, cx));
-            }
+            let (id, resume) = (cx.entity_id(), matches!(banner, Banner::Resume(_)) && ks.key == "enter");
+            let _ = self.workspace.update(cx, |w, cx| w.banner_answered(id, resume, cx));
             cx.notify();
             cx.stop_propagation();
             return;

@@ -7,7 +7,7 @@ use gpui::{ClickEvent, FontWeight, StyleRefinement, UniformListScrollHandle, div
 use super::remote_code::{self, Code};
 use super::*;
 use crate::git_panel::{bar_button, shrink};
-use crate::remote::{AgentState, Client, Event, Info, Msg};
+use crate::remote::{AgentState, Client, Event, HostStatus, Info, Msg};
 use crate::theme::{height, radius, space, text_size, z};
 use crate::ui::{self, icon};
 
@@ -135,6 +135,24 @@ impl Workspace {
         self.menu = None;
         let last = self.remote.as_ref().map(|r| &r.dest).or(self.remote_hosts.first()).cloned().unwrap_or_default();
         self.modal = Some(Modal::Connect { edit: LineEdit::new(&last) });
+        for host in self.remote_hosts.clone() {
+            if self.host_status.get(&host) == Some(&HostStatus::Checking) {
+                continue; // still being asked
+            }
+            self.host_status.insert(host.clone(), HostStatus::Checking);
+            // A thread each: one that is off takes seconds and must not hold up the others (or the app's workers).
+            let (tx, rx) = async_channel::bounded(1);
+            let dest = host.clone();
+            std::thread::spawn(move || tx.send_blocking(crate::remote::probe(&dest)));
+            cx.spawn(async move |this, cx| {
+                let status = rx.recv().await.unwrap_or(HostStatus::Offline);
+                let _ = this.update(cx, |w, cx| {
+                    w.host_status.insert(host, status);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -669,6 +687,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The host's bar over the shown session ("Resume Claude session?") here too.
+    fn remote_banner(&self, cx: &mut Context<Self>) {
+        let Some(r) = &self.remote else { return };
+        if let Some((tab, view)) = &r.view
+            && let Some(s) = r.sessions.iter().find(|s| s.id == *tab)
+        {
+            view.update(cx, |v, cx| v.set_banner(s.banner.clone(), cx));
+        }
+    }
+
     pub(super) fn remote_attach(&mut self, tab: u64, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
         if r.view.as_ref().is_some_and(|(t, _)| *t == tab) {
@@ -813,6 +841,7 @@ impl Workspace {
                     remember(&mut self.remote_hosts, dest);
                     self.mark_dirty(cx);
                 }
+                self.remote_banner(cx);
                 for n in notices {
                     self.notifier.show(n, cx);
                 }
@@ -855,7 +884,9 @@ impl Workspace {
                     r.tree_scroll = UniformListScrollHandle::new();
                 }
                 r.read_tree();
-                if r.shown {
+                let shown = r.shown;
+                self.remote_banner(cx);
+                if shown {
                     self.focus_main(window, cx);
                 }
             }
@@ -1152,6 +1183,13 @@ impl Workspace {
         let hosts = self.remote_hosts.iter().enumerate().map(|(i, h)| {
             let (to, gone) = (h.clone(), h.clone());
             let gname = SharedString::from(format!("saved-host-{i}"));
+            let (dot, status) = match self.host_status.get(h) {
+                Some(HostStatus::Running) => (Some(t.state.done), "active"),
+                Some(HostStatus::NoDirigent) => (Some(t.state.needs_you), "on, Dirigent isn't running"),
+                Some(HostStatus::Refused) => (Some(t.state.error), "on, ssh refused the key"),
+                Some(HostStatus::Offline) => (None, "offline"),
+                Some(HostStatus::Checking) | None => (None, "checking…"),
+            };
             div()
                 .id(("saved-host", i))
                 .group(gname.clone())
@@ -1167,6 +1205,11 @@ impl Workspace {
                 .text_size(z(text_size::SM))
                 .child(ui::icon(icon::SERVER, 13., t.text.muted))
                 .child(div().flex_1().min_w_0().truncate().child(h.clone()))
+                .child(div().flex_none().size(z(7.)).rounded_full().map(|d| match dot {
+                    Some(c) => d.bg(c),
+                    None => d.border_1().border_color(t.text.dim),
+                }))
+                .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.muted).child(status))
                 .child(
                     div()
                         .id(("forget-host", i))

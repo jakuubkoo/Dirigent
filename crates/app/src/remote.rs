@@ -60,6 +60,9 @@ pub struct Info {
     /// Changed files (when its agent ran), lines added, removed.
     #[serde(default)]
     pub changes: Option<(Option<u64>, u64, u64)>,
+    /// The bar above its terminal ("Resume Claude session?").
+    #[serde(default)]
+    pub banner: Option<crate::terminal_view::Banner>,
 }
 
 /// The attached session's repo as the host's Changes panel has it.
@@ -297,6 +300,8 @@ pub enum Msg {
     Branches(u64),
     Switch(u64, u8, String),
     Search(u64, SearchReq),
+    /// The bar above a session's terminal answered: resume its Claude session (true) or only put the bar away.
+    Banner(u64, bool),
     /// Close a session on the host, as its x there does (the client asked first when an agent runs in it).
     Close(u64),
     // Host → client.
@@ -367,6 +372,10 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
         Msg::Created(r) => {
             b.push(26);
             b.extend(serde_json::to_vec(r).map_err(io::Error::other)?);
+        }
+        Msg::Banner(t, resume) => {
+            tab(&mut b, 37, *t);
+            b.push(*resume as u8);
         }
         Msg::Close(t) => tab(&mut b, 7, *t),
         Msg::Commit(t, m) => {
@@ -485,6 +494,7 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
         7 => Msg::Close(u64_at(0)?),
+        37 => Msg::Banner(u64_at(0)?, rest(8)?.first() == Some(&1)),
         35 => Msg::Project(String::from_utf8_lossy(p).into_owned()),
         36 => Msg::Create(serde_json::from_slice(p).map_err(|_| bad("new session"))?),
         25 => Msg::ProjectInfo(serde_json::from_slice(p).map_err(|_| bad("project"))?),
@@ -527,6 +537,8 @@ pub enum HostReq {
     /// A session's repo and its latest status (None: not in a repo, or no such session).
     Changes(u64, std::sync::mpsc::Sender<Option<(git::Repo, Arc<git::Status>)>>),
     Close(u64),
+    /// `Msg::Banner`; also (false) when the client types into the session.
+    Banner(u64, bool),
     /// A session's directory: its repo's root, else where it runs.
     Root(u64, std::sync::mpsc::Sender<Option<PathBuf>>),
     /// A new session in a directory: its id, None when the directory isn't there.
@@ -825,10 +837,17 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     break;
                 }
             }
+            Ok(Msg::Banner(tab, resume)) => {
+                if ui.send_blocking(HostReq::Banner(tab, resume)).is_err() {
+                    break;
+                }
+            }
             Ok(Msg::Input(tab, bytes)) => {
                 if let Some((t, v, _)) = &attached
                     && *t == tab
                 {
+                    // Typing puts the bar away, as it does there (Enter must not resume after a typed line).
+                    let _ = ui.send_blocking(HostReq::Banner(tab, false));
                     v.write(&bytes);
                 }
             }
@@ -863,6 +882,62 @@ pub enum Event {
     Ended(u64),
     /// The connection is over: why.
     Closed(String),
+}
+
+/// How a saved host answers right now (the Connect… dialog).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostStatus {
+    Checking,
+    /// Its Dirigent answered.
+    Running,
+    /// ssh got in, but no Dirigent runs (or is installed) there.
+    NoDirigent,
+    /// ssh reached it and was refused (key, host key).
+    Refused,
+    Offline,
+}
+
+/// Knocks on `dest`: the same ssh as a connection, up to the host's Hello. Blocks up to 12 seconds.
+pub fn probe(dest: &str) -> HostStatus {
+    let Ok(mut child) = git::cmd("ssh")
+        .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "--", dest, ATTACH])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return HostStatus::Offline;
+    };
+    let (stdin, mut stdout, stderr) = (child.stdin.take(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let hello = matches!(read(&mut stdout), Ok(Msg::Hello(_)));
+        let mut said = String::new();
+        if !hello {
+            let _ = stderr.take(16 * 1024).read_to_string(&mut said);
+        }
+        let _ = tx.send((hello, said));
+    });
+    let answer = rx.recv_timeout(Duration::from_secs(12));
+    drop(stdin); // the host sees the client leave
+    let _ = child.kill();
+    let _ = child.wait();
+    match answer {
+        Ok((true, _)) => HostStatus::Running,
+        Ok((false, said)) => host_status(&said),
+        Err(_) => HostStatus::Offline,
+    }
+}
+
+/// What ssh's (or the host helper's) complaint says about the host.
+fn host_status(said: &str) -> HostStatus {
+    if said.contains("Permission denied") || said.contains("Host key verification failed") {
+        HostStatus::Refused
+    } else if said.contains("dirigent:") {
+        HostStatus::NoDirigent
+    } else {
+        HostStatus::Offline
+    }
 }
 
 /// The connection to a host: `ssh` running `ATTACH` there.
@@ -1037,6 +1112,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_knock_says_why() {
+        for (said, want) in [
+            ("me@pc: Permission denied (publickey,password).", HostStatus::Refused),
+            ("Host key verification failed.", HostStatus::Refused),
+            ("dirigent: no Dirigent is running on this machine", HostStatus::NoDirigent),
+            ("dirigent: not installed on this machine", HostStatus::NoDirigent),
+            ("ssh: connect to host pc port 22: Connection timed out", HostStatus::Offline),
+            ("", HostStatus::Offline),
+        ] {
+            assert_eq!(host_status(said), want, "{said}");
+        }
+    }
+
+    #[test]
     fn frames_round_trip() {
         let all = [
             Msg::Hello(VERSION),
@@ -1063,6 +1152,8 @@ mod tests {
             Msg::Created(Err("already exists".into())),
             Msg::DiffOf(7, "src/a b.rs".into()),
             Msg::Close(7),
+            Msg::Banner(7, true),
+            Msg::Banner(7, false),
             Msg::Commit(7, "Fix the thing\n\nBody".into()),
             Msg::Push(7),
             Msg::GitDone(GitDone { tab: 7, ok: true, text: "Committed".into() }),
@@ -1090,7 +1181,13 @@ mod tests {
                 more: 0,
             }),
             Msg::Diff(FileDiff { tab: 7, path: "a.rs".into(), lines: vec![('+', "x".into())], truncated: false }),
-            Msg::Sessions(vec![Info { id: 3, title: "api".into(), state: AgentState::Working, ..Default::default() }]),
+            Msg::Sessions(vec![Info {
+                id: 3,
+                title: "api".into(),
+                state: AgentState::Working,
+                banner: Some(crate::terminal_view::Banner::Resume("claude --resume x".into())),
+                ..Default::default()
+            }]),
             Msg::Limits((Some(hook::Limit { used_pct: 32., resets_at: 1_800_000_000 }), None)),
             Msg::Snapshot(7, 80, 24, b"\x1b[0mhi".to_vec()),
             Msg::Out(7, Vec::new()),
@@ -1133,7 +1230,7 @@ mod tests {
                     HostReq::List(tx) => drop(tx.send(vec![Info { id: 1, title: "t".into(), ..Default::default() }])),
                     HostReq::Limits(tx) => drop(tx.send((None, Some(hook::Limit { used_pct: 39., resets_at: 1 })))),
                     HostReq::Changes(_, tx) => drop(tx.send(None)),
-                    HostReq::Close(_) => {}
+                    HostReq::Close(_) | HostReq::Banner(..) => {}
                     HostReq::Root(_, tx) => drop(tx.send(None)),
                     HostReq::New(_, tx) => drop(tx.send(None)),
                     HostReq::Defaults(_, tx) => drop(tx.send(Default::default())),

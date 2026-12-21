@@ -558,6 +558,8 @@ pub struct Workspace {
     pr_hint_shown: bool,
     /// Hosts connected to before, the latest first.
     remote_hosts: Vec<String>,
+    /// Whether each answers, as last looked when the Connect… dialog opened.
+    host_status: HashMap<String, crate::remote::HostStatus>,
     /// Review comments on diff lines, all repos (saved); sent to the active session's Claude from a diff.
     comments: Vec<crate::review::Comment>,
     /// Background fetch (Settings → Git), only while `fetch_minutes` > 0.
@@ -758,6 +760,7 @@ impl Workspace {
             prs: HashMap::new(),
             pr_hint_shown: saved.pr_hint_shown,
             remote_hosts: saved.remote_hosts.clone(),
+            host_status: HashMap::new(),
             comments: saved.comments.clone(),
             fetch_task: None,
             pr_poll: None,
@@ -2253,12 +2256,12 @@ impl Workspace {
     }
 
     fn modal_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        if self.usage_open && ks.key == "escape" {
-            self.usage_open = false;
         if cfg!(target_os = "macos") {
             crate::keys::CAPS_LOCK.store(window.capslock().on, std::sync::atomic::Ordering::Relaxed);
         }
+        let ks = &ev.keystroke;
+        if self.usage_open && ks.key == "escape" {
+            self.usage_open = false;
             cx.stop_propagation();
             return cx.notify();
         }
@@ -2814,6 +2817,14 @@ impl Workspace {
                     self.close_tab(i, window, cx);
                 }
             }
+            HostReq::Banner(id, resume) => {
+                let Some(v) = view(self, id).filter(|v| v.read(cx).banner().is_some()) else { return };
+                let resume = resume && matches!(v.read(cx).banner(), Some(Banner::Resume(_)));
+                v.update(cx, |v, cx| v.set_banner(None, cx));
+                if resume {
+                    self.resume(v.entity_id(), cx);
+                }
+            }
             HostReq::Changes(id, tx) => {
                 let repo = self.tabs.iter().find(|t| t.id as u64 == id).and_then(|t| match &t.repo {
                     TabRepo::Repo(root) => Some((self.repos.repo(root)?.clone(), self.repos.status(root)?)),
@@ -2831,7 +2842,10 @@ impl Workspace {
                 let _ = tx.send(self.remote_rows(cx));
             }
             HostReq::Viewer(id, tx) => {
-                let _ = tx.send(view(self, id).map(|v| v.read(cx).session.viewer()));
+                // One not opened since the start gets its shell now, as a click on it there would.
+                let i = self.tabs.iter().position(|t| t.id as u64 == id);
+                let v = i.map(|i| self.ensure_spawned(i, window, cx));
+                let _ = tx.send(v.map(|v| v.read(cx).session.viewer()));
             }
             HostReq::Resize(id, cols, rows) => {
                 let fit = self.settings.remote_fit_both;
@@ -3159,6 +3173,20 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// The bar above a terminal is gone: Enter on "Resume Claude session?" (`resume`) or put away. A host session's is
+    /// answered there.
+    pub fn banner_answered(&mut self, view_id: EntityId, resume: bool, cx: &mut Context<Self>) {
+        if let Some(r) = &self.remote
+            && let (Some((tab, v)), Some(c)) = (&r.view, &r.client)
+            && v.entity_id() == view_id
+        {
+            return c.send(&crate::remote::Msg::Banner(*tab, resume));
+        }
+        if resume {
+            self.resume(view_id, cx);
+        }
     }
 
     /// Enter on the resume banner: re-check the transcript off-thread, then type `claude --resume <id> <flags>`.
