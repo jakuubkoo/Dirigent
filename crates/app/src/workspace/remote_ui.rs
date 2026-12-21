@@ -1,6 +1,6 @@
-//! Remote mode's UI (`crate::remote`): the Connect… dialog, the host's sessions as tabs in the session header row,
-//! and the attached one's terminal in the main area. A click on a local session shows it again; the status bar's
-//! Remote item goes back.
+//! Remote mode's UI (`crate::remote`): the Connect… dialog, the host's sessions as a REMOTE group in the Sessions
+//! panel, and the attached one's terminal in the main area under a REMOTE header. A click on a local session shows
+//! it again.
 
 use gpui::{ClickEvent, FontWeight, StyleRefinement, div};
 
@@ -22,10 +22,30 @@ pub(super) struct Remote {
     pub status: Option<String>,
     /// In the main area (else a local session is).
     pub shown: bool,
+    /// The Sessions panel lists the host's sessions (its server tab) instead of the local ones.
+    pub list: bool,
     _task: Task<()>,
 }
 
+impl Remote {
+    /// The session shown or being attached.
+    pub fn attached(&self) -> Option<u64> {
+        self.view.as_ref().map(|(t, _)| *t).or(self.want)
+    }
+}
+
 impl Workspace {
+    /// The Sessions panel's server tab (true) or its own tab.
+    pub(super) fn show_remote_list(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(r) = &mut self.remote {
+            r.list = on;
+        }
+        if on {
+            self.show_panel(crate::layout::Panel::Sessions, cx);
+        }
+        cx.notify();
+    }
+
     /// Remote: Connect… (Command Center): asks for the host.
     pub(super) fn open_connect(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
@@ -57,6 +77,7 @@ impl Workspace {
             want: None,
             status,
             shown: true,
+            list: true,
             _task: task,
         });
         self.drop_overlay();
@@ -158,73 +179,116 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The session header row in remote mode: the host, its sessions as tabs, Disconnect.
+    /// "REMOTE": on everything that belongs to another machine.
+    fn remote_badge() -> gpui::Div {
+        let t = theme::get();
+        div()
+            .flex_none()
+            .px(z(space::XS))
+            .rounded(z(radius::SM))
+            .bg(t.accent)
+            .text_color(t.text.on_accent)
+            .text_size(z(text_size::XS))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child("REMOTE")
+    }
+
+    /// The top of the Sessions panel showing a host: the host, its state, Reconnect and Disconnect.
+    pub(super) fn remote_group(&self, r: &Remote, items: &mut Vec<gpui::AnyElement>, cx: &mut Context<Self>) {
+        let t = theme::get();
+        let on = r.client.is_some();
+        let action = |id: &'static str, glyph: &'static str, hint: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .size(z(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(z(radius::SM))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg.selected))
+                .child(ui::icon(glyph, 13., t.text.muted))
+                .tooltip(ui::tip(hint))
+        };
+        items.push(
+            div()
+                .id("remote-group")
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .h(z(height::group_header()))
+                .mt(z(space::MD))
+                .px(z(space::MD))
+                .mx(z(space::SM))
+                .text_size(z(text_size::SM))
+                .child(ui::icon(icon::SERVER, 13., if on { t.accent } else { t.text.dim }))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(gpui::relative(0.5))
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if on { t.text.primary } else { t.text.muted })
+                        .child(r.dest.clone()),
+                )
+                .child(Self::remote_badge())
+                .child(div().flex_1().min_w_0().truncate().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                    match &r.status {
+                        Some(s) => s.clone(),
+                        None => r.sessions.len().to_string(),
+                    },
+                ))
+                .when(!on, |d| {
+                    d.child(action("remote-reconnect", icon::REFRESH, "Reconnect").on_click(cx.listener(
+                        |w, _: &ClickEvent, window, cx| {
+                            if let Some(dest) = w.remote.as_ref().map(|r| r.dest.clone()) {
+                                w.connect_remote(dest, window, cx);
+                            }
+                        },
+                    )))
+                })
+                .child(
+                    action("remote-disconnect", icon::CLOSE, "Disconnect (the sessions keep running there)")
+                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.disconnect_remote(window, cx))),
+                )
+                .into_any_element(),
+        );
+    }
+
+    /// The session header row in remote mode: REMOTE, the host and the session shown, Disconnect.
     pub(super) fn remote_header(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
         let attached = r.view.as_ref().map(|(t, _)| *t).or(r.want);
+        let title = attached.and_then(|a| r.sessions.iter().find(|s| s.id == a)).map(|s| s.title.clone());
         div()
             .id("remote-header")
             .h(z(height::session_header()))
             .flex_none()
             .flex()
             .items_center()
-            .gap(z(space::XS))
+            .gap(z(space::SM))
             .px(z(space::MD))
             .when(!theme::modern(), |d| d.bg(t.bg.elevated))
             .border_b_1()
-            .border_color(t.border.subtle)
+            .border_color(t.accent)
+            .child(Self::remote_badge())
+            .child(ui::icon(icon::SERVER, 14., if r.client.is_some() { t.accent } else { t.text.dim }))
+            .child(div().flex_none().text_size(z(text_size::SM)).text_color(t.text.muted).child(r.dest.clone()))
+            .children(title.map(|n| {
+                div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(t.text.primary).child(n)
+            }))
             .child(
                 div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(z(space::XS))
-                    .pr(z(space::SM))
-                    .text_size(z(text_size::SM))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if r.client.is_some() { t.accent } else { t.text.dim })
-                    .child(ui::icon(icon::TERMINAL, 14., if r.client.is_some() { t.accent } else { t.text.dim }))
-                    .child(r.dest.clone()),
-            )
-            .child(
-                div()
-                    .id("remote-tabs")
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(z(space::XXS))
-                    .overflow_x_scroll()
-                    .children(r.sessions.iter().map(|s| {
-                        let (id, on) = (s.id, attached == Some(s.id));
-                        div()
-                            .id(("remote-tab", id as usize))
-                            .flex_none()
-                            .max_w(z(220.))
-                            .truncate()
-                            .px(z(space::SM))
-                            .py(z(space::XXS))
-                            .rounded(z(radius::MD))
-                            .text_size(z(text_size::SM))
-                            .cursor_pointer()
-                            .when(on, |d| d.bg(t.bg.selected).text_color(t.text.primary))
-                            .when(!on, |d| d.text_color(t.text.muted).hover(|s| s.bg(t.bg.hover)))
-                            .child(s.title.clone())
-                            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.remote_attach(id, cx)))
-                    }))
-                    .when_some(r.status.clone(), |d, s| {
-                        d.child(
-                            div()
-                                .pl(z(space::SM))
-                                .truncate()
-                                .text_size(z(text_size::SM))
-                                .text_color(t.text.dim)
-                                .child(s),
-                        )
-                    }),
+                    .truncate()
+                    .text_size(z(text_size::SM))
+                    .text_color(t.text.dim)
+                    .children(r.status.clone()),
             )
             .when(r.client.is_none(), |d| {
-                d.child(ui::button("remote-reconnect", "Reconnect", true, true).on_click(cx.listener(
+                d.child(ui::button("remote-reconnect-h", "Reconnect", true, true).on_click(cx.listener(
                     |w, _: &ClickEvent, window, cx| {
                         if let Some(dest) = w.remote.as_ref().map(|r| r.dest.clone()) {
                             w.connect_remote(dest, window, cx);
@@ -233,7 +297,7 @@ impl Workspace {
                 )))
             })
             .child(
-                ui::button("remote-disconnect", "Disconnect", false, true)
+                ui::button("remote-disconnect-h", "Disconnect", false, true)
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.disconnect_remote(window, cx))),
             )
             .into_any_element()
@@ -249,9 +313,13 @@ impl Workspace {
             (None, Some(why)) => {
                 (why.clone(), "Check that ssh reaches the host with your key and that Dirigent runs there.")
             }
-            (Some(_), Some(s)) => (s.clone(), "ssh runs Dirigent's helper on the host; its sessions show up above."),
-            _ if r.sessions.is_empty() => ("No sessions on the host".into(), "Start one there; it shows up above."),
-            _ => ("Pick a session above".into(), ""),
+            (Some(_), Some(s)) => {
+                (s.clone(), "ssh runs Dirigent's helper on the host; its sessions show up in the sidebar.")
+            }
+            _ if r.sessions.is_empty() => {
+                ("No sessions on the host".into(), "Start one there; it shows up in the sidebar.")
+            }
+            _ => ("Pick a session in the sidebar".into(), ""),
         };
         div()
             .size_full()

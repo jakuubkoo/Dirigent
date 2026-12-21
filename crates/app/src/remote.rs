@@ -26,12 +26,44 @@ pub const ATTACH: &str = "sh -c 'for f in /mnt/*/Users/*/AppData/Local/Programs/
     [ -x \"$f\" ] && [ -f \"$f\" ] && exec \"$f\" attach; done; \
     echo \"dirigent: not installed on this machine\" >&2; exit 127'";
 
-/// A session on the host as the client lists it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A session on the host as the client lists it: what its row in the host's Sessions panel shows, in that order.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Info {
     pub id: u64,
     pub title: String,
     pub cwd: String,
+    /// Its project group's name ("Other" outside projects) and color (0xRRGGBB).
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub color: Option<u32>,
+    /// The second line: the branch (`branch`), else the short path.
+    #[serde(default)]
+    pub second: String,
+    #[serde(default)]
+    pub branch: bool,
+    #[serde(default)]
+    pub state: AgentState,
+    /// Finished while nobody looked.
+    #[serde(default)]
+    pub unseen: bool,
+    /// "5m": since the agent's last activity.
+    #[serde(default)]
+    pub ago: Option<String>,
+    /// Changed files (when its agent ran), lines added, removed.
+    #[serde(default)]
+    pub changes: Option<(Option<u64>, u64, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentState {
+    #[default]
+    None,
+    Resumable,
+    Ready,
+    Working,
+    NeedsYou,
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -418,7 +450,7 @@ mod tests {
             Msg::Attach(7),
             Msg::Input(7, b"ls\r".to_vec()),
             Msg::Resize(7, 120, 40),
-            Msg::Sessions(vec![Info { id: 3, title: "api".into(), cwd: "/srv/api".into() }]),
+            Msg::Sessions(vec![Info { id: 3, title: "api".into(), state: AgentState::Working, ..Default::default() }]),
             Msg::Snapshot(7, 80, 24, b"\x1b[0mhi".to_vec()),
             Msg::Out(7, Vec::new()),
             Msg::Size(7, 100, 30),
@@ -456,7 +488,7 @@ mod tests {
         std::thread::spawn(move || {
             while let Ok(req) = reqs.recv_blocking() {
                 match req {
-                    HostReq::List(tx) => drop(tx.send(vec![Info { id: 1, title: "t".into(), cwd: "/".into() }])),
+                    HostReq::List(tx) => drop(tx.send(vec![Info { id: 1, title: "t".into(), ..Default::default() }])),
                     HostReq::Viewer(id, tx) => drop(tx.send((id == 1).then(|| viewer.clone()))),
                     HostReq::Resize(id, c, r) => drop(resized_tx.send((id, c, r))),
                 }

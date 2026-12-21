@@ -2713,21 +2713,11 @@ impl Workspace {
 
     /// A request from another machine's Dirigent attached to this one (`crate::remote`).
     fn attach_request(&mut self, req: crate::remote::HostReq, cx: &mut Context<Self>) {
-        use crate::remote::{HostReq, Info};
+        use crate::remote::HostReq;
         let view = |w: &Self, id: u64| w.tabs.iter().find(|t| t.id as u64 == id).and_then(|t| t.view.clone());
         match req {
             HostReq::List(tx) => {
-                let list = self
-                    .visual_order()
-                    .into_iter()
-                    .filter(|&i| self.tabs[i].view.is_some())
-                    .map(|i| Info {
-                        id: self.tabs[i].id as u64,
-                        title: self.tab_title(i),
-                        cwd: self.tabs[i].cwd.display().to_string(),
-                    })
-                    .collect();
-                let _ = tx.send(list);
+                let _ = tx.send(self.remote_rows(cx));
             }
             HostReq::Viewer(id, tx) => {
                 let _ = tx.send(view(self, id).map(|v| v.read(cx).session.viewer()));

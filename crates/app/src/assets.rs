@@ -63,6 +63,7 @@ static ICONS: &[(&str, &[u8])] = icons![
     "file-terminal",
     "file-archive",
     "terminal",
+    "server",
     "users",
     "square-terminal",
     "sparkles",

@@ -32,11 +32,11 @@ All notable changes to Dirigent are recorded here. The format follows
   never asks for a password. Saved with the connection; Disconnect closes the tunnel. A project in WSL uses the
   distro's `ssh` (its `~/.ssh` and agent).
 - Remote mode (#121): Remote: Connect… (Command Center) or `dirigent --connect user@server` shows the sessions of
-  the Dirigent running on another machine: its sessions as tabs above the terminal, the picked one live, and what you
-  type goes to it. Over `ssh` only (your keys and agent, no password prompt, no new port); the host runs the
+  the Dirigent running on another machine: a server tab next to Sessions lists them as that machine shows them
+  (projects, branch, agent state, changes), the picked one runs live under a REMOTE header, and what you type goes
+  to it. Over `ssh` only (your keys and agent, no password prompt, no new port); the host runs the
   installed `dirigent-hook attach` (a Windows host: ssh into its WSL). Sessions keep running on the host when you
-  disconnect. The terminal takes the size of the side that typed last. A click on a local session shows it again;
-  the status bar's Remote item goes back.
+  disconnect. The terminal takes the size of the side that typed last.
 
 ## [0.7.0] - 2026-12-19
 
