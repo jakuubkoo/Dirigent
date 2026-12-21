@@ -26,6 +26,11 @@ All notable changes to Dirigent are recorded here. The format follows
 - Database tree refresh (#99): the refresh button next to Query lists the databases again and reloads the tables of
   the expanded ones, which stay expanded.
 
+### Changed
+
+- The x a session row shows on hover sits in the row's right corner, over its state icon, instead of over the
+  "ago" text.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added
