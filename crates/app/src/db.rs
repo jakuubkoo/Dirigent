@@ -18,6 +18,9 @@ pub struct Target {
     /// The database the project uses (expanded first); empty: none named.
     pub db: String,
     pub tls: Tls,
+    /// An SSH destination (`user@bastion`, a `~/.ssh/config` host) to tunnel through; `host` / `port` are then as
+    /// that server sees them. Empty: direct.
+    pub ssh: String,
 }
 
 /// Encryption of the connection.
@@ -39,7 +42,11 @@ pub fn default_tls(host: &str) -> Tls {
 
 impl std::fmt::Debug for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}@{}:{}/{}", self.user, self.host, self.port, self.db)
+        write!(f, "{}@{}:{}/{}", self.user, self.host, self.port, self.db)?;
+        if !self.ssh.is_empty() {
+            write!(f, " via {}", self.ssh)?;
+        }
+        Ok(())
     }
 }
 
@@ -56,16 +63,28 @@ pub struct Saved {
     pub db: String,
     #[serde(default)]
     pub tls: Tls,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh: String,
 }
 
 impl Saved {
     pub fn of(t: &Target) -> Self {
-        Self { host: t.host.clone(), port: t.port, user: t.user.clone(), db: t.db.clone(), tls: t.tls }
+        Self {
+            host: t.host.clone(),
+            port: t.port,
+            user: t.user.clone(),
+            db: t.db.clone(),
+            tls: t.tls,
+            ssh: t.ssh.clone(),
+        }
     }
 
-    /// The keyring entry's name.
+    /// The keyring entry's name (with the SSH server: behind two of them, `127.0.0.1:3306` are two databases).
     pub fn key(&self) -> String {
-        format!("{}@{}:{}", self.user, self.host, self.port)
+        match self.ssh.as_str() {
+            "" => format!("{}@{}:{}", self.user, self.host, self.port),
+            ssh => format!("{}@{}:{} via {ssh}", self.user, self.host, self.port),
+        }
     }
 }
 
@@ -149,6 +168,7 @@ pub fn from_vars(vars: &HashMap<String, String>) -> Option<Target> {
         user: get(&["DB_USERNAME", "DB_USER"]),
         pass: get(&["DB_PASSWORD", "DB_PASS"]),
         db: get(&["DB_DATABASE", "DB_NAME"]),
+        ssh: String::new(),
     })
 }
 
@@ -187,6 +207,7 @@ pub fn parse_url(url: &str) -> Option<Target> {
         user: decode(user),
         pass: decode(pass),
         db: decode(db.trim_end_matches('/')),
+        ssh: String::new(),
     })
 }
 
@@ -252,14 +273,125 @@ pub struct Table {
 pub struct Client {
     conn: mysql::Conn,
     pass: String,
+    /// Last: dropped after the connection.
+    _tunnel: Option<Tunnel>,
+}
+
+/// The system `ssh` forwarding a local port to the database (its keys, agent and `~/.ssh/config`; no password
+/// prompt). Killed when dropped; on Windows also when Dirigent dies (a job object). ponytail: on Linux a crashed
+/// Dirigent leaves it running until its connection drops; PR_SET_PDEATHSIG if that matters.
+struct Tunnel {
+    child: std::process::Child,
+    #[cfg(windows)]
+    _job: Option<hook::shim::win::Job>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// ssh's arguments: forward `127.0.0.1:local` to `host:port` (as `dest` sees it), never prompt. `dest` can't be an
+/// option (`-oProxyCommand=…` would run a command).
+pub fn ssh_args(dest: &str, local: u16, host: &str, port: u16) -> Result<Vec<String>, String> {
+    let dest = dest.trim();
+    if dest.is_empty() || dest.starts_with('-') || dest.contains(char::is_whitespace) {
+        return Err("SSH: a server like user@bastion, or a host from ~/.ssh/config".into());
+    }
+    let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
+    let mut args: Vec<String> = vec!["-N".into(), "-L".into(), format!("127.0.0.1:{local}:{host}:{port}")];
+    for o in ["BatchMode=yes", "ExitOnForwardFailure=yes", "ConnectTimeout=10", "ServerAliveInterval=30"] {
+        args.extend(["-o".into(), o.into()]);
+    }
+    args.extend(["--".into(), dest.into()]);
+    Ok(args)
+}
+
+/// Starts the tunnel; returns once its local port accepts connections (or ssh's error when it exits).
+fn tunnel(t: &Target) -> Result<(Tunnel, u16), String> {
+    use std::io::BufRead;
+    let local = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map_err(|e| format!("SSH: no free local port ({e})"))?
+        .port();
+    let mut child = git::cmd("ssh")
+        .args(ssh_args(&t.ssh, local, &t.host, t.port)?)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("SSH: can't start ssh ({e}). Is the OpenSSH client installed?"))?;
+    // Drained all along (a full pipe would stall ssh); the last lines are its error.
+    let err = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let err = err.clone();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut e) = err.lock() {
+                    if e.len() > 2000 {
+                        e.clear();
+                    }
+                    e.push_str(line.trim());
+                    e.push('\n');
+                }
+            }
+        });
+    }
+    let mut tunnel = Tunnel {
+        #[cfg(windows)]
+        _job: hook::shim::win::kill_with_us(&child),
+        child,
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], local));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(Some(_)) = tunnel.child.try_wait() {
+            // Let the reader catch ssh's last words.
+            std::thread::sleep(Duration::from_millis(100));
+            let e = err.lock().map(|e| e.trim().to_string()).unwrap_or_default();
+            return Err(ssh_error(&t.ssh, &e));
+        }
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return Ok((tunnel, local));
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("SSH: the tunnel through {} didn't open within 20 s", t.ssh.trim()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// ssh's error, with what to do for the usual ones.
+fn ssh_error(dest: &str, e: &str) -> String {
+    let dest = dest.trim();
+    let hint = if e.contains("Host key verification failed") {
+        format!(" Connect once in a terminal (ssh {dest}) to accept its host key.")
+    } else if e.contains("Permission denied") {
+        " Dirigent's ssh doesn't ask for passwords: use a key (ssh-agent or IdentityFile in ~/.ssh/config).".into()
+    } else {
+        String::new()
+    };
+    let e = if e.is_empty() { "ssh exited" } else { e };
+    format!("SSH: {e}{hint}")
 }
 
 /// Connects read-only: the session refuses writes (`SET SESSION TRANSACTION READ ONLY`), and statements stop after
-/// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`).
+/// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`). Through an SSH tunnel if `t.ssh`.
 pub fn connect(t: &Target) -> Result<Client, String> {
+    let (tunnel, host, port) = match t.ssh.trim() {
+        "" => (None, t.host.clone(), t.port),
+        _ => {
+            let (tunnel, port) = tunnel(t)?;
+            (Some(tunnel), "127.0.0.1".to_string(), port)
+        }
+    };
+    // Through the tunnel the name can't match the certificate's (127.0.0.1): only the chain is checked.
+    let tunnelled = tunnel.is_some();
     let opts = mysql::OptsBuilder::new()
-        .ip_or_hostname(Some(t.host.clone()))
-        .tcp_port(t.port)
+        .ip_or_hostname(Some(host))
+        .tcp_port(port)
         .user(Some(t.user.clone()).filter(|u| !u.is_empty()))
         .pass(Some(t.pass.clone()).filter(|p| !p.is_empty()))
         .prefer_socket(false)
@@ -269,14 +401,14 @@ pub fn connect(t: &Target) -> Result<Client, String> {
         .init(vec!["SET NAMES utf8mb4", "SET SESSION TRANSACTION READ ONLY"])
         .ssl_opts(match t.tls {
             Tls::Off => None,
-            Tls::Verified => Some(mysql::SslOpts::default()),
+            Tls::Verified => Some(mysql::SslOpts::default().with_danger_skip_domain_validation(tunnelled)),
             Tls::Unverified => Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true)),
         });
     let mut conn = mysql::Conn::new(opts).map_err(|e| clean(e, &t.pass))?;
     // One of the two exists; the other fails harmlessly.
     let _ = conn.query_drop("SET SESSION max_execution_time = 15000");
     let _ = conn.query_drop("SET SESSION max_statement_time = 15");
-    Ok(Client { conn, pass: t.pass.clone() })
+    Ok(Client { conn, pass: t.pass.clone(), _tunnel: tunnel })
 }
 
 /// The driver's error as text, the password masked (errors may echo what was sent).
@@ -509,6 +641,19 @@ mod tests {
         let json = serde_json::to_string(&p).unwrap();
         assert!(json.contains("db.example.com") && !json.contains("hunter2"), "{json}");
         assert_eq!(Saved::of(&t).key(), "app@db.example.com:3307");
+        let t = Target { ssh: "deploy@bastion".into(), ..t };
+        assert_eq!(Saved::of(&t).key(), "app@db.example.com:3307 via deploy@bastion");
+    }
+
+    #[test]
+    fn ssh_destinations_are_not_options() {
+        let a = ssh_args(" me@bastion ", 4000, "127.0.0.1", 3306).unwrap();
+        assert_eq!(a[..3], ["-N", "-L", "127.0.0.1:4000:127.0.0.1:3306"]);
+        assert_eq!(a[a.len() - 2..], ["--", "me@bastion"]);
+        assert_eq!(ssh_args("b", 1, "::1", 3306).unwrap()[2], "127.0.0.1:1:[::1]:3306");
+        for bad in ["-oProxyCommand=calc", "a b", ""] {
+            assert!(ssh_args(bad, 1, "h", 1).is_err(), "{bad}");
+        }
     }
 
     fn env(text: &str) -> HashMap<String, String> {
