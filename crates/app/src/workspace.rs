@@ -2256,10 +2256,16 @@ impl Workspace {
     }
 
     fn modal_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(target_os = "macos") {
-            crate::keys::CAPS_LOCK.store(window.capslock().on, std::sync::atomic::Ordering::Relaxed);
-        }
         let ks = &ev.keystroke;
+        #[cfg(target_os = "macos")]
+        {
+            // Option as Meta: Option+key is a shortcut, never an accent.
+            let m = &ks.modifiers;
+            let typing = !m.control && !m.platform && !(m.alt && self.settings.option_as_meta);
+            if !crate::keys::press(ks, window.capslock().on, typing && crate::keys::dead_key()) {
+                return cx.stop_propagation();
+            }
+        }
         if self.usage_open && ks.key == "escape" {
             self.usage_open = false;
             cx.stop_propagation();
