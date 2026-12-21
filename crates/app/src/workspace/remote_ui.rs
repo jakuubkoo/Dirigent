@@ -112,6 +112,7 @@ impl Workspace {
             _task: task,
         });
         self.drop_overlay();
+        self.mark_dirty(cx);
         cx.notify();
     }
 
@@ -127,6 +128,7 @@ impl Workspace {
 
     pub(super) fn disconnect_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remote = None;
+        self.mark_dirty(cx);
         self.focus_main(window, cx);
         cx.notify();
     }

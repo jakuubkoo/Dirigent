@@ -897,6 +897,7 @@ impl Workspace {
             }
         }));
         let crate::cli::Launch { req: launch_req, listener, sock } = launch;
+        let saved_remote = saved.remote.clone();
         if let Some(listener) = listener {
             let requests = crate::cli::serve(listener);
             this._cli_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1014,6 +1015,13 @@ impl Workspace {
             this.check_resumable(cx);
             this.hint_groups(cx);
             let _ = this.open_request(launch_req, window, cx);
+        }
+
+        // Connected when it was closed: again (`--connect` already did).
+        if this.remote.is_none()
+            && let Some(dest) = saved_remote
+        {
+            this.connect_remote(dest, window, cx);
         }
 
         if let Ok(path) = std::env::var("DIRIGENT_PERF_DIFF") {
@@ -2986,6 +2994,7 @@ impl Workspace {
             projects: Some(self.projects.0.clone()),
             pr_hint_shown: self.pr_hint_shown,
             comments: self.comments.clone(),
+            remote: self.remote.as_ref().map(|r| r.dest.clone()),
             ..Saved::default()
         }
     }
