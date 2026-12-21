@@ -77,6 +77,8 @@ fn command_only() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)> {
         ("", "Git: Pull (fast-forward only)", Box::new(GitPull)),
         ("", "Git: Push (publish a new branch)", Box::new(GitPush)),
         ("", "Claude: Session history of this project…", Box::new(SessionHistory)),
+        ("", "Remote: Connect to another machine's Dirigent…", Box::new(ConnectRemote)),
+        ("", "Remote: Disconnect", Box::new(DisconnectRemote)),
     ]
 }
 

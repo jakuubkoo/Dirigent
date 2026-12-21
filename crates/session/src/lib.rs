@@ -7,6 +7,7 @@ pub mod links;
 pub mod mouse;
 pub mod osc7;
 pub mod select;
+pub mod snapshot;
 pub mod spill;
 
 use std::io::{Read, Write};
@@ -144,6 +145,56 @@ pub fn set_reported_colors(fg: [u8; 3], bg: [u8; 3]) {
 
 type Shared = Arc<FairMutex<Term<Listener>>>;
 
+/// What an attached viewer gets after its snapshot, in order: the PTY's output and the grid's size changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Feed {
+    Out(Vec<u8>),
+    Resize(Size),
+}
+
+/// Viewers' queues. Locked around parsing a chunk and around a resize, so a snapshot taken under it is exact.
+type Taps = Arc<Mutex<Vec<async_channel::Sender<Feed>>>>;
+
+/// Chunks a viewer may fall behind by before it is dropped (it attaches again for a new snapshot).
+const TAP_QUEUE: usize = 4096;
+
+/// A `Send` handle on a session for an attached viewer's thread.
+#[derive(Clone)]
+pub struct Viewer {
+    term: Shared,
+    taps: Taps,
+    writer: Writer,
+}
+
+impl Viewer {
+    /// The grid's size and contents now (`snapshot::snapshot`), then everything after it. The queue closes when the
+    /// shell exits or the viewer falls `TAP_QUEUE` chunks behind.
+    pub fn subscribe(&self) -> (Size, Vec<u8>, async_channel::Receiver<Feed>) {
+        let mut taps = self.taps.lock().unwrap();
+        let term = self.term.lock();
+        let size =
+            Size { cols: term.columns() as u16, rows: term.screen_lines() as u16, cell_width: 0, cell_height: 0 };
+        let snap = snapshot::snapshot(&term);
+        drop(term);
+        let (tx, rx) = async_channel::bounded(TAP_QUEUE);
+        taps.push(tx);
+        (size, snap, rx)
+    }
+
+    /// Input from the viewer, as if typed here.
+    pub fn write(&self, bytes: &[u8]) {
+        let mut w = self.writer.lock().unwrap();
+        let _ = w.write_all(bytes).and_then(|_| w.flush());
+    }
+}
+
+/// Sends `feed` to every viewer; drops the ones that are gone or too far behind.
+fn tap(taps: &mut Vec<async_channel::Sender<Feed>>, feed: Feed) {
+    if !taps.is_empty() {
+        taps.retain(|t| t.try_send(feed.clone()).is_ok());
+    }
+}
+
 pub struct Session {
     /// The live terminal. What the UI draws, selects and searches is `shown()`.
     pub term: Shared,
@@ -168,6 +219,12 @@ pub struct Session {
     /// Taken by whoever ends the process: the reader thread on EOF (reaps), or Drop (kills + reaps).
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     size: Arc<Mutex<Size>>,
+    taps: Taps,
+    /// The size this side's UI last asked for; typing here takes the PTY back to it after a viewer resized it.
+    wanted: Mutex<Option<Size>>,
+    /// A session mirrored from another machine (`remote`): resizing asks the host, whose answer arrives as
+    /// `Feed::Resize`.
+    ask_resize: Option<Box<dyn Fn(Size) + Send + Sync>>,
 }
 
 /// Extras for `spawn_command_with`; the defaults are `spawn_command`'s behavior.
@@ -234,8 +291,9 @@ impl Session {
 
         let (tx, wakeups) = async_channel::bounded(1);
         let spill: Arc<Mutex<Option<spill::Spill>>> = Arc::default();
-        let (term2, flags2, child2, writer2, spill2) =
-            (term.clone(), flags.clone(), child.clone(), writer.clone(), spill.clone());
+        let taps: Taps = Arc::default();
+        let (term2, flags2, child2, writer2, spill2, taps2) =
+            (term.clone(), flags.clone(), child.clone(), writer.clone(), spill.clone(), taps.clone());
         thread::Builder::new().name("pty-reader".into()).spawn(move || {
             let mut parser: Processor = Processor::new();
             let mut buf = vec![0u8; 64 * 1024];
@@ -267,7 +325,12 @@ impl Session {
                     answer(&flags2, &writer2, &buf[..n]);
                 }
                 // Lock held only while parsing this chunk, never while the UI shapes/paints.
+                let mut taps = taps2.lock().unwrap();
                 spill::feed(&term2, &mut parser, &spill2, &buf[..n]);
+                if !taps.is_empty() {
+                    tap(&mut taps, Feed::Out(buf[..n].to_vec()));
+                }
+                drop(taps);
                 // Hidden sessions wake the UI only on the unread flip, so background floods cost the UI nothing.
                 let wake = flags2.visible.load(Ordering::Acquire) || !flags2.unread.swap(true, Ordering::AcqRel);
                 if wake || moved {
@@ -284,7 +347,8 @@ impl Session {
                 *flags2.exit_code.lock().unwrap() = child.wait().ok().map(|s| s.exit_code());
             }
             flags2.exited.store(true, Ordering::Release);
-            // dropping `tx` closes the channel = exit notification
+            // dropping `tx` closes the channel = exit notification; dropping the taps ends the viewers' queues
+            taps2.lock().unwrap().clear();
         })?;
 
         let master = Arc::new(Mutex::new(Some(pair.master)));
@@ -304,7 +368,87 @@ impl Session {
             master,
             child,
             size: size_shared,
+            taps,
+            wanted: Mutex::new(Some(size)),
+            ask_resize: None,
         })
+    }
+
+    /// A session running on another machine: `feed` brings its output and size changes (the first `Out` its
+    /// snapshot), `input` takes what is typed here, `ask_resize` asks the host for another size. No process here:
+    /// the session ends when `feed` closes. Queries in the output (cursor position, colors) are the host's to answer.
+    pub fn remote(
+        size: Size,
+        feed: async_channel::Receiver<Feed>,
+        input: Box<dyn Write + Send>,
+        ask_resize: Box<dyn Fn(Size) + Send + Sync>,
+    ) -> std::io::Result<Self> {
+        let writer: Writer = Arc::new(Mutex::new(input));
+        let size_shared = Arc::new(Mutex::new(size));
+        let (title, clipboard) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let listener = Listener {
+            writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            size: size_shared.clone(),
+            title: title.clone(),
+            clipboard: clipboard.clone(),
+        };
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener)));
+        let flags = Arc::new(Flags::default());
+        let (tx, wakeups) = async_channel::bounded(1);
+        let (term2, flags2, size2) = (term.clone(), flags.clone(), size_shared.clone());
+        thread::Builder::new().name("remote-reader".into()).spawn(move || {
+            let mut parser: Processor = Processor::new();
+            while let Ok(f) = feed.recv_blocking() {
+                match f {
+                    Feed::Out(bytes) => {
+                        flags2.output.fetch_add(1, Ordering::Relaxed);
+                        parser.advance(&mut *term2.lock(), &bytes);
+                    }
+                    Feed::Resize(s) => {
+                        // The host's grid with this side's cell size.
+                        let mut cur = size2.lock().unwrap();
+                        *cur = Size { cols: s.cols, rows: s.rows, ..*cur };
+                        let s = *cur;
+                        drop(cur);
+                        term2.lock().resize(s);
+                    }
+                }
+                let wake = flags2.visible.load(Ordering::Acquire) || !flags2.unread.swap(true, Ordering::AcqRel);
+                if wake && let Err(TrySendError::Closed(())) = tx.try_send(()) {
+                    break;
+                }
+            }
+            flags2.exited.store(true, Ordering::Release);
+        })?;
+        Ok(Self {
+            term,
+            spill: Arc::default(),
+            view: Mutex::new(None),
+            pinned: AtomicBool::new(false),
+            view_seq: AtomicU64::new(0),
+            wakeups,
+            title,
+            clipboard,
+            flags,
+            writer,
+            master: Arc::new(Mutex::new(None)),
+            child: Arc::new(Mutex::new(None)),
+            size: size_shared,
+            taps: Arc::default(),
+            wanted: Mutex::new(None),
+            ask_resize: Some(ask_resize),
+        })
+    }
+
+    /// A handle for an attached viewer's thread.
+    pub fn viewer(&self) -> Viewer {
+        Viewer { term: self.term.clone(), taps: self.taps.clone(), writer: self.writer.clone() }
+    }
+
+    /// Resizes for a viewer elsewhere (its window, last active): until something is typed here again.
+    pub fn resize_for_viewer(&self, new: Size) -> bool {
+        let new = Size { cell_width: self.size().cell_width, cell_height: self.size().cell_height, ..new };
+        self.resize_now(new)
     }
 
     /// Answers a prompt once: when `needle` (whitespace ignored, escapes stripped) appears in the output before
@@ -430,13 +574,40 @@ impl Session {
         true
     }
 
+    /// Typed input. Takes the size back from a viewer elsewhere that resized the session (the last one typing wins).
     pub fn write(&self, bytes: &[u8]) {
+        let wanted = *self.wanted.lock().unwrap();
+        if let Some(w) = wanted
+            && w != self.size()
+        {
+            match &self.ask_resize {
+                Some(ask) => ask(w),
+                None => {
+                    self.resize_now(w);
+                }
+            }
+        }
         let mut w = self.writer.lock().unwrap();
         let _ = w.write_all(bytes).and_then(|_| w.flush());
     }
 
-    /// Resizes PTY and grid; returns false (no-op) when nothing changed.
+    /// Resizes PTY and grid (a remote session: asks the host); returns false (no-op) when nothing changed.
     pub fn resize(&self, new: Size) -> bool {
+        if new.cols == 0 || new.rows == 0 {
+            return false;
+        }
+        *self.wanted.lock().unwrap() = Some(new);
+        match &self.ask_resize {
+            Some(ask) if self.size() != new => {
+                ask(new);
+                true
+            }
+            Some(_) => false,
+            None => self.resize_now(new),
+        }
+    }
+
+    fn resize_now(&self, new: Size) -> bool {
         let mut cur = self.size.lock().unwrap();
         if *cur == new || new.cols == 0 || new.rows == 0 {
             return false;
@@ -445,7 +616,11 @@ impl Session {
         drop(cur);
         // A history view is replayed again at the new width (the find bar may be searching it), as far up as it was.
         let was = self.view.lock().unwrap().take().map(|v| v.lock().grid().display_offset());
+        // Viewers get the size change between the output before and after it, like the grid.
+        let mut taps = self.taps.lock().unwrap();
         self.term.lock().resize(new);
+        tap(&mut taps, Feed::Resize(new));
+        drop(taps);
         if let Some(offset) = was
             && self.open_history()
             && let Some(v) = self.view.lock().unwrap().as_ref()
@@ -623,6 +798,79 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Collects what a remote session's user types.
+    struct Typed(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Typed {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remote_session_mirrors_its_feed_and_asks_the_host_to_resize() {
+        let (tx, rx) = async_channel::unbounded();
+        let (typed, asked) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let asked2 = asked.clone();
+        let s = Session::remote(
+            SIZE,
+            rx,
+            Box::new(Typed(typed.clone())),
+            Box::new(move |z| asked2.lock().unwrap().push(z)),
+        )
+        .unwrap();
+        s.set_visible(true);
+        tx.send_blocking(Feed::Out(b"hello".to_vec())).unwrap();
+        wait_until("output", || grid_text(&s).contains("hello"));
+        let small = Size { cols: 20, ..SIZE };
+        assert!(s.resize(small));
+        assert_eq!(*asked.lock().unwrap(), [small], "asked the host");
+        assert_eq!(s.term.lock().columns(), 40, "the grid waits for the host");
+        tx.send_blocking(Feed::Resize(Size { cols: 20, rows: 5, cell_width: 0, cell_height: 0 })).unwrap();
+        wait_until("resize", || s.term.lock().columns() == 20);
+        assert_eq!(s.size(), small, "the host's grid, this side's cells");
+        s.write(b"x");
+        assert_eq!(*typed.lock().unwrap(), b"x");
+        assert_eq!(asked.lock().unwrap().len(), 1, "already the wanted size");
+        // The host's own user resized it back: typing here asks again (the last one typing wins).
+        tx.send_blocking(Feed::Resize(Size { cols: 40, rows: 5, cell_width: 0, cell_height: 0 })).unwrap();
+        wait_until("resize", || s.term.lock().columns() == 40);
+        s.write(b"y");
+        assert_eq!(asked.lock().unwrap().last(), Some(&small));
+        drop(tx);
+        wait_until("exit", || s.is_exited());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_viewer_sees_what_the_session_shows_and_follows_it() {
+        let s = Session::spawn_command(
+            sh("printf 'one\\ntwo'; read x; printf '\\033[1A\\rX'; sleep 2"),
+            &std::env::temp_dir(),
+            SIZE,
+        )
+        .unwrap();
+        wait_until("output", || grid_text(&s).contains("two"));
+        let (size, snap, feed) = s.viewer().subscribe();
+        assert_eq!((size.cols, size.rows), (40, 5));
+        let (tx, rx) = async_channel::unbounded();
+        let v = Session::remote(SIZE, rx, Box::new(std::io::sink()), Box::new(|_| {})).unwrap();
+        tx.send_blocking(Feed::Out(snap)).unwrap();
+        s.write(b"\n");
+        assert!(s.resize(Size { cols: 30, ..SIZE }));
+        std::thread::spawn(move || {
+            while let Ok(f) = feed.recv_blocking() {
+                let _ = tx.send_blocking(f);
+            }
+        });
+        wait_until("the viewer to follow", || grid_text(&v) == grid_text(&s) && grid_text(&v).contains('X'));
+        assert_eq!(v.term.lock().columns(), 30);
     }
 
     #[test]

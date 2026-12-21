@@ -58,6 +58,8 @@ actions!(
         GitPush,
         SwitchBranch,
         SessionHistory,
+        ConnectRemote,
+        DisconnectRemote,
         Activate1,
         Activate2,
         Activate3,
@@ -195,6 +197,10 @@ enum Modal {
     },
     ProjectRename {
         root: PathBuf,
+        edit: LineEdit,
+    },
+    /// Remote: Connect…: the host to ssh into.
+    Connect {
         edit: LineEdit,
     },
     /// A review comment on a diff line (new, or editing the one there; empty deletes it).
@@ -583,6 +589,10 @@ pub struct Workspace {
     _click_task: Option<Task<()>>,
     /// `dirigent <path>` requests from other processes.
     _cli_task: Option<Task<()>>,
+    /// Answers other machines' Dirigents attached to this one (`crate::remote`).
+    _attach_task: Option<Task<()>>,
+    /// Connected to another machine's Dirigent (remote mode).
+    remote: Option<remote_ui::Remote>,
     /// Remembered projects (picker, sidebar groups, per-project defaults).
     pub(crate) projects: crate::projects::Projects,
     /// The state file had no project list yet: fill it from the restored tabs' groups (`hint_groups`).
@@ -761,6 +771,8 @@ impl Workspace {
             flash: None,
             _click_task: None,
             _cli_task: None,
+            _attach_task: None,
+            remote: None,
             projects: {
                 let mut p = crate::projects::Projects(saved.projects.clone().unwrap_or_default());
                 p.fill_colors();
@@ -894,8 +906,32 @@ impl Workspace {
                     }
                 }
             }));
+            // Only the instance holding the single-instance socket serves attaches (another one would be a test run).
+            let attach = hook::attach::bind(&sock).and_then(|l| {
+                let file = l.path().map(Path::to_path_buf);
+                Ok((crate::remote::serve(l)?, file))
+            });
+            let attach_file = match attach {
+                Ok((reqs, file)) => {
+                    this._attach_task = Some(cx.spawn(async move |this, cx| {
+                        while let Ok(req) = reqs.recv().await {
+                            if this.update(cx, |w, cx| w.attach_request(req, cx)).is_err() {
+                                return;
+                            }
+                        }
+                    }));
+                    file
+                }
+                Err(e) => {
+                    eprintln!("dirigent: no attach endpoint (remote mode): {e}");
+                    None
+                }
+            };
             this._subscriptions.push(cx.on_app_quit(move |_, _| {
                 let _ = std::fs::remove_file(&sock);
+                if let Some(f) = &attach_file {
+                    let _ = std::fs::remove_file(f);
+                }
                 async {}
             }));
         }
@@ -1708,6 +1744,9 @@ impl Workspace {
             return;
         }
         crate::perf::switch_started();
+        if let Some(r) = &mut self.remote {
+            r.shown = false; // a local session again; the status bar's Remote item goes back
+        }
         if let Some(g) = self.tab_group(idx)
             && let Some(p) = self.projects.get_mut(&g)
         {
@@ -2229,7 +2268,10 @@ impl Workspace {
                     return;
                 }
             },
-            Modal::Rename { edit, .. } | Modal::ProjectRename { edit, .. } | Modal::Comment { edit, .. } => edit,
+            Modal::Rename { edit, .. }
+            | Modal::ProjectRename { edit, .. }
+            | Modal::Comment { edit, .. }
+            | Modal::Connect { edit } => edit,
             Modal::Confirm { .. } => {
                 match ks.key.as_str() {
                     "enter" => self.confirm_ok(window, cx),
@@ -2252,6 +2294,10 @@ impl Workspace {
                 rename @ Some(Modal::Rename { .. }) => {
                     self.modal = rename;
                     self.commit_rename(window, cx);
+                }
+                Some(Modal::Connect { edit }) => {
+                    self.modal = None;
+                    self.connect_remote(edit.text.trim().to_string(), window, cx);
                 }
                 Some(Modal::ProjectRename { root, edit }) => {
                     let name = edit.text.trim();
@@ -2459,7 +2505,7 @@ impl Workspace {
 
     /// A notification was clicked: show its session and bring the window up.
     /// `dirigent [--new] [--claude] [PATH]` (from another process, or the one that started us): focus the session
-    /// in that directory or make one, start claude, show the file, bring the window up.
+    /// in that directory or make one, start claude, show the file, bring the window up. `--connect HOST`: remote mode.
     fn open_request(
         &mut self,
         req: crate::cli::Request,
@@ -2469,6 +2515,12 @@ impl Workspace {
         crate::perf::event_with(|| {
             format!("cli request: {:?} new={} claude={} open={}", req.dir, req.new, req.claude, req.open.is_some())
         });
+        if let Some(host) = req.connect.clone() {
+            if self.modal.is_some() {
+                self.close_modal(window, cx);
+            }
+            self.connect_remote(host, window, cx);
+        }
         if let Some(dir) = req.dir.clone() {
             if self.modal.is_some() {
                 self.close_modal(window, cx);
@@ -2655,7 +2707,41 @@ impl Workspace {
     }
 
     fn terminals(&self) -> Vec<Entity<TerminalView>> {
-        self.tabs.iter().flat_map(|t| t.view.iter().chain(&t.terms)).cloned().collect()
+        let remote = self.remote.as_ref().and_then(|r| r.view.as_ref().map(|(_, v)| v));
+        self.tabs.iter().flat_map(|t| t.view.iter().chain(&t.terms)).chain(remote).cloned().collect()
+    }
+
+    /// A request from another machine's Dirigent attached to this one (`crate::remote`).
+    fn attach_request(&mut self, req: crate::remote::HostReq, cx: &mut Context<Self>) {
+        use crate::remote::{HostReq, Info};
+        let view = |w: &Self, id: u64| w.tabs.iter().find(|t| t.id as u64 == id).and_then(|t| t.view.clone());
+        match req {
+            HostReq::List(tx) => {
+                let list = self
+                    .visual_order()
+                    .into_iter()
+                    .filter(|&i| self.tabs[i].view.is_some())
+                    .map(|i| Info {
+                        id: self.tabs[i].id as u64,
+                        title: self.tab_title(i),
+                        cwd: self.tabs[i].cwd.display().to_string(),
+                    })
+                    .collect();
+                let _ = tx.send(list);
+            }
+            HostReq::Viewer(id, tx) => {
+                let _ = tx.send(view(self, id).map(|v| v.read(cx).session.viewer()));
+            }
+            HostReq::Resize(id, cols, rows) => {
+                if let Some(v) = view(self, id) {
+                    v.update(cx, |v, cx| {
+                        if v.session.resize_for_viewer(Size { cols, rows, ..self.applied }) {
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        }
     }
 
     /// A terminal by its view id, the session's own shell or an extra one (the terminal's context menu).
@@ -3096,6 +3182,7 @@ mod history_ui;
 mod perf_editor;
 mod plugin_run;
 mod projects_ui;
+mod remote_ui;
 pub(crate) use projects_ui::open_folder;
 mod setup;
 mod view;
@@ -4641,7 +4728,10 @@ impl Workspace {
             Some(Overlay::Settings(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::Table(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::Terminal(v, _)) => Some(v.focus_handle(cx)),
-            None => self.tabs.get(self.active).and_then(|t| t.view.as_ref()).map(|v| v.focus_handle(cx)),
+            None => match self.remote.as_ref().filter(|r| r.shown) {
+                Some(r) => r.view.as_ref().map(|(_, v)| v.focus_handle(cx)),
+                None => self.tabs.get(self.active).and_then(|t| t.view.as_ref()).map(|v| v.focus_handle(cx)),
+            },
         };
         if let Some(f) = focus {
             window.focus(&f, cx);

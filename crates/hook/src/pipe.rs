@@ -64,6 +64,18 @@ impl Server {
     /// Waits for the next client. The instance stays registered all along (a client never sees "not found" while
     /// we run); it is free for the next client once the returned `Conn` drops.
     pub fn accept(&self) -> io::Result<Conn<'_>> {
+        self.wait_client()?;
+        Ok(Conn(&self.pipe))
+    }
+
+    /// Waits for the next client and hands this instance over to it for as long as the connection lasts: bind
+    /// another instance for the next client.
+    pub fn accept_owned(self) -> io::Result<Owned> {
+        self.wait_client()?;
+        Ok(Owned(self.pipe))
+    }
+
+    fn wait_client(&self) -> io::Result<()> {
         // SAFETY: our pipe handle, synchronous mode (no OVERLAPPED).
         if unsafe { ConnectNamedPipe(self.pipe.as_raw_handle(), std::ptr::null_mut()) } == 0 {
             let e = io::Error::last_os_error();
@@ -72,7 +84,42 @@ impl Server {
                 return Err(e);
             }
         }
-        Ok(Conn(&self.pipe))
+        Ok(())
+    }
+}
+
+/// A connected pipe instance (`accept_owned`). Synchronous: a read blocks writes on the same handle, so use it in
+/// one direction only.
+pub struct Owned(File);
+
+impl Owned {
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl io::Read for Owned {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&self.0).read(buf)
+    }
+}
+
+impl io::Write for Owned {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&self.0).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(()) // unbuffered; Drop flushes before disconnecting
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: our pipe handle.
+        unsafe {
+            FlushFileBuffers(self.0.as_raw_handle());
+            DisconnectNamedPipe(self.0.as_raw_handle());
+        }
     }
 }
 

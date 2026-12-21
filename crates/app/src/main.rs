@@ -30,6 +30,7 @@ mod plugins;
 mod pr;
 mod projects;
 mod quick_open;
+mod remote;
 mod review;
 mod scrollbar;
 mod search_panel;
@@ -59,6 +60,16 @@ fn main() {
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
         // `DIRIGENT_BUILD` ("<hash> <date>") is set by scripts/install.sh.
         println!("Dirigent {} ({})", env!("CARGO_PKG_VERSION"), option_env!("DIRIGENT_BUILD").unwrap_or("dev build"));
+        return;
+    }
+    // Run over SSH by another machine's Dirigent (remote mode): joins stdin/stdout to the app running here. Windows
+    // uses the console helper, `dirigent-hook attach`.
+    #[cfg(unix)]
+    if args.first().map(String::as_str) == Some("attach") {
+        if let Err(e) = hook::attach::bridge() {
+            eprintln!("dirigent: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     #[cfg(target_os = "linux")]

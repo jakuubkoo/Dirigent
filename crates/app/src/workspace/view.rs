@@ -33,6 +33,7 @@ impl Render for Workspace {
         let chrome = Chrome::of(window);
 
         let main = match (&self.overlay, self.tabs.get(self.active)) {
+            (None, _) if let Some(r) = self.remote.as_ref().filter(|r| r.shown) => self.remote_main(r),
             (Some(Overlay::Diff(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::File(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::Terminal(v, _)), _) => {
@@ -119,6 +120,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ShowFiles, window, cx| w.show_panel_tab(Panel::Files, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleDiffMode, _, cx| w.toggle_diff_mode(cx)))
             .on_action(cx.listener(|w, _: &OpenSettings, window, cx| w.open_settings(window, cx)))
+            .on_action(cx.listener(|w, _: &ConnectRemote, _, cx| w.open_connect(cx)))
+            .on_action(cx.listener(|w, _: &DisconnectRemote, window, cx| w.disconnect_remote(window, cx)))
             .on_action(cx.listener(|w, _: &ZoomIn, window, cx| w.zoom(Some(1), window, cx)))
             .on_action(cx.listener(|w, _: &ZoomOut, window, cx| w.zoom(Some(-1), window, cx)))
             .on_action(cx.listener(|w, _: &ZoomReset, window, cx| w.zoom(None, window, cx)))
@@ -187,7 +190,10 @@ impl Render for Workspace {
                                 })
                                 .overflow_hidden()
                                 // Diff and preview belong to the session; Settings fills the main area from the top.
-                                .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
+                                .when(!self.settings_open(), |d| match &self.remote {
+                                    Some(r) if r.shown && self.overlay.is_none() => d.child(self.remote_header(r, cx)),
+                                    _ => d.child(self.session_header(cx)),
+                                })
                                 .child(self.drop_target(main, cx)),
                         ),
                     )
@@ -1546,6 +1552,21 @@ impl Workspace {
                     .tooltip(tip(hint))
                     .on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.update_clicked(cx)))
             }))
+            .children(self.remote.as_ref().map(|r| {
+                let on = r.client.is_some();
+                div()
+                    .id("status-remote")
+                    .flex()
+                    .items_center()
+                    .gap(z(space::XS))
+                    .text_color(if on { t.accent } else { t.text.muted })
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(t.text.primary))
+                    .child(ui::icon(icon::TERMINAL, 11., if on { t.accent } else { t.text.dim }))
+                    .child(format!("Remote: {}", r.dest))
+                    .tooltip(tip("Show this host's sessions"))
+                    .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.show_remote(true, window, cx)))
+            }))
             .children(branch.map(|(b, ab)| {
                 div()
                     .id("status-branch")
@@ -1754,6 +1775,7 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
+            Some(Modal::Connect { edit }) => Some(scrim().child(self.connect_view(card(), edit)).into_any_element()),
             // Drawn in the diff, under its line (`git_panel::Draft`).
             Some(Modal::Comment { .. }) => None,
             Some(Modal::ProjectDefaults(d)) => {
@@ -1832,7 +1854,7 @@ fn dropped_words(words: &[String], kept: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn text_field(edit: &LineEdit) -> impl IntoElement {
+pub(super) fn text_field(edit: &LineEdit) -> impl IntoElement {
     let t = theme::get();
     div()
         .flex()

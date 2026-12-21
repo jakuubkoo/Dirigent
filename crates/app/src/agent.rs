@@ -566,7 +566,7 @@ pub fn runtime_dir() -> PathBuf {
 
 /// `$XDG_RUNTIME_DIR` (else the temp dir).
 pub fn runtime_parent() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+    hook::attach::runtime_parent()
 }
 
 /// Removes runtime dirs left behind by app instances that are no longer running (crash, kill -9).
