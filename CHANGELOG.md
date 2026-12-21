@@ -25,6 +25,8 @@ All notable changes to Dirigent are recorded here. The format follows
   Indexes (columns in order, unique, type). Send to Claude pastes the one shown.
 - Database tree refresh (#99): the refresh button next to Query lists the databases again and reloads the tables of
   the expanded ones, which stay expanded.
+- Database table pages follow the primary key (#99): `ORDER BY` its columns, so the pages of a table don't come in
+  whatever order the server picks. Tables without one keep the server's order.
 
 ## [0.7.0] - 2026-12-19
 
