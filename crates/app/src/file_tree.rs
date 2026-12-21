@@ -75,6 +75,43 @@ pub fn flatten(root: &Path, state: &TreeState, cache: &Cache, show_ignored: bool
     rows
 }
 
+/// Expand all stops after this many directories (a huge tree would flood the list and the watches).
+pub const EXPAND_ALL_MAX: usize = 500;
+
+/// Expand all: every directory under `root` that isn't ignored (ignored ones, like `target/` or `node_modules/`,
+/// stay closed), breadth-first so a cut at `max` keeps the upper levels, with each one's listing. Symlinks to
+/// directories aren't followed (no loops). Blocking: `list` reads the disk.
+pub fn expand_all(
+    root: &Path,
+    max: usize,
+    mut list: impl FnMut(&Path) -> Option<Listing>,
+    is_link: impl Fn(&Path) -> bool,
+) -> Vec<(PathBuf, Listing)> {
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
+        if out.len() > max {
+            break;
+        }
+        let Some(listing) = list(&dir) else { continue };
+        for e in &listing.entries {
+            if e.is_dir && !e.ignored && !is_link(&e.path) {
+                queue.push_back(e.path.clone());
+            }
+        }
+        out.push((dir, listing));
+    }
+    out
+}
+
+/// Collapse all: forgets every expanded directory under `root` (also those hidden under a closed parent);
+/// true when any was.
+pub fn collapse_all(root: &Path, state: &mut TreeState) -> bool {
+    let before = state.expanded.len();
+    state.expanded.retain(|d| d == root || !d.starts_with(root));
+    state.expanded.len() != before
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
     Up,
@@ -187,6 +224,26 @@ mod tests {
 
     fn names(rows: &[Row]) -> Vec<String> {
         rows.iter().map(|r| format!("{}{}", "  ".repeat(r.depth), r.entry().name)).collect()
+    }
+
+    #[test]
+    fn expand_all_skips_ignored_and_links_and_stops_at_max() {
+        let c = cache();
+        let list = |d: &Path| c.get(d).map(|l| (**l).clone());
+        let dirs = |v: Vec<(PathBuf, Listing)>| v.into_iter().map(|(d, _)| d.display().to_string()).collect::<Vec<_>>();
+        let all = expand_all(Path::new("/r"), EXPAND_ALL_MAX, list, |_| false);
+        assert_eq!(dirs(all), vec!["/r", "/r/src", "/r/src/util"], "target/ is ignored: not opened");
+        let no_links = expand_all(Path::new("/r"), EXPAND_ALL_MAX, list, |p| p.ends_with("util"));
+        assert_eq!(dirs(no_links), vec!["/r", "/r/src"]);
+        assert_eq!(dirs(expand_all(Path::new("/r"), 0, list, |_| false)), vec!["/r"]);
+    }
+
+    #[test]
+    fn collapse_all_forgets_everything_under_the_root() {
+        let mut s = state(&["/r/src", "/r/src/util", "/other/x"], None);
+        assert!(collapse_all(Path::new("/r"), &mut s));
+        assert_eq!(s.expanded, state(&["/other/x"], None).expanded);
+        assert!(!collapse_all(Path::new("/r"), &mut s));
     }
 
     #[test]

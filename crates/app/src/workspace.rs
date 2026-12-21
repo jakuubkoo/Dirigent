@@ -626,6 +626,8 @@ pub struct Workspace {
     /// Listing requests in flight: directory → request id (only the newest applies).
     tree_pending: HashMap<PathBuf, u64>,
     tree_req: u64,
+    /// Expand all, reading the tree off the UI thread (dropped: cancelled, by collapse all or another tab).
+    _expand_all: Option<Task<()>>,
     /// The active tab's flattened rows for that root; None = rebuild on the next sync.
     tree_rows: Option<(PathBuf, Arc<Vec<Row>>)>,
     /// Status marks for (root, status Arc pointer).
@@ -795,6 +797,7 @@ impl Workspace {
             tree_cache: Default::default(),
             tree_pending: HashMap::new(),
             tree_req: 0,
+            _expand_all: None,
             tree_rows: None,
             tree_marks: None,
             dir_watcher,
@@ -4624,6 +4627,50 @@ impl Workspace {
                 self.sync_files(false, cx);
             }
         }
+    }
+
+    /// The Files header's chevron, like VS Code's collapse all: with any folder open, every folder closes; with
+    /// none open, every folder that isn't ignored opens (listed off the UI thread, up to `EXPAND_ALL_MAX`).
+    pub fn toggle_tree_all(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        let Some(root) = Self::tree_root(t) else { return };
+        let any_open = self.tree_rows.as_ref().is_some_and(|(r, rows)| *r == root && rows.iter().any(|r| r.expanded));
+        if any_open {
+            self._expand_all = None;
+            if file_tree::collapse_all(&root, &mut t.tree) {
+                self.tree_rows = None;
+                self.mark_dirty(cx);
+            }
+            self.sync_files(false, cx);
+            return;
+        }
+        let tab_id = t.id;
+        self._expand_all = Some(cx.spawn(async move |this, cx| {
+            let r = root.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    file_tree::expand_all(&r, file_tree::EXPAND_ALL_MAX, |d| git::list_dir(d).ok(), |p| p.is_symlink())
+                })
+                .await;
+            let _ = this.update(cx, |w, cx| {
+                let Some(t) = w.tabs.get_mut(w.active).filter(|t| t.id == tab_id) else { return };
+                if Self::tree_root(t).as_ref() != Some(&root) {
+                    return; // the session moved meanwhile
+                }
+                for (dir, listing) in found {
+                    if dir != root {
+                        t.tree.expanded.insert(dir.clone());
+                    }
+                    w.tree_pending.remove(&dir);
+                    w.tree_cache.insert(dir, Arc::new(listing));
+                }
+                w._expand_all = None;
+                w.tree_rows = None;
+                w.mark_dirty(cx);
+                w.sync_files(false, cx);
+            });
+        }));
     }
 
     pub fn toggle_show_ignored(&mut self, cx: &mut Context<Self>) {

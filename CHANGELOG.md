@@ -8,6 +8,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Expand / collapse all folders in the Files panel: the chevron next to the eye in its header opens every folder
+  when none is open (ignored ones like `target/` stay closed; up to 500, listed off the UI thread) and closes them
+  all when any is open, like VS Code's collapse all.
 - Database panel (#99): a new dock tab browses a MySQL or MariaDB database. It fills the connection in from the
   project's `.env` (`DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`); edit
   it, then Connect. It lists the databases and their tables; a table opens over the terminal, 200 rows a page. The

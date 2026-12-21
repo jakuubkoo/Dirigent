@@ -203,6 +203,23 @@ impl Render for FilesPanel {
             .text_color(t.text.muted)
             .child(ui::icon(icon::FOLDER_OPEN, 12., t.text.dim))
             .child(div().flex_1().min_w_0().truncate().child(root_name.unwrap_or_default()))
+            .child({
+                // Like VS Code's collapse all: any folder open closes them all, none open opens them all.
+                let any_open = d.rows.iter().any(|r| r.expanded);
+                let ws = ws.clone();
+                div()
+                    .id("toggle-all-folders")
+                    .flex_none()
+                    .p(z(space::XXS))
+                    .rounded(z(radius::SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg.hover))
+                    .child(ui::icon(if any_open { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN }, 14., t.text.dim))
+                    .tooltip(tip(if any_open { "Collapse all folders" } else { "Expand all folders" }))
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        let _ = ws.update(cx, |w, cx| w.toggle_tree_all(cx));
+                    })
+            })
             .child(
                 div()
                     .id("toggle-ignored")
