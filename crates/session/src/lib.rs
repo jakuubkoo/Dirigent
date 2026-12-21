@@ -667,10 +667,10 @@ impl Session {
         if !taps.is_empty() {
             // The program redraws for the new size relative to the grid it reflowed: the viewer gets that grid too.
             let screen = snapshot::redraw(&term);
-            drop(term);
             tap(&mut taps, Feed::Resize(new));
             tap(&mut taps, Feed::Redraw(screen));
         }
+        drop(term); // `open_history` locks it
         drop(taps);
         if let Some(offset) = was
             && self.open_history()
@@ -949,7 +949,9 @@ mod tests {
         assert!(s.wakeups.try_recv().is_ok(), "visible session must signal a wakeup");
         assert!(s.resize(Size { cols: 20, rows: 3, ..SIZE }));
         assert!(!s.resize(Size { cols: 20, rows: 3, ..SIZE }), "same size is a no-op");
-        assert_eq!((s.term.lock().columns(), s.term.lock().screen_lines()), (20, 3));
+        let term = s.term.lock();
+        assert_eq!((term.columns(), term.screen_lines()), (20, 3));
+        drop(term);
         // A viewer elsewhere: the smaller of each side, here too after this side resizes; its own again once it left.
         assert!(s.resize_for_viewer(Some((12, 9)), true));
         assert_eq!((s.size().cols, s.size().rows), (12, 3));
@@ -962,6 +964,24 @@ mod tests {
         assert_eq!((s.size().cols, s.size().rows), (12, 9));
         s.write(b"");
         assert_eq!((s.size().cols, s.size().rows), (30, 2));
+    }
+
+    /// Scrolled up into history on disk, which is replayed at the new width: once a deadlock on the terminal's lock.
+    #[test]
+    #[cfg(unix)]
+    fn resizing_while_scrolled_into_history() {
+        let disk = std::env::temp_dir().join(format!("dirigent-resize-{}", std::process::id()));
+        let lines = spill::RAM_ROWS * 2;
+        let s =
+            Session::spawn_command(sh(&format!("sleep 0.3; seq 1 {lines}; sleep 5")), Path::new("/"), SIZE).unwrap();
+        s.set_options(lines * 2, Default::default(), Some(&disk));
+        wait_until("output", || grid_text(&s).contains(&lines.to_string()));
+        wait_until("history", || s.show_history());
+        s.scroll(10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || tx.send(s.resize(Size { cols: 20, rows: 3, ..SIZE })));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true), "resize never returned");
+        let _ = std::fs::remove_dir_all(&disk);
     }
 
     #[test]
