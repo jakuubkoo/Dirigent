@@ -278,20 +278,28 @@ pub struct Client {
 }
 
 /// The system `ssh` forwarding a local port to the database (its keys, agent and `~/.ssh/config`; no password
-/// prompt). Killed when dropped; on Windows also when Dirigent dies (a job object). ponytail: on Linux a crashed
-/// Dirigent leaves it running until its connection drops; PR_SET_PDEATHSIG if that matters.
+/// prompt): Windows' own, or the distro's for a project in WSL (its `~/.ssh`), Linux's under `GUARD`. Ends when
+/// dropped and when Dirigent dies (a job object on Windows, `GUARD`'s stdin elsewhere).
 struct Tunnel {
     child: std::process::Child,
+    /// `GUARD`'s stdin: closing it (drop, or Dirigent dying) ends ssh.
+    stdin: Option<std::process::ChildStdin>,
     #[cfg(windows)]
     _job: Option<hook::shim::win::Job>,
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        drop(self.stdin.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
+
+/// `sh -c GUARD sh <ssh args>`: runs ssh until it exits or our end of stdin closes. Killing `wsl.exe` (or a
+/// Linux `sh`) wouldn't reach ssh; a closed pipe does, even when Dirigent crashes. (An `&` job's stdin is
+/// /dev/null, hence fd 3.)
+const GUARD: &str = r#"exec 3<&0; ssh "$@" </dev/null & p=$!; (read _ <&3; kill $p 2>/dev/null) & wait $p"#;
 
 /// ssh's arguments: forward `127.0.0.1:local` to `host:port` (as `dest` sees it), never prompt. `dest` can't be an
 /// option (`-oProxyCommand=…` would run a command).
@@ -309,16 +317,33 @@ pub fn ssh_args(dest: &str, local: u16, host: &str, port: u16) -> Result<Vec<Str
     Ok(args)
 }
 
-/// Starts the tunnel; returns once its local port accepts connections (or ssh's error when it exits).
-fn tunnel(t: &Target) -> Result<(Tunnel, u16), String> {
+/// Starts the tunnel (in `dir`'s distro for a WSL project); returns once its local port accepts connections (or
+/// ssh's error when it exits).
+fn tunnel(t: &Target, dir: Option<&Path>) -> Result<(Tunnel, u16), String> {
     use std::io::BufRead;
     let local = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map_err(|e| format!("SSH: no free local port ({e})"))?
         .port();
-    let mut child = git::cmd("ssh")
-        .args(ssh_args(&t.ssh, local, &t.host, t.port)?)
-        .stdin(std::process::Stdio::null())
+    let args = ssh_args(&t.ssh, local, &t.host, t.port)?;
+    let guarded = match dir.and_then(|d| git::wsl::command(d, "sh")) {
+        Some(c) => Some(c),
+        None if cfg!(unix) => Some(git::cmd("sh")),
+        None => None,
+    };
+    let mut cmd = match guarded {
+        Some(mut c) => {
+            c.args(["-c", GUARD, "sh"]).stdin(std::process::Stdio::piped());
+            c
+        }
+        None => {
+            let mut c = git::cmd("ssh");
+            c.stdin(std::process::Stdio::null());
+            c
+        }
+    };
+    let mut child = cmd
+        .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -340,6 +365,7 @@ fn tunnel(t: &Target) -> Result<(Tunnel, u16), String> {
         });
     }
     let mut tunnel = Tunnel {
+        stdin: child.stdin.take(),
         #[cfg(windows)]
         _job: hook::shim::win::kill_with_us(&child),
         child,
@@ -379,11 +405,11 @@ fn ssh_error(dest: &str, e: &str) -> String {
 
 /// Connects read-only: the session refuses writes (`SET SESSION TRANSACTION READ ONLY`), and statements stop after
 /// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`). Through an SSH tunnel if `t.ssh`.
-pub fn connect(t: &Target) -> Result<Client, String> {
+pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
     let (tunnel, host, port) = match t.ssh.trim() {
         "" => (None, t.host.clone(), t.port),
         _ => {
-            let (tunnel, port) = tunnel(t)?;
+            let (tunnel, port) = tunnel(t, dir)?;
             (Some(tunnel), "127.0.0.1".to_string(), port)
         }
     };
@@ -643,6 +669,44 @@ mod tests {
         assert_eq!(Saved::of(&t).key(), "app@db.example.com:3307");
         let t = Target { ssh: "deploy@bastion".into(), ..t };
         assert_eq!(Saved::of(&t).key(), "app@db.example.com:3307 via deploy@bastion");
+    }
+
+    /// Closing the guard's stdin (Dirigent dropping the tunnel, or dying) ends ssh, and the guard with it.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_ends_ssh_when_its_stdin_closes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!("dirigent-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ssh");
+        std::fs::write(&fake, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        let mut guard = std::process::Command::new("sh")
+            .args(["-c", GUARD, "sh", "-N"])
+            .env("PATH", path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid_file = dir.join("ssh.pid");
+        let t = Instant::now();
+        let pid = loop {
+            match std::fs::read_to_string(&pid_file) {
+                Ok(p) if p.ends_with('\n') => break p.trim().to_string(),
+                _ if t.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(20)),
+                _ => panic!("the fake ssh didn't start"),
+            }
+        };
+        drop(guard.stdin.take());
+        let t = Instant::now();
+        while guard.try_wait().unwrap().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "the guard outlived its stdin");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let alive = std::process::Command::new("kill").args(["-0", &pid]).status().unwrap().success();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!alive, "ssh outlived the guard");
     }
 
     #[test]

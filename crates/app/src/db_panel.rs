@@ -182,6 +182,8 @@ impl DbPanel {
         let wanted = t.db.clone();
         // The saved connection's password, unless one was typed over it.
         let key = (self.from_saved && t.pass.is_empty()).then(|| db::Saved::of(&t).key());
+        // A WSL project tunnels with the distro's ssh (its keys and config).
+        let dir = self.project.clone();
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -190,7 +192,7 @@ impl DbPanel {
                     if let Some(key) = key {
                         t.pass = crate::keyring::read(&key).await?.unwrap_or_default();
                     }
-                    let mut c = db::connect(&t)?;
+                    let mut c = db::connect(&t, dir.as_deref())?;
                     let dbs = c.databases()?;
                     Ok::<_, String>((c, dbs, t))
                 })
