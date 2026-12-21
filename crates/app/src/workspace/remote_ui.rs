@@ -29,6 +29,11 @@ pub(super) struct Remote {
     pub shown: bool,
     /// The Sessions panel lists the host's sessions (its server tab) instead of the local ones.
     pub list: bool,
+    /// The session last shown: attached again after a reconnect.
+    last: Option<u64>,
+    /// Reconnects since the last working connection (the next one waits longer), and the timer for the next one.
+    retries: u32,
+    _retry: Option<Task<()>>,
     _task: Task<()>,
 }
 
@@ -65,9 +70,13 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn connect_remote(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.remote = None;
-        let (client, status, task) = match Client::connect(&dest) {
+    /// ssh to `dest` running the attach helper, its events coming to `remote_event`.
+    fn start_client(
+        dest: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<Arc<Client>>, Option<String>, Task<()>) {
+        match Client::connect(dest) {
             Ok((client, events)) => {
                 let task = cx.spawn_in(window, async move |this, cx| {
                     while let Ok(ev) = events.recv().await {
@@ -79,7 +88,12 @@ impl Workspace {
                 (Some(Arc::new(client)), Some(format!("Connecting to {dest}…")), task)
             }
             Err(e) => (None, Some(e), Task::ready(())),
-        };
+        }
+    }
+
+    pub(super) fn connect_remote(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote = None;
+        let (client, status, task) = Self::start_client(&dest, window, cx);
         self.remote = Some(Remote {
             dest,
             client,
@@ -92,9 +106,22 @@ impl Workspace {
             status,
             shown: true,
             list: true,
+            last: None,
+            retries: 0,
+            _retry: None,
             _task: task,
         });
         self.drop_overlay();
+        cx.notify();
+    }
+
+    /// The connection again, keeping what is shown (Reconnect, or on its own after the connection broke).
+    pub(super) fn reconnect_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dest) = self.remote.as_ref().filter(|r| r.client.is_none()).map(|r| r.dest.clone()) else { return };
+        let (client, status, task) = Self::start_client(&dest, window, cx);
+        if let Some(r) = &mut self.remote {
+            (r.client, r.status, r._task, r._retry) = (client, status, task, None);
+        }
         cx.notify();
     }
 
@@ -337,7 +364,10 @@ impl Workspace {
                 if r.view.as_ref().is_some_and(|(t, _)| !list.iter().any(|i| i.id == *t)) {
                     r.view = None;
                 }
-                let first = (r.view.is_none() && r.want.is_none()).then(|| list.first().map(|i| i.id)).flatten();
+                r.retries = 0;
+                // The one shown before a reconnect, else the first.
+                let pick = r.last.filter(|l| list.iter().any(|i| i.id == *l)).or(list.first().map(|i| i.id));
+                let first = (r.view.is_none() && r.want.is_none()).then_some(pick).flatten();
                 // Its agent now needs you or finished: notified as a local one would be.
                 let mut notices = Vec::new();
                 for s in &list {
@@ -396,6 +426,7 @@ impl Workspace {
                     v.resize_to(self.applied);
                 });
                 r.view = Some((tab, view));
+                r.last = Some(tab);
                 if r.shown {
                     self.focus_main(window, cx);
                 }
@@ -415,7 +446,20 @@ impl Workspace {
                 r.client = None;
                 r.want = None;
                 r.view = None; // its terminal would offer a restart
-                r.status = Some(if why.is_empty() { "Disconnected".into() } else { why });
+                let why = if why.is_empty() { "Disconnected".to_string() } else { why };
+                // Tried again on its own (a laptop asleep, Wi-Fi gone), waiting longer each time; not when the two
+                // Dirigents can't talk (versions) or ssh can't run.
+                if why.contains("update both") || why.starts_with("can't run ssh") {
+                    r.status = Some(why);
+                } else {
+                    let wait = [2, 5, 10, 30][r.retries.min(3) as usize];
+                    r.retries += 1;
+                    r.status = Some(format!("{why} · reconnecting in {wait} s"));
+                    r._retry = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(wait)).await;
+                        let _ = this.update_in(cx, |w, window, cx| w.reconnect_remote(window, cx));
+                    }));
+                }
             }
         }
         cx.notify();
@@ -484,9 +528,7 @@ impl Workspace {
                 .when(!on, |d| {
                     d.child(action("remote-reconnect", icon::REFRESH, "Reconnect").on_click(cx.listener(
                         |w, _: &ClickEvent, window, cx| {
-                            if let Some(dest) = w.remote.as_ref().map(|r| r.dest.clone()) {
-                                w.connect_remote(dest, window, cx);
-                            }
+                            w.reconnect_remote(window, cx);
                         },
                     )))
                 })
@@ -562,9 +604,7 @@ impl Workspace {
             .when(r.client.is_none(), |d| {
                 d.child(ui::button("remote-reconnect-h", "Reconnect", true, true).on_click(cx.listener(
                     |w, _: &ClickEvent, window, cx| {
-                        if let Some(dest) = w.remote.as_ref().map(|r| r.dest.clone()) {
-                            w.connect_remote(dest, window, cx);
-                        }
+                        w.reconnect_remote(window, cx);
                     },
                 )))
             })
