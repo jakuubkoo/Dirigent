@@ -1961,8 +1961,14 @@ impl Workspace {
         i
     }
 
-    /// Ctrl+Shift+N: a new session in the active session's project (its group), no dialog.
+    /// Ctrl+Shift+N: a new session in the active session's project (its group), no dialog; with a host session shown,
+    /// one in its project there.
     fn new_in_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A host session on screen: a new one in its project there.
+        if let Some(r) = self.remote.as_ref().filter(|r| r.shown && r.client.is_some()) {
+            let root = r.attached().and_then(|a| r.sessions.iter().find(|s| s.id == a)).and_then(|s| s.root.clone());
+            return self.remote_new(root.unwrap_or_default(), window, cx);
+        }
         let Some(t) = self.tabs.get(self.active) else { return self.open_new_session(window, cx) };
         let dir = self.tab_group(self.active).unwrap_or_else(|| t.cwd.clone());
         self.new_session(dir, None, window, cx);
