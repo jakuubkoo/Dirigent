@@ -184,6 +184,9 @@ fn main() {
             eprintln!("dirigent: bundled fonts failed to load: {e}");
         }
         keys::bind(cx);
+        // No app menu (yet): Cmd+Q bound here, so it quits like every other Mac app.
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitApp, Some("Workspace"))]);
         // Wayland doesn't let clients place windows: only size + maximized/fullscreen take effect there.
         let window_bounds = match saved.window {
             // A size saved while minimized (older builds) opens at the default instead of the minimum.

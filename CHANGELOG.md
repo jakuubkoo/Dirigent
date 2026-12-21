@@ -8,6 +8,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- macOS on Apple Silicon (experimental): a `dirigent-macos-arm64.tar.gz` build from CI, started from a terminal.
+  Saved database passwords go to the Keychain, Cmd+C / Cmd+V copy and paste in the terminal, Cmd+Q quits, and
+  deleted files go to the Trash (macOS 15 or newer). No notifications or app bundle yet.
 - Database panel (#99): a new dock tab browses a MySQL or MariaDB database. It fills the connection in from the
   project's `.env` (`DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`); edit
   it, then Connect. It lists the databases and their tables; a table opens over the terminal, 200 rows a page. The

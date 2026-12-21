@@ -46,6 +46,14 @@ raw-window-handle = "0.6"
 # Saved database passwords in the Secret Service (keyring.rs): the same oo7 gpui uses, nothing new is built.
 oo7 = { git = "https://github.com/zed-industries/oo7", rev = "731c1215edb6905876c6137ab300428c7b8d7c13", default-features = false, features = ["async-std", "native_crypto"] }
 
+[target.'cfg(unix)'.dependencies]
+# Process liveness for the stale runtime-dir sweep (`kill(pid, 0)`; macOS has no /proc); already in the graph.
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Saved database passwords in the Keychain (keyring.rs): gpui's own macOS backend, nothing new is built.
+gpui_apple.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 # Process liveness for the stale runtime-dir sweep, console attach and the log handles; already in the graph.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_Security_Credentials"] }

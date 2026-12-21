@@ -30,6 +30,8 @@ use crate::window_chrome::{self, Chrome};
 actions!(
     dirigent,
     [
+        /// Cmd+Q on macOS (asks first while the editor has unsaved edits).
+        QuitApp,
         NewSession,
         NewInProject,
         NewTerminal,

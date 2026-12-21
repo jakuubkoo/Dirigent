@@ -105,6 +105,11 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_action(cx.listener(|w, _: &QuitApp, window, cx| {
+                if !w.ask_before_quit(window, cx) {
+                    cx.quit();
+                }
+            }))
             .on_action(cx.listener(|w, _: &NewSession, window, cx| w.open_new_session(window, cx)))
             .on_action(cx.listener(|w, _: &NewInProject, window, cx| w.new_in_project(window, cx)))
             .on_action(cx.listener(|w, _: &NewTerminal, window, cx| w.ctrl_t(window, cx)))

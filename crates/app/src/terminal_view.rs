@@ -276,6 +276,17 @@ impl TerminalView {
         self.blink_from = Instant::now();
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        // macOS: Cmd+C copies the selection, Cmd+V pastes text (Ctrl+V stays ^V for Claude Code's image paste).
+        #[cfg(target_os = "macos")]
+        if m.platform && !m.control && !m.alt && !m.shift && matches!(ks.key.as_str(), "c" | "v") {
+            if ks.key == "c" {
+                self.copy(cx);
+            } else {
+                self.paste_clipboard(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if m.platform {
             return;
         }
