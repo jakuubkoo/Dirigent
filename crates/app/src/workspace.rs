@@ -71,7 +71,7 @@ actions!(
 );
 
 const DIVIDER: f32 = 4.;
-const COLLAPSED: f32 = 10.;
+const COLLAPSED: f32 = 14.;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// The second option of claude's folder trust dialog (2.1.318), answered when we start claude in a new session.
