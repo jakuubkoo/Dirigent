@@ -1285,6 +1285,8 @@ mod tests {
         let (wrappers, user) = (d.join("wrap"), d.join("user"));
         std::fs::create_dir_all(&wrappers).unwrap();
         std::fs::create_dir_all(&user).unwrap();
+        // macOS: the temp dir is under the /var → /private/var link, and zsh reports the real path.
+        let d = d.canonicalize().unwrap();
         for (name, body) in ZSH_WRAPPERS {
             std::fs::write(wrappers.join(name), body).unwrap();
         }

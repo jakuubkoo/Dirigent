@@ -628,7 +628,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn output_cwd_and_resize() {
-        let dir = std::env::temp_dir();
+        // macOS: $PWD is the real path (/private/var/…), not the temp dir's /var link.
+        let dir = std::env::temp_dir().canonicalize().unwrap();
         let s = Session::spawn_command(sh("printf '%s-%s' \"$COLORTERM\" \"$PWD\"; sleep 2"), &dir, SIZE).unwrap();
         s.set_visible(true);
         let want = format!("truecolor-{}", dir.display().to_string().trim_end_matches('/'));
@@ -716,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // reads /proc
     fn drop_kills_shell_and_foreground_child() {
         let s = Session::spawn_command(sh("sleep 1000; true"), Path::new("/"), SIZE).unwrap();
         let pid = s.pid().unwrap();
