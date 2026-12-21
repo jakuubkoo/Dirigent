@@ -89,6 +89,7 @@ enum Key {
     Density,
     Ansi,
     DiskHistory,
+    RemoteFit,
 }
 
 enum Ctl {
@@ -187,6 +188,13 @@ const ITEMS: &[Item] = &[
         label: "Shell",
         desc: "What new sessions run. Automatic: PowerShell 7 when installed, else Windows PowerShell. Git Bash comes with Git for Windows.",
         ctl: Ctl::Choice(&["Automatic", "PowerShell 7", "Windows PowerShell", "Command Prompt", "Git Bash"]),
+    },
+    Item {
+        key: Key::RemoteFit,
+        cat: Cat::Terminal,
+        label: "Remote: fit both screens",
+        desc: "A session open here and on another machine (Remote: Connect…) gets the smaller screen's size, so both show all of it and the larger one has empty space around it. Off: it gets the size of the screen typed or clicked in last, and the other one shows it cut off or with empty space.",
+        ctl: Ctl::Toggle,
     },
     Item {
         key: Key::CtrlT,
@@ -432,6 +440,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::Accent => Val::Text(s.accent.clone().into()),
         Key::Ansi => Val::Text(s.ansi.clone().into()),
         Key::DiskHistory => Val::Bool(s.history_on_disk),
+        Key::RemoteFit => Val::Bool(s.remote_fit_both),
     }
 }
 
@@ -481,6 +490,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::Accent, Val::Text(t)) => s.accent = t.into(),
         (Key::Ansi, Val::Text(t)) => s.ansi = t.into(),
         (Key::DiskHistory, Val::Bool(b)) => s.history_on_disk = b,
+        (Key::RemoteFit, Val::Bool(b)) => s.remote_fit_both = b,
         _ => {}
     }
 }

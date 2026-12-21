@@ -220,8 +220,12 @@ pub struct Session {
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     size: Arc<Mutex<Size>>,
     taps: Taps,
-    /// The size this side's UI last asked for; typing here takes the PTY back to it after a viewer resized it.
+    /// The size this side's UI last asked for.
     wanted: Mutex<Option<Size>>,
+    /// An attached viewer's columns and rows (`resize_for_viewer`) and whether the terminal fits both sides (the
+    /// smaller of each), else it has the viewer's size until this side types or clicks. ponytail: one viewer; with
+    /// several the last one's size counts.
+    viewer_size: Mutex<Option<(u16, u16, bool)>>,
     /// A session mirrored from another machine (`remote`): resizing asks the host, whose answer arrives as
     /// `Feed::Resize`.
     ask_resize: Option<Box<dyn Fn(Size) + Send + Sync>>,
@@ -370,6 +374,7 @@ impl Session {
             size: size_shared,
             taps,
             wanted: Mutex::new(Some(size)),
+            viewer_size: Mutex::new(None),
             ask_resize: None,
         })
     }
@@ -436,6 +441,7 @@ impl Session {
             size: size_shared,
             taps: Arc::default(),
             wanted: Mutex::new(None),
+            viewer_size: Mutex::new(None),
             ask_resize: Some(ask_resize),
         })
     }
@@ -445,10 +451,39 @@ impl Session {
         Viewer { term: self.term.clone(), taps: self.taps.clone(), writer: self.writer.clone() }
     }
 
-    /// Resizes for a viewer elsewhere (its window, last active): until something is typed here again.
-    pub fn resize_for_viewer(&self, new: Size) -> bool {
-        let new = Size { cell_width: self.size().cell_width, cell_height: self.size().cell_height, ..new };
-        self.resize_now(new)
+    /// A viewer elsewhere has this many columns and rows (None: it left). `fit_both`: the terminal takes the smaller
+    /// of each side; else the viewer's size, until something is typed or clicked here.
+    pub fn resize_for_viewer(&self, viewer: Option<(u16, u16)>, fit_both: bool) -> bool {
+        *self.viewer_size.lock().unwrap() = viewer.filter(|&(c, r)| c > 0 && r > 0).map(|(c, r)| (c, r, fit_both));
+        let want = self.wanted.lock().unwrap().unwrap_or_else(|| self.size());
+        self.resize_now(self.fit(want))
+    }
+
+    /// `want` with an attached viewer's size applied.
+    fn fit(&self, want: Size) -> Size {
+        match *self.viewer_size.lock().unwrap() {
+            Some((c, r, true)) => Size { cols: want.cols.min(c), rows: want.rows.min(r), ..want },
+            Some((c, r, false)) => Size { cols: c, rows: r, ..want },
+            None => want,
+        }
+    }
+
+    /// Typed or clicked here: a viewer elsewhere that took the size (`resize_for_viewer` without `fit_both`) gives it
+    /// back; a session mirrored from another machine asks its host for this side's size again.
+    pub fn reclaim(&self) {
+        let Some(want) = *self.wanted.lock().unwrap() else { return };
+        match &self.ask_resize {
+            Some(ask) if self.size() != want => ask(want),
+            Some(_) => {}
+            None => {
+                let mut v = self.viewer_size.lock().unwrap();
+                if v.is_some_and(|(_, _, fit)| !fit) {
+                    *v = None;
+                    drop(v);
+                    self.resize_now(want);
+                }
+            }
+        }
     }
 
     /// Answers a prompt once: when `needle` (whitespace ignored, escapes stripped) appears in the output before
@@ -574,19 +609,9 @@ impl Session {
         true
     }
 
-    /// Typed input. Takes the size back from a viewer elsewhere that resized the session (the last one typing wins).
+    /// Typed input.
     pub fn write(&self, bytes: &[u8]) {
-        let wanted = *self.wanted.lock().unwrap();
-        if let Some(w) = wanted
-            && w != self.size()
-        {
-            match &self.ask_resize {
-                Some(ask) => ask(w),
-                None => {
-                    self.resize_now(w);
-                }
-            }
-        }
+        self.reclaim();
         let mut w = self.writer.lock().unwrap();
         let _ = w.write_all(bytes).and_then(|_| w.flush());
     }
@@ -596,14 +621,15 @@ impl Session {
         if new.cols == 0 || new.rows == 0 {
             return false;
         }
-        *self.wanted.lock().unwrap() = Some(new);
+        let before = self.wanted.lock().unwrap().replace(new);
         match &self.ask_resize {
-            Some(ask) if self.size() != new => {
+            // The host answers with the size that fits both sides, maybe smaller than this one: ask once per change.
+            Some(ask) if before != Some(new) => {
                 ask(new);
                 true
             }
             Some(_) => false,
-            None => self.resize_now(new),
+            None => self.resize_now(self.fit(new)),
         }
     }
 
@@ -849,12 +875,13 @@ mod tests {
         assert_eq!(s.size(), small, "the host's grid, this side's cells");
         s.write(b"x");
         assert_eq!(*typed.lock().unwrap(), b"x");
-        assert_eq!(asked.lock().unwrap().len(), 1, "already the wanted size");
-        // The host's own user resized it back: typing here asks again (the last one typing wins).
-        tx.send_blocking(Feed::Resize(Size { cols: 40, rows: 5, cell_width: 0, cell_height: 0 })).unwrap();
-        wait_until("resize", || s.term.lock().columns() == 40);
+        // The host is smaller: its size is shown, and the same size isn't asked for again.
+        tx.send_blocking(Feed::Resize(Size { cols: 15, rows: 5, cell_width: 0, cell_height: 0 })).unwrap();
+        wait_until("resize", || s.term.lock().columns() == 15);
+        assert!(!s.resize(small));
+        assert_eq!(asked.lock().unwrap().len(), 1, "asked once per size");
         s.write(b"y");
-        assert_eq!(asked.lock().unwrap().last(), Some(&small));
+        assert_eq!(asked.lock().unwrap().len(), 2, "typing here asks for this side's size again");
         drop(tx);
         wait_until("exit", || s.is_exited());
     }
@@ -897,8 +924,19 @@ mod tests {
         assert!(s.wakeups.try_recv().is_ok(), "visible session must signal a wakeup");
         assert!(s.resize(Size { cols: 20, rows: 3, ..SIZE }));
         assert!(!s.resize(Size { cols: 20, rows: 3, ..SIZE }), "same size is a no-op");
-        let term = s.term.lock();
-        assert_eq!((term.columns(), term.screen_lines()), (20, 3));
+        assert_eq!((s.term.lock().columns(), s.term.lock().screen_lines()), (20, 3));
+        // A viewer elsewhere: the smaller of each side, here too after this side resizes; its own again once it left.
+        assert!(s.resize_for_viewer(Some((12, 9)), true));
+        assert_eq!((s.size().cols, s.size().rows), (12, 3));
+        s.resize(Size { cols: 30, rows: 2, ..SIZE });
+        assert_eq!((s.size().cols, s.size().rows), (12, 2));
+        assert!(s.resize_for_viewer(None, true));
+        assert_eq!((s.size().cols, s.size().rows), (30, 2));
+        // Not fitting both: the viewer's size, until something is typed here.
+        assert!(s.resize_for_viewer(Some((12, 9)), false));
+        assert_eq!((s.size().cols, s.size().rows), (12, 9));
+        s.write(b"");
+        assert_eq!((s.size().cols, s.size().rows), (30, 2));
     }
 
     #[test]

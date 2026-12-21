@@ -50,6 +50,9 @@ pub struct Info {
     /// "5m": since the agent's last activity.
     #[serde(default)]
     pub ago: Option<String>,
+    /// "<1m": how long it's been in `state` (the session header's "Working · <1m").
+    #[serde(default)]
+    pub since: Option<String>,
     /// Changed files (when its agent ran), lines added, removed.
     #[serde(default)]
     pub changes: Option<(Option<u64>, u64, u64)>,
@@ -173,6 +176,7 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
 pub enum HostReq {
     List(std::sync::mpsc::Sender<Vec<Info>>),
     Viewer(u64, std::sync::mpsc::Sender<Option<Viewer>>),
+    /// The client's columns and rows for a session (0, 0: it detached).
     Resize(u64, u16, u16),
 }
 
@@ -229,8 +233,9 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
     }
     let mut attached: Option<(u64, Viewer, async_channel::Receiver<Feed>)> = None;
     let detach = |a: &mut Option<(u64, Viewer, async_channel::Receiver<Feed>)>| {
-        if let Some((_, _, feed)) = a.take() {
+        if let Some((tab, _, feed)) = a.take() {
             feed.close();
+            let _ = ui.send_blocking(HostReq::Resize(tab, 0, 0)); // gone: the host's own size again
         }
     };
     loop {

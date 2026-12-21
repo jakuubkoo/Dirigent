@@ -148,7 +148,7 @@ impl Workspace {
                     v.unix = true;
                     v
                 });
-                // Showing it here makes this side the active one: the host's terminal takes this size.
+                // The host fits its terminal to the smaller of its size and this one.
                 view.update(cx, |v, _| {
                     v.session.set_visible(true);
                     v.resize_to(self.applied);
@@ -260,7 +260,20 @@ impl Workspace {
     pub(super) fn remote_header(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
         let attached = r.view.as_ref().map(|(t, _)| *t).or(r.want);
-        let title = attached.and_then(|a| r.sessions.iter().find(|s| s.id == a)).map(|s| s.title.clone());
+        let info = attached.and_then(|a| r.sessions.iter().find(|s| s.id == a));
+        let title = info.map(|s| s.title.clone());
+        // Its agent's state, as the host's own header shows it.
+        let state = info.and_then(|s| {
+            use crate::remote::AgentState as A;
+            let (label, color) = match s.state {
+                A::Working => ("Working", t.state.working),
+                A::NeedsYou => ("Needs you", t.state.needs_you),
+                A::Done => ("Done", t.state.done),
+                A::Ready => ("Claude ready", t.text.muted),
+                A::None | A::Resumable => return None,
+            };
+            Some((color, s.since.as_ref().map_or(label.to_string(), |x| format!("{label} · {x}"))))
+        });
         div()
             .id("remote-header")
             .h(z(height::session_header()))
@@ -287,6 +300,16 @@ impl Workspace {
                     .text_color(t.text.dim)
                     .children(r.status.clone()),
             )
+            .children(state.map(|(color, text)| {
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .text_size(z(text_size::XS))
+                    .child(div().size(z(6.)).rounded_full().bg(color))
+                    .child(div().text_color(t.text.muted).child(text))
+            }))
             .when(r.client.is_none(), |d| {
                 d.child(ui::button("remote-reconnect-h", "Reconnect", true, true).on_click(cx.listener(
                     |w, _: &ClickEvent, window, cx| {

@@ -2725,9 +2725,10 @@ impl Workspace {
                 let _ = tx.send(view(self, id).map(|v| v.read(cx).session.viewer()));
             }
             HostReq::Resize(id, cols, rows) => {
+                let fit = self.settings.remote_fit_both;
                 if let Some(v) = view(self, id) {
                     v.update(cx, |v, cx| {
-                        if v.session.resize_for_viewer(Size { cols, rows, ..self.applied }) {
+                        if v.session.resize_for_viewer((cols > 0).then_some((cols, rows)), fit) {
                             cx.notify();
                         }
                     });

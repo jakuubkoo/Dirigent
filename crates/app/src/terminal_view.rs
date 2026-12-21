@@ -541,6 +541,7 @@ impl TerminalView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.reclaim(); // a click here, like typing, can take the size back from the other machine
         window.focus(&self.focus, cx);
         if self.session.is_exited() {
             return;

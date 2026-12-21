@@ -44,7 +44,8 @@ All notable changes to Dirigent are recorded here. The format follows
   (projects, branch, agent state, changes), the picked one runs live under a REMOTE header, and what you type goes
   to it. Over `ssh` only (your keys and agent, no password prompt, no new port); the host runs the
   installed `dirigent-hook attach` (a Windows host: ssh into its WSL). Sessions keep running on the host when you
-  disconnect. The terminal takes the size of the side that typed last.
+  disconnect. The terminal fits the smaller screen, so both show all of it (Settings, Terminal: "Remote: fit both
+  screens"; off, the side typed or clicked in last gets its size). The terminal header shows the agent's state.
 
 ## [0.7.0] - 2026-12-19
 

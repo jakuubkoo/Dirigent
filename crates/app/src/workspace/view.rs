@@ -685,6 +685,7 @@ impl Workspace {
                     state,
                     unseen: agent.unseen,
                     ago: agent.last_activity.map(|a| ui::fmt_ago(now - a)),
+                    since: agent.state_since.map(|s| fmt_for(now - s)),
                     changes,
                 });
             }
