@@ -2582,7 +2582,16 @@ impl Workspace {
 
     fn open_from_notification(&mut self, click: notify::Click, window: &mut Window, cx: &mut Context<Self>) {
         crate::perf::event_with(|| format!("notification click: tab {} (token: {})", click.tab, click.token.is_some()));
-        if let Some(i) = self.tabs.iter().position(|t| t.id as u32 == click.tab) {
+        if click.tab & remote_ui::REMOTE_NOTICE != 0 {
+            // A session on the connected host.
+            let id = (click.tab & !remote_ui::REMOTE_NOTICE) as u64;
+            if let Some(tab) = self.remote.as_ref().and_then(|r| r.sessions.iter().find(|s| s.id as u32 == id as u32)) {
+                let tab = tab.id;
+                self.show_remote_list(true, cx);
+                self.show_remote(true, window, cx);
+                self.remote_attach(tab, cx);
+            }
+        } else if let Some(i) = self.tabs.iter().position(|t| t.id as u32 == click.tab) {
             self.activate(i, window, cx);
         }
         notify::raise(window, click.token.as_deref());

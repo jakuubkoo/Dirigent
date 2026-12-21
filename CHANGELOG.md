@@ -49,6 +49,7 @@ All notable changes to Dirigent are recorded here. The format follows
   status bar that machine's Claude limits, and the screen is drawn again from the host while it changes, so it
   can't stay garbled.
   A `+` on a project there (or on the host's row) starts a new session on that machine and shows it.
+  Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
 
 ## [0.7.0] - 2026-12-19
 

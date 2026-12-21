@@ -5,7 +5,7 @@
 use gpui::{ClickEvent, FontWeight, StyleRefinement, div};
 
 use super::*;
-use crate::remote::{Client, Event, Info, Msg};
+use crate::remote::{AgentState, Client, Event, Info, Msg};
 use crate::theme::{height, radius, space, text_size, z};
 use crate::ui::{self, icon};
 
@@ -28,6 +28,9 @@ pub(super) struct Remote {
     pub list: bool,
     _task: Task<()>,
 }
+
+/// Set in a notification's tab id for a session on the connected host (its id in the low bits).
+pub(super) const REMOTE_NOTICE: u32 = 1 << 31;
 
 /// `Remote::want` while a new session is starting on the host: whichever arrives is it.
 const NEW: u64 = u64::MAX;
@@ -142,7 +145,33 @@ impl Workspace {
                     r.view = None;
                 }
                 let first = (r.view.is_none() && r.want.is_none()).then(|| list.first().map(|i| i.id)).flatten();
+                // Its agent now needs you or finished: notified as a local one would be.
+                let mut notices = Vec::new();
+                for s in &list {
+                    let was = r.sessions.iter().find(|o| o.id == s.id).map(|o| o.state);
+                    let state = match s.state {
+                        AgentState::NeedsYou => crate::agent::State::NeedsYou,
+                        AgentState::Done => crate::agent::State::Done,
+                        _ => continue,
+                    };
+                    let looking = r.shown && r.attached() == Some(s.id);
+                    if was.is_some_and(|w| w != s.state)
+                        && crate::notify::should_notify(state, self.window_active, looking, self.settings.notifications)
+                    {
+                        let urgent = s.state == AgentState::NeedsYou;
+                        notices.push(crate::notify::Notice {
+                            tab: REMOTE_NOTICE | (s.id as u32 & !REMOTE_NOTICE),
+                            title: format!("{} · {}", s.title.chars().take(60).collect::<String>(), r.dest),
+                            body: if urgent { "Needs your input" } else { "Finished" }.into(),
+                            urgent,
+                            sound: self.settings.notifications.sound,
+                        });
+                    }
+                }
                 r.sessions = list;
+                for n in notices {
+                    self.notifier.show(n, cx);
+                }
                 if let Some(tab) = first {
                     self.remote_attach(tab, cx);
                 }
