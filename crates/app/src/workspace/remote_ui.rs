@@ -1,10 +1,12 @@
-//! Remote mode's UI (`crate::remote`): the Connect… dialog, the host's sessions as a REMOTE group in the Sessions
-//! panel, and the attached one's terminal in the main area under a REMOTE header. A click on a local session shows
+//! Remote mode's UI (`crate::remote`): the Connect… dialog, the host's sessions in the Sessions panel, and
+//! the attached one's terminal in the main area under a header naming the host. A click on a local session shows
 //! it again.
 
-use gpui::{ClickEvent, FontWeight, StyleRefinement, div};
+use gpui::{ClickEvent, FontWeight, StyleRefinement, UniformListScrollHandle, div, uniform_list};
 
+use super::remote_code::{self, Code};
 use super::*;
+use crate::git_panel::{bar_button, shrink};
 use crate::remote::{AgentState, Client, Event, Info, Msg};
 use crate::theme::{height, radius, space, text_size, z};
 use crate::ui::{self, icon};
@@ -19,11 +21,22 @@ pub(super) struct Remote {
     /// The attached session's changed files (the Changes panel while this host is shown), and the diff picked there.
     pub changes: Option<crate::remote::Changes>,
     pub diff: Option<crate::remote::FileDiff>,
-    /// The Files panel's directory there, and the file opened from it (shown over the terminal like a diff).
-    pub dir: Option<crate::remote::DirList>,
+    /// The Files panel's tree there: the session it is of, its directories read so far by path, the expanded ones.
+    pub tree_of: Option<u64>,
+    pub dirs: HashMap<String, crate::remote::DirList>,
+    pub expanded: HashSet<String>,
+    tree_scroll: UniformListScrollHandle,
+    /// The file opened there (shown over the terminal like a diff), and the line to show first.
     pub file: Option<crate::remote::FileText>,
+    goto: Option<u32>,
+    /// `file`'s or `diff`'s lines once they are here.
+    code: Option<Arc<Code>>,
+    code_scroll: UniformListScrollHandle,
     /// A commit or push there: running (None) or what git said (worked, text).
     pub git: Option<Option<(bool, String)>>,
+    /// The Search panel's query running there: its id, and where its results go.
+    pub search: Option<(u64, async_channel::Sender<crate::remote::Found>)>,
+    pub search_id: u64,
     /// The attached session and its terminal.
     pub view: Option<(u64, Entity<TerminalView>)>,
     /// Asked for, snapshot not here yet.
@@ -54,6 +67,47 @@ impl Remote {
     /// The session shown or being attached.
     pub fn attached(&self) -> Option<u64> {
         self.view.as_ref().map(|(t, _)| *t).or(self.want)
+    }
+
+    /// What is open over the terminal: a file or a diff of the shown session (its path, whether a diff).
+    fn open(&self) -> Option<(&str, bool)> {
+        let on = self.attached();
+        let diff = self.diff.as_ref().filter(|d| Some(d.tab) == on).map(|d| (d.path.as_str(), true));
+        diff.or(self.file.as_ref().filter(|f| Some(f.tab) == on).map(|f| (f.rel.as_str(), false)))
+    }
+
+    fn set_code(&mut self, code: Option<Code>) {
+        if code.is_none() {
+            self.code_scroll = UniformListScrollHandle::new();
+        }
+        self.code = code.map(Arc::new);
+    }
+
+    /// The Files panel's rows: (depth, path, name, is a directory, ignored).
+    fn tree(&self) -> Vec<(usize, String, String, bool, bool)> {
+        fn add(r: &Remote, rel: &str, depth: usize, out: &mut Vec<(usize, String, String, bool, bool)>) {
+            let Some(d) = r.dirs.get(rel) else { return };
+            for (name, is_dir, ignored) in &d.entries {
+                let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                let open = *is_dir && r.expanded.contains(&path);
+                out.push((depth, path.clone(), name.clone(), *is_dir, *ignored));
+                if open {
+                    add(r, &path, depth + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        add(self, "", 0, &mut out);
+        out
+    }
+
+    /// Reads the tree's shown directories (again).
+    fn read_tree(&self) {
+        let (Some(tab), Some(c)) = (self.tree_of, &self.client) else { return };
+        c.send(&Msg::ListDir(tab, String::new()));
+        for rel in &self.expanded {
+            c.send(&Msg::ListDir(tab, rel.clone()));
+        }
     }
 }
 
@@ -108,9 +162,17 @@ impl Workspace {
             limits: (None, None),
             changes: None,
             diff: None,
-            dir: None,
+            tree_of: None,
+            dirs: HashMap::new(),
+            expanded: HashSet::new(),
+            tree_scroll: UniformListScrollHandle::new(),
             file: None,
+            goto: None,
+            code: None,
+            code_scroll: UniformListScrollHandle::new(),
             git: None,
+            search: None,
+            search_id: 0,
             view: None,
             want: None,
             status,
@@ -174,6 +236,7 @@ impl Workspace {
                 // Shown with its lines once they arrive.
                 r.diff = Some(crate::remote::FileDiff { tab, path, ..Default::default() });
                 r.file = None;
+                r.set_code(None);
                 r.shown = true;
             }
             _ => r.diff = None,
@@ -196,9 +259,61 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The branch picker's choice on the host: b'l' local, b'r' remote (tracking), b'c' new.
+    pub(super) fn remote_switch(
+        &mut self,
+        tab: u64,
+        how: u8,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_modal(window, cx);
+        let Some(r) = &mut self.remote else { return };
+        if let Some(c) = &r.client {
+            c.send(&Msg::Switch(tab, how, name));
+            r.git = Some(None);
+        }
+        cx.notify();
+    }
+
+    /// The Search panel's query on the host while a host session is shown: None when it isn't (search here).
+    pub fn remote_search(&mut self, q: &git::search::Query) -> Option<async_channel::Receiver<crate::remote::Found>> {
+        let r = self.remote.as_mut().filter(|r| r.shown)?;
+        let (tab, c) = (r.attached()?, r.client.as_ref()?);
+        r.search_id += 1;
+        let req = crate::remote::SearchReq {
+            id: r.search_id,
+            text: q.text.clone(),
+            regex: q.regex,
+            case: q.case,
+            word: q.word,
+        };
+        c.send(&Msg::Search(tab, req));
+        let (tx, rx) = async_channel::bounded(1);
+        r.search = Some((r.search_id, tx));
+        Some(rx)
+    }
+
+    /// The Commit all… dialog's Commit (Enter); without a message it stays open.
+    pub(super) fn remote_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::RemoteCommit { edit }) = &self.modal else { return };
+        let message = edit.text.trim().to_string();
+        if !message.is_empty() {
+            self.modal = None;
+            self.remote_git(Some(message), window, cx);
+        }
+    }
+
     /// The dialog behind Commit all….
-    pub(super) fn remote_commit_view(&self, card: gpui::Div, edit: &LineEdit) -> gpui::AnyElement {
+    pub(super) fn remote_commit_view(
+        &self,
+        card: gpui::Div,
+        edit: &LineEdit,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let t = theme::get();
+        let ready = !edit.text.trim().is_empty();
         let dest = self.remote.as_ref().map_or("", |r| r.dest.as_str());
         card.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Commit every change on {dest}")))
             .child(
@@ -207,27 +322,44 @@ impl Workspace {
                 ),
             )
             .child(super::view::text_field(edit))
-            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child("Enter to commit · Esc to cancel"))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(z(space::SM))
+                    .child(
+                        ui::button("remote-commit-cancel", "Cancel", false, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                    )
+                    .child(ui::button("remote-commit-ok", "Commit", true, ready).when(ready, |b| {
+                        b.on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_commit(window, cx)))
+                    })),
+            )
             .into_any_element()
     }
 
-    /// The Files panel's directory `rel` on the host (a click on a folder, or up).
-    pub(super) fn remote_cd(&mut self, rel: String, cx: &mut Context<Self>) {
-        let Some(r) = &self.remote else { return };
-        if let (Some(tab), Some(c)) = (r.attached(), &r.client) {
-            c.send(&Msg::ListDir(tab, rel));
+    /// A click on a folder in the Files panel: opens or closes it.
+    fn remote_toggle_dir(&mut self, rel: String, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.remote else { return };
+        if !r.expanded.remove(&rel) {
+            if let (Some(tab), Some(c)) = (r.tree_of, &r.client) {
+                c.send(&Msg::ListDir(tab, rel.clone()));
+            }
+            r.expanded.insert(rel);
         }
         cx.notify();
     }
 
-    /// A file there over the terminal; `None` closes it.
-    pub(super) fn remote_open(&mut self, rel: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// A file there over the terminal (at a line, 1-based); `None` closes it.
+    pub fn remote_open(&mut self, rel: Option<String>, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
         match (rel, r.attached(), &r.client) {
             (Some(rel), Some(tab), Some(c)) => {
                 c.send(&Msg::ReadFile(tab, rel.clone()));
                 r.file = Some(crate::remote::FileText { tab, rel, ..Default::default() });
                 r.diff = None;
+                r.goto = line;
+                r.set_code(None);
                 r.shown = true;
             }
             _ => r.file = None,
@@ -236,124 +368,81 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The Files panel while the host is shown: the attached session's directory there.
+    /// The Files panel while the host is shown: the attached session's directory there, as the local tree looks.
     pub(super) fn remote_files(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
-        let Some(d) = r.dir.as_ref().filter(|d| Some(d.tab) == r.attached()) else {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(z(text_size::SM))
-                .text_color(t.text.dim)
-                .child("Pick a session on the host")
-                .into_any_element();
+        let Some(root) = r.dirs.get("").filter(|_| r.tree_of.is_some() && r.tree_of == r.attached()) else {
+            return ui::note(match (&r.client, r.attached()) {
+                (None, _) => "Not connected",
+                (_, Some(_)) => "Loading…",
+                _ => "Pick a session on the host",
+            })
+            .into_any_element();
         };
-        let open = r.file.as_ref().map(|f| f.rel.as_str());
-        let join = |name: &str| if d.rel.is_empty() { name.to_string() } else { format!("{}/{name}", d.rel) };
-        let up = (!d.rel.is_empty()).then(|| d.rel.rsplit_once('/').map_or(String::new(), |(p, _)| p.to_string()));
-        let rows = d.entries.iter().enumerate().map(|(i, (name, is_dir, ignored))| {
-            let rel = join(name);
-            let active = open == Some(rel.as_str());
-            let is_dir = *is_dir;
-            div()
-                .id(("remote-entry", i))
-                .flex()
-                .items_center()
-                .gap(z(space::SM))
-                .h(z(24.))
-                .mx(z(space::SM))
-                .px(z(space::MD))
-                .rounded(z(radius::MD))
-                .cursor_pointer()
-                .when(active, |d| d.bg(t.bg.selected))
-                .when(!active, |d| d.hover(|s| s.bg(t.bg.hover)))
-                .when(*ignored, |d| d.opacity(0.55))
-                .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
-                    if is_dir {
-                        w.remote_cd(rel.clone(), cx);
-                    } else {
-                        w.remote_open(Some(rel.clone()), window, cx);
-                    }
-                }))
-                .child(ui::icon(if is_dir { icon::FOLDER } else { icon::FILE }, 13., t.text.muted))
-                .child(div().min_w_0().truncate().text_color(t.text.primary).child(name.clone()))
-        });
-        div()
-            .id("remote-files")
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(z(space::SM))
-                    .px(z(space::LG))
-                    .py(z(space::MD))
-                    .text_size(z(text_size::SM))
-                    .child(Self::remote_badge())
-                    .children(up.map(|up| {
+        let info = r.sessions.iter().find(|s| Some(s.id) == r.tree_of);
+        let name = info.map(|s| s.root.as_deref().unwrap_or(&s.cwd)).unwrap_or_default();
+        let name = name.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+        let rows = r.tree();
+        let open = r.open().map(|(p, _)| p.to_string());
+        let expanded = r.expanded.clone();
+        let list = uniform_list(
+            "remote-tree",
+            rows.len(),
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                let t = theme::get();
+                range
+                    .map(|ix| {
+                        let (depth, rel, name, is_dir, ignored) = rows[ix].clone();
+                        let (chevron, glyph) = match (is_dir, expanded.contains(&rel)) {
+                            (true, true) => (Some(icon::CHEVRON_DOWN), icon::FOLDER_OPEN),
+                            (true, false) => (Some(icon::CHEVRON_RIGHT), icon::FOLDER),
+                            (false, _) => (None, ui::file_icon(&name)),
+                        };
+                        let color = match (ignored, is_dir) {
+                            (true, _) => t.text.faint,
+                            (_, true) => t.file.folder,
+                            _ => ui::file_color(&name),
+                        };
+                        let active = open.as_deref() == Some(rel.as_str());
                         div()
-                            .id("remote-up")
-                            .flex_none()
-                            .p(z(space::XXS))
-                            .rounded(z(radius::SM))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                            .child(ui::icon(icon::CHEVRON_LEFT, 13., t.text.muted))
-                            .tooltip(ui::tip("Up"))
-                            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.remote_cd(up.clone(), cx)))
-                    }))
-                    .child(div().min_w_0().truncate().text_color(t.text.primary).child(if d.rel.is_empty() {
-                        "/".to_string()
-                    } else {
-                        format!("/{}", d.rel)
-                    })),
-            )
-            .children(
-                d.error
-                    .clone()
-                    .map(|e| div().px(z(space::LG)).text_size(z(text_size::SM)).text_color(t.state.needs_you).child(e)),
-            )
-            .children(rows)
-            .into_any_element()
-    }
-
-    /// A file opened from the Files panel, its text with line numbers.
-    fn remote_file_view(&self, f: &crate::remote::FileText, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let t = theme::get();
-        let body: Vec<gpui::AnyElement> = match (&f.text, &f.error) {
-            (Some(text), _) => {
-                let width = text.lines().count().max(1).to_string().len();
-                text.lines()
-                    .take(20_000)
-                    .enumerate()
-                    .map(|(i, l)| {
-                        div()
+                            .id(("remote-entry", ix))
+                            .w_full()
+                            .overflow_hidden()
+                            .h(z(height::list_row()))
+                            .pl(z(space::MD + 14. * depth as f32))
+                            .pr(z(space::MD))
                             .flex()
-                            .whitespace_nowrap()
+                            .items_center()
+                            .gap(z(space::XS))
+                            .cursor_pointer()
+                            .text_size(z(text_size::MD))
+                            .when(active, |d| d.bg(t.bg.selected))
+                            .when(!active, |d| d.hover(|s| s.bg(t.bg.hover)))
+                            .child(match chevron {
+                                Some(c) => ui::icon(c, 12., t.text.dim).into_any_element(),
+                                None => div().flex_none().w(z(12.)).into_any_element(),
+                            })
+                            .child(ui::file_glyph(if is_dir { "" } else { &name }, 14., ui::icon(glyph, 14., color)))
                             .child(
                                 div()
-                                    .flex_none()
-                                    .pr(z(space::MD))
-                                    .text_color(t.text.dim)
-                                    .child(format!("{:>width$}", i + 1)),
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(if ignored { t.text.faint } else { t.text.primary })
+                                    .child(name),
                             )
-                            .child(div().text_color(t.text.primary).child(if l.is_empty() {
-                                " ".to_string()
-                            } else {
-                                l.replace('\t', "    ")
+                            .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                                if is_dir {
+                                    w.remote_toggle_dir(rel.clone(), cx);
+                                } else {
+                                    w.remote_open(Some(rel.clone()), None, window, cx);
+                                }
                             }))
-                            .into_any_element()
                     })
-                    .collect()
-            }
-            (None, Some(e)) => vec![div().text_color(t.text.muted).child(e.clone()).into_any_element()],
-            (None, None) => vec![div().text_color(t.text.dim).child("loading…").into_any_element()],
-        };
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&r.tree_scroll)
+        .size_full();
         div()
             .size_full()
             .flex()
@@ -361,75 +450,54 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(z(space::SM))
-                    .h(z(32.))
-                    .flex_none()
-                    .px(z(space::MD))
-                    .border_b_1()
-                    .border_color(t.border.subtle)
-                    .child(ui::icon(icon::FILE, 13., t.text.muted))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(f.rel.clone()))
-                    .child(
-                        div()
-                            .id("remote-file-close")
-                            .ml_auto()
-                            .flex_none()
-                            .p(z(space::XXS))
-                            .rounded(z(radius::SM))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                            .child(ui::icon(icon::CLOSE, 13., t.text.muted))
-                            .tooltip(ui::tip("Back to the terminal"))
-                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_open(None, window, cx))),
-                    ),
+                    .h(z(height::list_row()))
+                    .px(z(space::LG))
+                    .text_size(z(text_size::XS))
+                    .text_color(t.text.muted)
+                    .child(ui::icon(icon::FOLDER_OPEN, 12., t.text.dim))
+                    .child(div().flex_1().min_w_0().truncate().child(name)),
             )
-            .child(
-                div()
-                    .id("remote-file")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .p(z(space::MD))
-                    .font_family(theme::MONO_FONT)
-                    .text_size(z(text_size::SM))
-                    .children(body),
-            )
+            .child(match &root.error {
+                Some(e) => ui::note(e.clone()).into_any_element(),
+                None if root.entries.is_empty() => ui::note("Empty directory").into_any_element(),
+                None => div().flex_1().min_h_0().child(list).into_any_element(),
+            })
             .into_any_element()
     }
 
-    /// The Changes panel while the host is shown: the attached session's changed files there.
+    /// The Changes panel while the host is shown: the attached session's changed files there, laid out as the local
+    /// panel: branch and Push, the files, Commit all… at the bottom.
     pub(super) fn remote_changes(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
         let attached = r.attached();
         let Some(c) = r.changes.as_ref().filter(|c| Some(c.tab) == attached) else {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(z(space::XL))
-                .text_size(z(text_size::SM))
-                .text_color(t.text.dim)
-                .child("No repository for this session on the host")
-                .into_any_element();
+            let why = match &r.client {
+                Some(_) => "No repository for this session on the host",
+                None => "Not connected",
+            };
+            return ui::note(why).into_any_element();
         };
         let open = r.diff.as_ref().map(|d| d.path.as_str());
         let n = c.files.len() + c.more;
+        let busy = r.git == Some(None);
         let rows = c.files.iter().enumerate().map(|(i, f)| {
             let (dir, name) = match f.path.rsplit_once('/') {
-                Some((d, n)) => (Some(d.to_string()), n.to_string()),
-                None => (None, f.path.clone()),
+                Some((d, n)) => (format!("{d}/"), n.to_string()),
+                None => (String::new(), f.path.clone()),
             };
             let path = f.path.clone();
             let active = open == Some(f.path.as_str());
             div()
                 .id(("remote-change", i))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(z(space::SM))
-                .h(z(26.))
-                .mx(z(space::SM))
+                .h(z(height::list_row()))
+                .mx(z(space::XS))
                 .px(z(space::MD))
                 .rounded(z(radius::MD))
                 .cursor_pointer()
@@ -438,100 +506,27 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
                     w.remote_diff(Some(path.clone()), window, cx);
                 }))
+                .child(ui::file_glyph(&name, 14., ui::icon(ui::file_icon(&name), 14., theme::git_kind(f.kind))))
+                .child(shrink(div().min_w_0().truncate().text_color(t.text.primary), 1.).child(name))
                 .child(
-                    div()
-                        .flex_none()
-                        .w(z(12.))
-                        .text_size(z(text_size::XS))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::git_kind(f.kind))
-                        .child(f.kind.to_string()),
-                )
-                .child(div().flex_none().max_w(gpui::relative(0.7)).truncate().text_color(t.text.primary).child(name))
-                .children(dir.map(|d| {
-                    div().flex_1().min_w_0().truncate().text_size(z(text_size::XS)).text_color(t.text.dim).child(d)
-                }))
-                .child(div().ml_auto().flex_none().text_size(z(text_size::XS)).child(ui::line_counts(f.lines)))
-        });
-        div()
-            .id("remote-changes")
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(z(space::SM))
-                    .px(z(space::LG))
-                    .py(z(space::MD))
-                    .text_size(z(text_size::SM))
-                    .child(Self::remote_badge())
-                    .child(ui::icon(icon::BRANCH, 13., t.text.muted))
-                    .child(div().min_w_0().truncate().text_color(t.text.primary).child(c.branch.clone()))
-                    .child(div().ml_auto().flex_none().text_color(t.text.dim).child(match n {
-                        0 => "No changes".to_string(),
-                        1 => "1 file".to_string(),
-                        n => format!("{n} files"),
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(z(space::SM))
-                    .px(z(space::LG))
-                    .pb(z(space::MD))
-                    .child(ui::button("remote-commit", "Commit all…", true, n > 0 && r.git != Some(None)).when(
-                        n > 0,
-                        |b| {
-                            b.on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
-                                w.modal = Some(Modal::RemoteCommit { edit: LineEdit::new("") });
-                                window.focus(&w.focus, cx); // the dialog's keys, not the terminal's
-                                cx.notify();
-                            }))
-                        },
-                    ))
-                    .child(
-                        ui::button("remote-push", "Push", false, r.git != Some(None))
-                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_git(None, window, cx))),
+                    shrink(
+                        div().flex_grow(1.).min_w_0().truncate().text_size(z(text_size::XS)).text_color(t.text.dim),
+                        10_000.,
                     )
-                    .child(div().min_w_0().truncate().text_size(z(text_size::XS)).map(|d| {
-                        match &r.git {
-                            Some(None) => d.text_color(t.text.dim).child("running…"),
-                            Some(Some((ok, text))) => d
-                                .text_color(if *ok { t.text.muted } else { t.state.needs_you })
-                                .child(text.lines().last().unwrap_or_default().to_string()),
-                            None => d,
-                        }
-                    })),
-            )
-            .children(rows)
-            .into_any_element()
-    }
-
-    /// The diff picked in the Changes panel, as git prints it, colored.
-    fn remote_diff_view(&self, d: &crate::remote::FileDiff, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let t = theme::get();
-        const MAX: usize = 5000;
-        let lines = d.lines.iter().take(MAX).enumerate().map(|(i, (k, text))| {
-            let (bg, fg) = match k {
-                '+' => (Some(t.diff.add_bg), t.diff.add_fg),
-                '-' => (Some(t.diff.del_bg), t.diff.del_fg),
-                '@' => (None, t.diff.hunk),
-                'h' | 'm' => (None, t.text.dim),
-                _ => (None, t.diff.context),
-            };
-            div()
-                .id(("remote-diff-line", i))
-                .px(z(space::MD))
-                .whitespace_nowrap()
-                .text_color(fg)
-                .when_some(bg, |d, bg| d.bg(bg))
-                .child(if text.is_empty() { " ".to_string() } else { text.replace('\t', "    ") })
+                    .child(dir),
+                )
+                .child(div().flex_none().text_size(z(text_size::XS)).child(ui::line_counts(f.lines)))
         });
-        let cut = d.truncated || d.lines.len() > MAX;
+        let sum = c.files.iter().filter_map(|f| f.lines).fold((0, 0), |a, l| (a.0 + l.0, a.1 + l.1));
+        let result = match &r.git {
+            Some(None) => Some((t.text.muted, "Running…".to_string())),
+            Some(Some((ok, text))) => {
+                let last = text.lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
+                Some((if *ok { t.text.muted } else { t.state.needs_you }, last))
+            }
+            None => None,
+        };
+        let can = n > 0 && !busy;
         div()
             .size_full()
             .flex()
@@ -539,48 +534,87 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(z(space::SM))
-                    .h(z(32.))
-                    .flex_none()
                     .px(z(space::MD))
-                    .border_b_1()
-                    .border_color(t.border.subtle)
-                    .child(ui::icon(icon::CHANGES, 13., t.text.muted))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(d.path.clone()))
-                    .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child(
-                        if d.lines.is_empty() {
-                            "loading…"
-                        } else if cut {
-                            "(cut short)"
-                        } else {
-                            ""
-                        },
-                    ))
+                    .py(z(space::SM))
                     .child(
-                        div()
-                            .id("remote-diff-close")
-                            .ml_auto()
-                            .flex_none()
-                            .p(z(space::XXS))
-                            .rounded(z(radius::SM))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg.hover))
-                            .child(ui::icon(icon::CLOSE, 13., t.text.muted))
-                            .tooltip(ui::tip("Back to the terminal"))
-                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_diff(None, window, cx))),
+                        bar_button("remote-branch", false)
+                            .flex_1()
+                            .min_w_0()
+                            .child(ui::icon(icon::BRANCH, 13., t.accent))
+                            .child(div().flex_1().min_w_0().truncate().child(c.branch.clone()))
+                            .child(ui::icon(icon::CHEVRON_DOWN, 12., t.text.dim))
+                            .tooltip(ui::tip(crate::keys::sub("Switch or create a branch there (Ctrl+Shift+O)")))
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_branches(window, cx))),
+                    )
+                    .child(
+                        bar_button("remote-push", false)
+                            .child("Push")
+                            .tooltip(ui::tip(format!("git push on {}", r.dest)))
+                            .map(|b| match busy {
+                                true => b.text_color(t.text.faint).cursor_not_allowed(),
+                                false => b.on_click(
+                                    cx.listener(|w, _: &ClickEvent, window, cx| w.remote_git(None, window, cx)),
+                                ),
+                            }),
                     ),
             )
             .child(
                 div()
-                    .id("remote-diff")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .h(z(height::list_row()))
+                    .px(z(space::LG))
+                    .text_size(z(text_size::XS))
+                    .text_color(t.text.muted)
+                    .child(match n {
+                        0 => "No changes".to_string(),
+                        1 => "1 file".to_string(),
+                        n => format!("{n} files"),
+                    })
+                    .when(n > 0, |d| d.child(ui::line_counts(Some(sum)))),
+            )
+            .child(
+                div()
+                    .id("remote-changes")
                     .flex_1()
                     .min_h_0()
-                    .overflow_scroll()
-                    .py(z(space::SM))
-                    .font_family(theme::MONO_FONT)
-                    .text_size(z(text_size::SM))
-                    .children(lines),
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .children(rows)
+                    .when(c.more > 0, |d| d.child(ui::note(format!("+{} more files not listed", c.more)))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .gap(z(space::SM))
+                    .p(z(space::MD))
+                    .border_t_1()
+                    .border_color(t.border.subtle)
+                    .child(div().flex_1().min_w_0().children(result.map(|(color, text)| {
+                        div()
+                            .id("remote-git-result")
+                            .truncate()
+                            .text_size(z(text_size::XS))
+                            .text_color(color)
+                            .tooltip(ui::tip(text.clone()))
+                            .child(text)
+                    })))
+                    .child(bar_button("remote-commit", can).child("Commit all…").map(|b| match can {
+                        false => b.text_color(t.text.faint).cursor_not_allowed(),
+                        true => b.on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                            w.modal = Some(Modal::RemoteCommit { edit: LineEdit::new("") });
+                            window.focus(&w.focus, cx); // the dialog's keys, not the terminal's
+                            cx.notify();
+                        })),
+                    })),
             )
             .into_any_element()
     }
@@ -625,7 +659,35 @@ impl Workspace {
                     cl.send(&Msg::DiffOf(d.tab, d.path.clone()));
                 }
                 r.changes = Some(c);
+                r.read_tree(); // files may have come or gone
                 cx.notify();
+            }
+            Event::BranchList(l) => {
+                if let Some(Modal::Branches(b)) = &mut self.modal
+                    && b.remote == Some(l.tab)
+                {
+                    b.all = Some(l.list.map(|v| {
+                        v.into_iter()
+                            .map(|b| git::write::Branch {
+                                name: b.name,
+                                remote: b.remote,
+                                current: b.current,
+                                upstream: None,
+                                ab: b.ab,
+                            })
+                            .collect()
+                    }));
+                    self.branches_refilter(cx);
+                }
+            }
+            Event::Found(f) => {
+                if let Some((id, tx)) = r.search.take() {
+                    if id == f.id {
+                        let _ = tx.try_send(f);
+                    } else {
+                        r.search = Some((id, tx));
+                    }
+                }
             }
             Event::GitDone(g) => {
                 if Some(g.tab) == r.attached() {
@@ -634,19 +696,41 @@ impl Workspace {
                 }
             }
             Event::Dir(d) => {
-                if Some(d.tab) == r.attached() {
-                    r.dir = Some(d);
+                if Some(d.tab) == r.tree_of {
+                    r.dirs.insert(d.rel.clone(), d);
                     cx.notify();
                 }
             }
             Event::File(f) => {
                 if r.file.as_ref().is_some_and(|w| w.tab == f.tab && w.rel == f.rel) {
+                    if let Some(text) = f.text.clone() {
+                        // Coloring a big file takes a while: off the UI thread.
+                        let rel = f.rel.clone();
+                        let code = cx.background_executor().spawn(async move { Code::file(&rel, &text) });
+                        let (tab, rel) = (f.tab, f.rel.clone());
+                        cx.spawn(async move |this, cx| {
+                            let mut code = code.await;
+                            let _ = this.update(cx, |w, cx| {
+                                let Some(r) = &mut w.remote else { return };
+                                if r.file.as_ref().is_some_and(|f| f.tab == tab && f.rel == rel) {
+                                    code.mark = r.goto.take().map(|l| l.saturating_sub(1) as usize);
+                                    if let Some(ix) = code.mark {
+                                        r.code_scroll.scroll_to_item(ix, gpui::ScrollStrategy::Center);
+                                    }
+                                    r.set_code(Some(code));
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     r.file = Some(f);
                     cx.notify();
                 }
             }
             Event::Diff(d) => {
                 if r.diff.as_ref().is_some_and(|w| w.tab == d.tab && w.path == d.path) {
+                    r.set_code(Some(Code::diff(&d.lines)));
                     r.diff = Some(d);
                     cx.notify();
                 }
@@ -723,9 +807,13 @@ impl Workspace {
                 });
                 r.view = Some((tab, view));
                 r.last = Some(tab);
-                if r.dir.as_ref().is_none_or(|d| d.tab != tab) {
-                    client.send(&Msg::ListDir(tab, String::new()));
+                if r.tree_of != Some(tab) {
+                    r.tree_of = Some(tab);
+                    r.dirs.clear();
+                    r.expanded.clear();
+                    r.tree_scroll = UniformListScrollHandle::new();
                 }
+                r.read_tree();
                 if r.shown {
                     self.focus_main(window, cx);
                 }
@@ -744,6 +832,8 @@ impl Workspace {
             Event::Closed(why) => {
                 r.client = None;
                 r.want = None;
+                r.search = None; // its panel stops waiting
+                r.git = None;
                 r.view = None; // its terminal would offer a restart
                 let why = if why.is_empty() { "Disconnected".to_string() } else { why };
                 // Tried again on its own (a laptop asleep, Wi-Fi gone), waiting longer each time; not when the two
@@ -764,21 +854,27 @@ impl Workspace {
         cx.notify();
     }
 
-    /// "REMOTE": on everything that belongs to another machine.
-    fn remote_badge() -> gpui::Div {
+    /// The host on a tinted chip: the one mark that this is another machine.
+    fn host_chip(r: &Remote) -> gpui::Div {
         let t = theme::get();
+        let color = if r.client.is_some() { t.accent } else { t.text.muted };
         div()
             .flex_none()
-            .px(z(space::XS))
-            .rounded(z(radius::SM))
-            .bg(t.accent)
-            .text_color(t.text.on_accent)
+            .flex()
+            .items_center()
+            .gap(z(space::SM))
+            .h(z(20.))
+            .px(z(space::SM))
+            .rounded(z(radius::MD))
+            .bg(gpui::Rgba { a: 0.14, ..color })
             .text_size(z(text_size::XS))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child("REMOTE")
+            .text_color(color)
+            .child(ui::icon(icon::SERVER, 12., color))
+            .child(div().max_w(z(200.)).truncate().child(r.dest.clone()))
     }
 
-    /// The top of the Sessions panel showing a host: the host, its state, Reconnect and Disconnect.
+    /// The top of the Sessions panel showing a host: the host, New session, Reconnect and Disconnect; what the
+    /// connection is doing on a line below.
     pub(super) fn remote_group(&self, r: &Remote, items: &mut Vec<gpui::AnyElement>, cx: &mut Context<Self>) {
         let t = theme::get();
         let on = r.client.is_some();
@@ -801,42 +897,29 @@ impl Workspace {
                 .id("remote-group")
                 .flex()
                 .items_center()
-                .gap(z(space::SM))
+                .gap(z(space::XS))
                 .h(z(height::group_header()))
                 .mt(z(space::MD))
-                .px(z(space::MD))
+                .pl(z(space::MD))
+                .pr(z(space::XS))
                 .mx(z(space::SM))
                 .text_size(z(text_size::SM))
                 .child(ui::icon(icon::SERVER, 13., if on { t.accent } else { t.text.dim }))
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .max_w(gpui::relative(0.5))
+                        .flex_1()
+                        .min_w_0()
                         .truncate()
+                        .pl(z(space::XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if on { t.text.primary } else { t.text.muted })
                         .child(r.dest.clone()),
                 )
-                .child(Self::remote_badge())
-                .child(div().flex_1().min_w_0().truncate().text_size(z(text_size::XS)).text_color(t.text.dim).child(
-                    match &r.status {
-                        Some(s) => s.clone(),
-                        None => r.sessions.len().to_string(),
-                    },
-                ))
-                .when(!on, |d| {
-                    d.child(action("remote-reconnect", icon::REFRESH, "Reconnect").on_click(cx.listener(
-                        |w, _: &ClickEvent, window, cx| {
-                            w.reconnect_remote(window, cx);
-                        },
-                    )))
-                })
-                .when(on, |d| {
-                    d.child(
-                        action("remote-new", icon::PLUS, "New session there (where its last one opened)").on_click(
-                            cx.listener(|w, _: &ClickEvent, window, cx| w.remote_new(String::new(), window, cx)),
-                        ),
-                    )
+                .child(match on {
+                    true => action("remote-new", icon::PLUS, "New session there (where its last one opened)")
+                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_new(String::new(), window, cx))),
+                    false => action("remote-reconnect", icon::REFRESH, "Reconnect")
+                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.reconnect_remote(window, cx))),
                 })
                 .child(
                     action("remote-disconnect", icon::CLOSE, "Disconnect (the sessions keep running there)")
@@ -844,52 +927,101 @@ impl Workspace {
                 )
                 .into_any_element(),
         );
+        if let Some(s) = &r.status {
+            items.push(
+                div()
+                    .mx(z(space::SM))
+                    .px(z(space::MD))
+                    .text_size(z(text_size::XS))
+                    .text_color(t.text.dim)
+                    .child(s.clone())
+                    .into_any_element(),
+            );
+        }
     }
 
-    /// The session header row in remote mode: REMOTE, the host and the session shown, Disconnect.
+    /// The session header row in remote mode: the host, the session (a tab while a file or diff is open over it) and
+    /// its agent's state, as a local session's header.
     pub(super) fn remote_header(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
-        let attached = r.view.as_ref().map(|(t, _)| *t).or(r.want);
-        let info = attached.and_then(|a| r.sessions.iter().find(|s| s.id == a));
-        let title = info.map(|s| s.title.clone());
-        // Its agent's state, as the host's own header shows it.
+        let info = r.attached().and_then(|a| r.sessions.iter().find(|s| s.id == a));
+        let open = r.open().map(|(p, diff)| (p.to_string(), diff));
         let state = info.and_then(|s| {
-            use crate::remote::AgentState as A;
             let (label, color) = match s.state {
-                A::Working => ("Working", t.state.working),
-                A::NeedsYou => ("Needs you", t.state.needs_you),
-                A::Done => ("Done", t.state.done),
-                A::Ready => ("Claude ready", t.text.muted),
-                A::None | A::Resumable => return None,
+                AgentState::Working => ("Working", t.state.working),
+                AgentState::NeedsYou => ("Needs you", t.state.needs_you),
+                AgentState::Done => ("Done", t.state.done),
+                AgentState::Ready => ("Claude ready", t.text.muted),
+                AgentState::None | AgentState::Resumable => return None,
             };
             Some((color, s.since.as_ref().map_or(label.to_string(), |x| format!("{label} · {x}"))))
         });
-        div()
-            .id("remote-header")
+        let session = info.map(|s| {
+            let row = div()
+                .id("remote-session")
+                .flex()
+                .items_center()
+                .gap(z(space::MD))
+                .min_w_0()
+                .child(ui::icon(icon::TERMINAL, 13., t.text.dim))
+                .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(s.title.clone()));
+            match open.is_some() {
+                true => super::view::tab_pill(row.px(z(space::MD)), false).on_click(cx.listener(
+                    |w, _: &ClickEvent, window, cx| {
+                        if let Some(r) = &mut w.remote {
+                            (r.diff, r.file) = (None, None);
+                        }
+                        w.focus_main(window, cx);
+                        cx.notify();
+                    },
+                )),
+                false => {
+                    row.child(shrink(div().min_w_0().truncate().text_color(t.text.dim).child(s.cwd.clone()), 1000.))
+                }
+            }
+        });
+        let file = open.map(|(path, diff)| {
+            let name = path.rsplit('/').next().unwrap_or_default().to_string();
+            let glyph = match diff {
+                true => ui::icon(icon::CHANGES, 13., t.text.muted).into_any_element(),
+                false => ui::file_glyph(&name, 13., ui::icon(ui::file_icon(&name), 13., ui::file_color(&name)))
+                    .into_any_element(),
+            };
+            let tab = div()
+                .id("remote-open-file")
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap(z(space::SM))
+                .pl(z(space::MD))
+                .pr(z(space::SM))
+                .child(glyph)
+                .child(div().min_w_0().truncate().child(name))
+                .child(
+                    div()
+                        .id("remote-file-close")
+                        .flex_none()
+                        .p(z(space::XXS))
+                        .rounded(z(radius::SM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg.hover))
+                        .child(ui::icon(icon::CLOSE, 11., t.text.muted))
+                        .tooltip(ui::tip("Back to the terminal"))
+                        .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| match diff {
+                            true => w.remote_diff(None, window, cx),
+                            false => w.remote_open(None, None, window, cx),
+                        })),
+                );
+            super::view::tab_pill(tab, true).tooltip(ui::tip(path))
+        });
+        ui::overlay_header()
             .h(z(height::session_header()))
-            .flex_none()
-            .flex()
-            .items_center()
+            .pl(z(space::MD))
             .gap(z(space::SM))
-            .px(z(space::MD))
-            .when(!theme::modern(), |d| d.bg(t.bg.elevated))
-            .border_b_1()
-            .border_color(t.accent)
-            .child(Self::remote_badge())
-            .child(ui::icon(icon::SERVER, 14., if r.client.is_some() { t.accent } else { t.text.dim }))
-            .child(div().flex_none().text_size(z(text_size::SM)).text_color(t.text.muted).child(r.dest.clone()))
-            .children(title.map(|n| {
-                div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(t.text.primary).child(n)
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(z(text_size::SM))
-                    .text_color(t.text.dim)
-                    .children(r.status.clone()),
-            )
+            .child(Self::host_chip(r))
+            .children(session)
+            .children(file)
+            .child(div().flex_1())
             .children(state.map(|(color, text)| {
                 div()
                     .flex_none()
@@ -901,26 +1033,41 @@ impl Workspace {
                     .child(div().text_color(t.text.muted).child(text))
             }))
             .when(r.client.is_none(), |d| {
-                d.child(ui::button("remote-reconnect-h", "Reconnect", true, true).on_click(cx.listener(
-                    |w, _: &ClickEvent, window, cx| {
-                        w.reconnect_remote(window, cx);
-                    },
-                )))
+                d.child(
+                    bar_button("remote-reconnect-h", true)
+                        .child("Reconnect")
+                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.reconnect_remote(window, cx))),
+                )
             })
-            .child(
-                ui::button("remote-disconnect-h", "Disconnect", false, true)
-                    .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.disconnect_remote(window, cx))),
-            )
             .into_any_element()
     }
 
-    /// The main area in remote mode: the attached terminal, else what's going on.
-    pub(super) fn remote_main(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if let Some(d) = r.diff.as_ref().filter(|d| Some(d.tab) == r.attached()) {
-            return self.remote_diff_view(d, cx);
+    /// The file or diff open over the terminal.
+    fn remote_open_view(&self, r: &Remote) -> gpui::AnyElement {
+        let failed = r.file.as_ref().and_then(|f| f.error.clone());
+        match (&r.code, failed) {
+            (_, Some(e)) => ui::note(e).into_any_element(),
+            (None, _) => ui::note("Loading…").into_any_element(),
+            (Some(c), _) if c.is_empty() => {
+                ui::note(if r.diff.is_some() { "No changes to show" } else { "Empty file" }).into_any_element()
+            }
+            (Some(c), _) => {
+                let cut = r.diff.as_ref().is_some_and(|d| d.truncated);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(remote_code::view(c.clone(), &r.code_scroll, &self.metrics)))
+                    .when(cut, |d| d.child(ui::note("The diff is cut short: too large to show whole")))
+                    .into_any_element()
+            }
         }
-        if let Some(f) = r.file.as_ref().filter(|f| Some(f.tab) == r.attached()) {
-            return self.remote_file_view(f, cx);
+    }
+
+    /// The main area in remote mode: the attached terminal, else what's going on.
+    pub(super) fn remote_main(&self, r: &Remote) -> gpui::AnyElement {
+        if r.open().is_some() {
+            return self.remote_open_view(r);
         }
         if let Some((_, v)) = &r.view {
             return v.clone().cached(StyleRefinement::default().size_full()).into_any_element();
@@ -946,7 +1093,7 @@ impl Workspace {
             .justify_center()
             .gap(z(space::MD))
             .px(z(space::XL))
-            .child(ui::icon(icon::TERMINAL, 28., t.text.dim))
+            .child(ui::icon(icon::SERVER, 28., t.text.dim))
             .child(div().text_color(t.text.muted).child(line))
             .child(div().text_size(z(text_size::SM)).text_color(t.text.dim).child(hint))
             .into_any_element()

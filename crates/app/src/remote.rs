@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use session::{Feed, Viewer};
 
 /// Bumped when the frames change: each side refuses another.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 const MAX_FRAME: usize = 64 << 20;
 
 /// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
@@ -96,6 +96,61 @@ pub struct GitDone {
     pub tab: u64,
     pub ok: bool,
     pub text: String,
+}
+
+/// A branch of a session's repo there (`git::write::Branch` without upstream details).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub remote: bool,
+    pub current: bool,
+    pub ab: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchList {
+    pub tab: u64,
+    pub list: Result<Vec<BranchInfo>, String>,
+}
+
+/// A content search over a session's project there; `id` pairs it with its `Found`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchReq {
+    pub id: u64,
+    pub text: String,
+    pub regex: bool,
+    pub case: bool,
+    pub word: bool,
+}
+
+/// A matching line: its number, text, and the match's start and end in it.
+pub type FoundLine = (u32, String, usize, usize);
+
+/// Matching files: path, then its lines.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Found {
+    pub id: u64,
+    pub files: Vec<(String, Vec<FoundLine>)>,
+    pub capped: bool,
+    pub error: Option<String>,
+}
+
+fn search(root: &Path, q: SearchReq, cancel: &AtomicBool) -> Found {
+    let query = git::search::Query { text: q.text, regex: q.regex, case: q.case, word: q.word };
+    let re = match query.compile() {
+        Ok(re) => re,
+        Err(e) => return Found { id: q.id, error: Some(e), ..Default::default() },
+    };
+    let ix = git::index::Index::build(root, false, git::index::CAP);
+    let files = Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1)).clamp(1, 8);
+    let capped = git::search::search(root, &ix.files, &re, threads, cancel, &|f| {
+        let hits = f.hits.into_iter().map(|h| (h.line, h.text, h.range.start, h.range.end)).collect();
+        files.lock().unwrap().push((f.rel, hits));
+    });
+    let mut files = files.into_inner().unwrap();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Found { id: q.id, files, capped, error: None }
 }
 
 /// A directory under a session's directory on the host (`rel` from it, `/`-separated; "" is the directory).
@@ -193,6 +248,11 @@ pub enum Msg {
     /// Every change in a session's repo committed with this message; its branch pushed (`GitDone` answers).
     Commit(u64, String),
     Push(u64),
+    /// The repo's branches (`BranchList` answers); switch to one: b'l' local, b'r' a remote one (tracking), b'c' a new
+    /// one from the current (`GitDone` answers).
+    Branches(u64),
+    Switch(u64, u8, String),
+    Search(u64, SearchReq),
     /// Close a session on the host, as its x there does (the client asked first when an agent runs in it).
     Close(u64),
     // Host → client.
@@ -205,6 +265,8 @@ pub enum Msg {
     Dir(DirList),
     File(FileText),
     GitDone(GitDone),
+    BranchList(BranchList),
+    Found(Found),
     Snapshot(u64, u16, u16, Vec<u8>),
     Out(u64, Vec<u8>),
     Size(u64, u16, u16),
@@ -250,6 +312,24 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
             b.extend(m.as_bytes());
         }
         Msg::Push(t) => tab(&mut b, 31, *t),
+        Msg::Branches(t) => tab(&mut b, 32, *t),
+        Msg::Switch(t, how, name) => {
+            tab(&mut b, 33, *t);
+            b.push(*how);
+            b.extend(name.as_bytes());
+        }
+        Msg::Search(t, q) => {
+            tab(&mut b, 34, *t);
+            b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
+        }
+        Msg::BranchList(l) => {
+            b.push(23);
+            b.extend(serde_json::to_vec(l).map_err(io::Error::other)?);
+        }
+        Msg::Found(f) => {
+            b.push(24);
+            b.extend(serde_json::to_vec(f).map_err(io::Error::other)?);
+        }
         Msg::GitDone(g) => {
             b.push(22);
             b.extend(serde_json::to_vec(g).map_err(io::Error::other)?);
@@ -345,6 +425,15 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         7 => Msg::Close(u64_at(0)?),
         30 => Msg::Commit(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         31 => Msg::Push(u64_at(0)?),
+        32 => Msg::Branches(u64_at(0)?),
+        33 => {
+            let r = rest(8)?;
+            let (&how, name) = r.split_first().ok_or_else(|| bad("switch"))?;
+            Msg::Switch(u64_at(0)?, how, String::from_utf8_lossy(name).into_owned())
+        }
+        34 => Msg::Search(u64_at(0)?, serde_json::from_slice(&rest(8)?).map_err(|_| bad("search"))?),
+        23 => Msg::BranchList(serde_json::from_slice(p).map_err(|_| bad("branches"))?),
+        24 => Msg::Found(serde_json::from_slice(p).map_err(|_| bad("search results"))?),
         22 => Msg::GitDone(serde_json::from_slice(p).map_err(|_| bad("git result"))?),
         8 => Msg::ListDir(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         9 => Msg::ReadFile(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
@@ -476,6 +565,7 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
             let _ = ui.send_blocking(HostReq::Resize(tab, 0, 0)); // gone: the host's own size again
         }
     };
+    let mut searching = Arc::new(AtomicBool::new(false));
     loop {
         // A new session is attached right away.
         let m = match read(&mut r) {
@@ -590,6 +680,53 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     send(&Msg::GitDone(g));
                 });
             }
+            Ok(Msg::Branches(tab)) => {
+                let Some(Some(root)) = ask(ui, |tx| HostReq::Root(tab, tx)) else { continue };
+                let send = send.clone();
+                let _ = std::thread::Builder::new().name("attach-git".into()).spawn(move || {
+                    let list = git::write::branches_full(&root)
+                        .map(|v| {
+                            v.into_iter()
+                                .map(|b| BranchInfo { name: b.name, remote: b.remote, current: b.current, ab: b.ab })
+                                .collect()
+                        })
+                        .map_err(|e| e.to_string());
+                    send(&Msg::BranchList(BranchList { tab, list }));
+                });
+            }
+            Ok(Msg::Switch(tab, how, name)) => {
+                let Some(Some(root)) = ask(ui, |tx| HostReq::Root(tab, tx)) else { continue };
+                let send = send.clone();
+                let _ = std::thread::Builder::new().name("attach-git".into()).spawn(move || {
+                    let r = match how {
+                        b'r' => git::write::switch_remote(&root, &name),
+                        b'c' => git::write::create_branch(&root, &name),
+                        _ => git::write::switch(&root, &name),
+                    };
+                    let g = match r {
+                        Ok(()) => GitDone {
+                            tab,
+                            ok: true,
+                            text: format!(
+                                "On {}",
+                                name.split_once('/').filter(|_| how == b'r').map_or(&*name, |(_, n)| n)
+                            ),
+                        },
+                        Err(e) => GitDone { tab, ok: false, text: e.to_string() },
+                    };
+                    send(&Msg::GitDone(g));
+                });
+            }
+            Ok(Msg::Search(tab, q)) => {
+                // The one still running is for an older query: stopped.
+                searching.store(true, Ordering::Relaxed);
+                searching = Arc::new(AtomicBool::new(false));
+                let Some(Some(root)) = ask(ui, |tx| HostReq::Root(tab, tx)) else { continue };
+                let (send, cancel) = (send.clone(), searching.clone());
+                let _ = std::thread::Builder::new()
+                    .name("attach-search".into())
+                    .spawn(move || send(&Msg::Found(search(&root, q, &cancel))));
+            }
             Ok(Msg::Close(tab)) => {
                 if ui.send_blocking(HostReq::Close(tab)).is_err() {
                     break;
@@ -624,6 +761,8 @@ pub enum Event {
     Dir(DirList),
     File(FileText),
     GitDone(GitDone),
+    BranchList(BranchList),
+    Found(Found),
     /// The attached session's terminal: its host size and the queue its snapshot and output arrive on.
     Attached(u64, u16, u16, async_channel::Receiver<Feed>),
     Ended(u64),
@@ -733,7 +872,7 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
     loop {
         let m = match read(r) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return "the host closed the connection".into(),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return "The host closed the connection".into(),
             Err(e) => return format!("the connection broke ({e})"),
         };
         let to_feed = |feed: &Option<(u64, async_channel::Sender<Feed>)>, tab: u64, f: Feed| {
@@ -749,6 +888,8 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
             Msg::Changes(c) => Event::Changes(c),
             Msg::Dir(d) => Event::Dir(d),
             Msg::GitDone(g) => Event::GitDone(g),
+            Msg::BranchList(l) => Event::BranchList(l),
+            Msg::Found(f) => Event::Found(f),
             Msg::File(f) => Event::File(f),
             Msg::Diff(d) => Event::Diff(d),
             Msg::Snapshot(tab, cols, rows, bytes) => {
@@ -811,6 +952,19 @@ mod tests {
             Msg::Commit(7, "Fix the thing\n\nBody".into()),
             Msg::Push(7),
             Msg::GitDone(GitDone { tab: 7, ok: true, text: "Committed".into() }),
+            Msg::Branches(7),
+            Msg::Switch(7, b'r', "origin/feat/x".into()),
+            Msg::Search(7, SearchReq { id: 3, text: "fn main".into(), word: true, ..Default::default() }),
+            Msg::BranchList(BranchList {
+                tab: 7,
+                list: Ok(vec![BranchInfo { name: "main".into(), current: true, ..Default::default() }]),
+            }),
+            Msg::Found(Found {
+                id: 3,
+                files: vec![("src/a.rs".into(), vec![(1, "fn main() {}".into(), 0, 7)])],
+                capped: false,
+                error: None,
+            }),
             Msg::ListDir(7, "src".into()),
             Msg::ReadFile(7, "src/a.rs".into()),
             Msg::Dir(DirList { tab: 7, rel: "src".into(), entries: vec![("a.rs".into(), false, false)], error: None }),

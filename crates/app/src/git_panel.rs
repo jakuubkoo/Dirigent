@@ -390,7 +390,7 @@ impl GitPanel {
 
 /// A small bordered button for the panel's bars.
 /// `strong`: the accent look (the next step to take). Sets the hover itself: gpui allows one hover style.
-fn bar_button(id: &'static str, strong: bool) -> gpui::Stateful<gpui::Div> {
+pub fn bar_button(id: &'static str, strong: bool) -> gpui::Stateful<gpui::Div> {
     let t = theme::get();
     div()
         .id(id)

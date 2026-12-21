@@ -281,6 +281,8 @@ struct PrSlot {
 /// What a confirm dialog's action button does.
 enum Then {
     Git(PathBuf, crate::git_ops::Job),
+    /// Switch the branch of this host session's repo (`remote::Msg::Switch`).
+    RemoteSwitch(u64, u8, String),
     /// Discard the open editor's unsaved edits, then do this.
     Leave(Leave),
     /// Close / restart the tab with this id (claude runs in it).
@@ -2320,13 +2322,9 @@ impl Workspace {
                     self.modal = None;
                     self.connect_remote(edit.text.trim().to_string(), window, cx);
                 }
-                Some(Modal::RemoteCommit { edit }) => {
-                    let message = edit.text.trim().to_string();
-                    if message.is_empty() {
-                        self.modal = Some(Modal::RemoteCommit { edit });
-                    } else {
-                        self.remote_git(Some(message), window, cx);
-                    }
+                commit @ Some(Modal::RemoteCommit { .. }) => {
+                    self.modal = commit;
+                    self.remote_commit(window, cx);
                 }
                 Some(Modal::ProjectRename { root, edit }) => {
                     let name = edit.text.trim();
@@ -3247,6 +3245,7 @@ mod history_ui;
 mod perf_editor;
 mod plugin_run;
 mod projects_ui;
+mod remote_code;
 mod remote_ui;
 pub(crate) use projects_ui::open_folder;
 mod setup;

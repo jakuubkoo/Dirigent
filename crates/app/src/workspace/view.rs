@@ -33,7 +33,7 @@ impl Render for Workspace {
         let chrome = Chrome::of(window);
 
         let main = match (&self.overlay, self.tabs.get(self.active)) {
-            (None, _) if let Some(r) = self.remote.as_ref().filter(|r| r.shown) => self.remote_main(r, cx),
+            (None, _) if let Some(r) = self.remote.as_ref().filter(|r| r.shown) => self.remote_main(r),
             (Some(Overlay::Diff(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::File(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::Terminal(v, _)), _) => {
@@ -442,7 +442,7 @@ impl Workspace {
 }
 
 /// A header tab as a pill: the shown one filled, the others plain until hovered.
-fn tab_pill(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
+pub(super) fn tab_pill(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
     let t = theme::get();
     if !theme::modern() {
         // Classic: like VS Code, the shown tab joins the view below, an accent line on top.
@@ -1929,8 +1929,8 @@ impl Workspace {
                     .text_color(if on { t.accent } else { t.text.muted })
                     .cursor_pointer()
                     .hover(|s| s.text_color(t.text.primary))
-                    .child(ui::icon(icon::TERMINAL, 11., if on { t.accent } else { t.text.dim }))
-                    .child(format!("Remote: {}", r.dest))
+                    .child(ui::icon(icon::SERVER, 11., if on { t.accent } else { t.text.dim }))
+                    .child(r.dest.clone())
                     .tooltip(tip("Show this host's sessions"))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.show_remote(true, window, cx)))
             }))
@@ -2144,7 +2144,7 @@ impl Workspace {
             ),
             Some(Modal::Connect { edit }) => Some(scrim().child(self.connect_view(card(), edit)).into_any_element()),
             Some(Modal::RemoteCommit { edit }) => {
-                Some(scrim().child(self.remote_commit_view(card(), edit)).into_any_element())
+                Some(scrim().child(self.remote_commit_view(card(), edit, cx)).into_any_element())
             }
             // Drawn in the diff, under its line (`git_panel::Draft`).
             Some(Modal::Comment { .. }) => None,

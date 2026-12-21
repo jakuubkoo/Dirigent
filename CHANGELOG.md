@@ -41,8 +41,8 @@ All notable changes to Dirigent are recorded here. The format follows
   distro's `ssh` (its `~/.ssh` and agent).
 - Remote mode (#121): Remote: Connect… (Command Center) or `dirigent --connect user@server` shows the sessions of
   the Dirigent running on another machine: a server tab next to Sessions lists them as that machine shows them
-  (projects, branch, agent state, changes), the picked one runs live under a REMOTE header, and what you type goes
-  to it. Over `ssh` only (your keys and agent, no password prompt, no new port); the host runs the
+  (projects, branch, agent state, changes), the picked one runs live under a header naming that machine, and what you
+  type goes to it. Over `ssh` only (your keys and agent, no password prompt, no new port); the host runs the
   installed `dirigent-hook attach` (a Windows host: ssh into its WSL). Sessions keep running on the host when you
   disconnect. The terminal fits the smaller screen, so both show all of it (Settings, Terminal: "Remote: fit both
   screens"; off, the side typed or clicked in last gets its size). The terminal header shows the agent's state, the
@@ -51,9 +51,10 @@ All notable changes to Dirigent are recorded here. The format follows
   A `+` on a project there (or on the host's row) starts a new session on that machine and shows it; a row's x
   closes one there (a second click confirms while an agent runs in it).
   Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
-  The Changes panel lists the shown session's changed files on that machine; a click shows the file's diff, Commit
-  all… commits every change there and Push pushes its branch. The
-  Files panel browses that session's directory there and shows a file's text.
+  The panels work on the shown session's repository there: Changes lists its changed files with their diffs, Commit
+  all… commits them, Push pushes the branch, and the branch button switches or creates one (it asks first when there
+  are uncommitted changes); Files browses its directory and shows files with syntax colors; Search searches them and
+  a result opens at its line.
   A dropped connection (a laptop asleep, Wi-Fi gone) reconnects on its own and shows the same session again, and
   Dirigent connects again at start when it was connected on quit.
 
