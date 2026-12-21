@@ -119,7 +119,7 @@ impl CommitBox {
                 None => Key::Ignored,
             }
         } else {
-            self.area.key(&ks.key, ks.key_char.as_deref(), ctrl, shift)
+            self.area.key(&ks.key, crate::keys::text(ks).as_deref(), ctrl, shift)
         };
         match result {
             Key::Ignored => return,

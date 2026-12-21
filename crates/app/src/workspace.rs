@@ -2256,6 +2256,9 @@ impl Workspace {
         let ks = &ev.keystroke;
         if self.usage_open && ks.key == "escape" {
             self.usage_open = false;
+        if cfg!(target_os = "macos") {
+            crate::keys::CAPS_LOCK.store(window.capslock().on, std::sync::atomic::Ordering::Relaxed);
+        }
             cx.stop_propagation();
             return cx.notify();
         }

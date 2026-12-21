@@ -465,7 +465,7 @@ impl Workspace {
                 None => Key::Ignored,
             }
         } else {
-            s.prompt.key(&ks.key, ks.key_char.as_deref(), ctrl, ks.modifiers.shift)
+            s.prompt.key(&ks.key, crate::keys::text(ks).as_deref(), ctrl, ks.modifiers.shift)
         };
         match result {
             Key::Changed => {

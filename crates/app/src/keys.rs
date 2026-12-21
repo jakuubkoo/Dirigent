@@ -119,6 +119,22 @@ pub fn ctrl(ks: &gpui::Keystroke) -> bool {
     m.platform || (m.control && !(m.alt && ks.key_char.is_some()))
 }
 
+/// Caps Lock is on (macOS only, set on every key press before anything reads it).
+pub static CAPS_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The text a key types. gpui's macOS `key_char` knows Shift and Option but not Caps Lock (elsewhere the OS has
+/// applied it already).
+pub fn text(ks: &gpui::Keystroke) -> Option<String> {
+    let on = CAPS_LOCK.load(std::sync::atomic::Ordering::Relaxed) && !ks.modifiers.alt;
+    ks.key_char.as_deref().map(|t| if on { caps(t) } else { t.to_string() })
+}
+
+/// `t` as Caps Lock types it on macOS: one letter in upper case (Shift doesn't turn it back), the rest as is.
+fn caps(t: &str) -> String {
+    let up = t.to_uppercase();
+    if t.chars().count() == 1 && up.chars().count() == 1 { up } else { t.to_string() }
+}
+
 /// The shortcut modifier held: Cmd on macOS (Ctrl still works there), Ctrl elsewhere.
 pub fn primary(m: &gpui::Modifiers) -> bool {
     m.control || (cfg!(target_os = "macos") && m.platform)
@@ -190,6 +206,13 @@ pub fn listed() -> impl Iterator<Item = (String, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_lock_types_capitals() {
+        for (t, want) in [("a", "A"), ("A", "A"), ("ě", "Ě"), ("1", "1"), ("@", "@"), ("ß", "ß"), ("\n", "\n")] {
+            assert_eq!(caps(t), want);
+        }
+    }
 
     #[test]
     fn keys_are_unique_and_shown_readably() {
