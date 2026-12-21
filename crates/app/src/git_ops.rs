@@ -190,7 +190,7 @@ impl Job {
 }
 
 /// Push, or publish when the branch has no upstream yet.
-fn push(root: &std::path::Path, cancel: &Cancel) -> Result<Done, GitError> {
+pub fn push(root: &std::path::Path, cancel: &Cancel) -> Result<Done, GitError> {
     // A deleted remote branch is never published again from here (only `Republish`, which asks first).
     if remote::upstream_gone(root) {
         return Err(GitError::Failed(GONE.into()));

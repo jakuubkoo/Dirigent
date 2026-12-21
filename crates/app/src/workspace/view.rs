@@ -33,6 +33,7 @@ impl Render for Workspace {
         let chrome = Chrome::of(window);
 
         let main = match (&self.overlay, self.tabs.get(self.active)) {
+            (None, _) if let Some(r) = self.remote.as_ref().filter(|r| r.shown) => self.remote_main(r),
             (Some(Overlay::Diff(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::File(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::Terminal(v, _)), _) => {
@@ -55,7 +56,12 @@ impl Render for Workspace {
                 .gap(z(space::MD))
                 .child(ui::icon(icon::TERMINAL, 28., t.text.dim))
                 .child(div().text_color(t.text.dim).child("No sessions"))
-                .child(div().text_size(z(text_size::SM)).text_color(t.text.dim).child("Ctrl+Shift+T to start one"))
+                .child(
+                    div()
+                        .text_size(z(text_size::SM))
+                        .text_color(t.text.dim)
+                        .child(crate::keys::sub("Ctrl+Shift+T to start one")),
+                )
                 .into_any_element(),
         };
 
@@ -105,6 +111,11 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_action(cx.listener(|w, _: &QuitApp, window, cx| {
+                if !w.ask_before_quit(window, cx) {
+                    cx.quit();
+                }
+            }))
             .on_action(cx.listener(|w, _: &NewSession, window, cx| w.open_new_session(window, cx)))
             .on_action(cx.listener(|w, _: &NewInProject, window, cx| w.new_in_project(window, cx)))
             .on_action(cx.listener(|w, _: &NewTerminal, window, cx| w.ctrl_t(window, cx)))
@@ -119,6 +130,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ShowFiles, window, cx| w.show_panel_tab(Panel::Files, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleDiffMode, _, cx| w.toggle_diff_mode(cx)))
             .on_action(cx.listener(|w, _: &OpenSettings, window, cx| w.open_settings(window, cx)))
+            .on_action(cx.listener(|w, _: &ConnectRemote, _, cx| w.open_connect(cx)))
+            .on_action(cx.listener(|w, _: &DisconnectRemote, window, cx| w.disconnect_remote(window, cx)))
             .on_action(cx.listener(|w, _: &ZoomIn, window, cx| w.zoom(Some(1), window, cx)))
             .on_action(cx.listener(|w, _: &ZoomOut, window, cx| w.zoom(Some(-1), window, cx)))
             .on_action(cx.listener(|w, _: &ZoomReset, window, cx| w.zoom(None, window, cx)))
@@ -187,7 +200,10 @@ impl Render for Workspace {
                                 })
                                 .overflow_hidden()
                                 // Diff and preview belong to the session; Settings fills the main area from the top.
-                                .when(!self.settings_open(), |d| d.child(self.session_header(cx)))
+                                .when(!self.settings_open(), |d| match &self.remote {
+                                    Some(r) if r.shown && self.overlay.is_none() => d.child(self.remote_header(r, cx)),
+                                    _ => d.child(self.session_header(cx)),
+                                })
                                 .child(self.drop_target(main, cx)),
                         ),
                     )
@@ -426,7 +442,7 @@ impl Workspace {
 }
 
 /// A header tab as a pill: the shown one filled, the others plain until hovered.
-fn tab_pill(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
+pub(super) fn tab_pill(d: gpui::Stateful<gpui::Div>, active: bool) -> gpui::Stateful<gpui::Div> {
     let t = theme::get();
     if !theme::modern() {
         // Classic: like VS Code, the shown tab joins the view below, an accent line on top.
@@ -536,13 +552,13 @@ impl Workspace {
             .child(
                 icon_button("new", icon::PLUS, false)
                     .occlude() // not a window drag area (Windows custom title bar)
-                    .tooltip(tip("New session  Ctrl+Shift+T"))
+                    .tooltip(tip(crate::keys::sub("New session  Ctrl+Shift+T")))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_new_session(window, cx))),
             )
             .child(
                 icon_button("settings", icon::SETTINGS, self.settings_open())
                     .occlude()
-                    .tooltip(tip("Settings  Ctrl+,"))
+                    .tooltip(tip(crate::keys::sub("Settings  Ctrl+,")))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_settings(window, cx))),
             )
     }
@@ -610,11 +626,323 @@ impl Workspace {
             })
     }
 
+    /// Group name and color of a sidebar group (`None`: "Other").
+    fn group_label(&self, key: &Option<PathBuf>) -> (String, Option<gpui::Rgba>) {
+        match key {
+            Some(root) => (
+                self.projects.get(root).map(|p| p.display()).unwrap_or_else(|| {
+                    root.file_name().map_or(root.display().to_string(), |n| n.to_string_lossy().into_owned())
+                }),
+                Some(self.project_color(root)),
+            ),
+            None => ("Other".into(), None),
+        }
+    }
+
+    /// For an attached Dirigent (`crate::remote`): the spawned sessions as this Sessions panel shows them, in its
+    /// order.
+    pub(super) fn remote_rows(&self, cx: &gpui::App) -> Vec<crate::remote::Info> {
+        use crate::remote::{AgentState, Info};
+        let now = now_secs();
+        let mut out = Vec::new();
+        for (key, members) in self.groups() {
+            let (group, color) = self.group_label(&key);
+            for i in members {
+                let tab = &self.tabs[i];
+                let Some(view) = &tab.view else { continue };
+                let exited = view.read(cx).session.is_exited();
+                let agent = if exited { agent::Agent::default() } else { self.agent(i) };
+                let state = match agent.state {
+                    agent::State::Working => AgentState::Working,
+                    agent::State::NeedsYou => AgentState::NeedsYou,
+                    agent::State::Done => AgentState::Done,
+                    agent::State::Ready => AgentState::Ready,
+                    agent::State::NoAgent if tab.claude_session.is_some() => AgentState::Resumable,
+                    agent::State::NoAgent => AgentState::None,
+                };
+                let (totals, branch) = match &tab.repo {
+                    TabRepo::Repo(root) => {
+                        let st = self.repos.status(root);
+                        (st.as_ref().map(|s| s.totals()).filter(|t| t.0 > 0), st.map(|s| s.branch.clone()))
+                    }
+                    _ => (None, None),
+                };
+                let changes = self.tracker.view(tab.id as u32);
+                let agent_ran = tab.claude_session.is_some() || !changes.touched.is_empty();
+                let changes = if agent_ran {
+                    changes.summary.map(|(n, a, d)| (Some(n as u64), a, d))
+                } else {
+                    totals.map(|(_, a, d)| (None, a, d))
+                };
+                out.push(Info {
+                    id: tab.id as u64,
+                    title: self.tab_title(i),
+                    cwd: tab.cwd.display().to_string(),
+                    group: group.clone(),
+                    root: key.as_ref().map(|r| r.display().to_string()),
+                    color: color.map(theme::pack),
+                    branch: branch.is_some(),
+                    second: branch.unwrap_or_else(|| short_path(&tab.cwd)),
+                    state,
+                    unseen: agent.unseen,
+                    ago: agent.last_activity.map(|a| ui::fmt_ago(now - a)),
+                    since: agent.state_since.map(|s| fmt_for(now - s)),
+                    changes,
+                });
+            }
+        }
+        out
+    }
+
+    /// The Sessions panel showing a connected host (the server tab next to Sessions): the host, then its groups and
+    /// rows as its own Sessions panel shows them.
+    fn remote_list(&self, r: &super::remote_ui::Remote, items: &mut Vec<gpui::AnyElement>, cx: &mut Context<Self>) {
+        let t = theme::get();
+        let modern = theme::modern();
+        let attached = r.attached();
+        let mut i = 0;
+        while i < r.sessions.len() {
+            let group = &r.sessions[i].group;
+            let n = r.sessions[i..].iter().take_while(|s| &s.group == group).count();
+            let members = &r.sessions[i..i + n];
+            let needs = members.iter().filter(|s| s.state == crate::remote::AgentState::NeedsYou).count();
+            let root = members[0].root.clone();
+            let gname = SharedString::from(format!("remote-group-{i}"));
+            items.push(
+                div()
+                    .id(("remote-group", i))
+                    .relative()
+                    .group(gname.clone())
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .h(z(height::group_header()))
+                    .mt(z(if modern { space::XL } else { space::MD }))
+                    .px(z(space::MD))
+                    .mx(z(space::SM))
+                    .text_size(z(if modern { text_size::SM } else { text_size::MD }))
+                    .children(
+                        members[0].color.map(|c| div().flex_none().size(z(8.)).rounded_full().bg(theme::unpack(c))),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(gpui::relative(0.6))
+                            .truncate()
+                            .font_weight(if modern { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD })
+                            .text_color(if modern { t.text.muted } else { t.text.primary })
+                            .child(group.clone()),
+                    )
+                    .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child(n.to_string()))
+                    .when(needs > 0, |d| {
+                        d.child(
+                            div()
+                                .ml_auto()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(z(text_size::XS))
+                                .text_color(t.state.needs_you)
+                                .child(format!("{needs} need{} you", if needs == 1 { "s" } else { "" })),
+                        )
+                    })
+                    // A new session there on the host, shown here as it starts.
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right(z(space::XS))
+                            .pl(z(space::XS))
+                            .flex()
+                            .items_center()
+                            .bg(t.bg.hover)
+                            .opacity(0.)
+                            .group_hover(gname, |s| s.opacity(1.))
+                            .child(
+                                div()
+                                    .id(("remote-plus", i))
+                                    .size(z(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(z(radius::SM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg.selected))
+                                    .child(ui::icon(icon::PLUS, 13., t.text.muted))
+                                    .tooltip(tip(format!("New session in {group} on {}", r.dest)))
+                                    .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        w.remote_new(root.clone().unwrap_or_default(), window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+            for s in members {
+                let active = r.shown && attached == Some(s.id) && self.overlay.is_none();
+                items.push(self.remote_row(s, active, r.client.is_some(), cx));
+            }
+            i += n;
+        }
+    }
+
+    /// One host session in the Sessions panel, drawn like `session_row`.
+    fn remote_row(
+        &self,
+        s: &crate::remote::Info,
+        active: bool,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use crate::remote::AgentState;
+        let t = theme::get();
+        let bold = s.unseen;
+        let dot = |size: f32, fill: Option<gpui::Rgba>| {
+            div()
+                .flex_none()
+                .size(z(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(z(size)).rounded_full().map(|d| match fill {
+                    Some(c) => d.bg(c),
+                    None => d.border_1().border_color(t.text.dim),
+                }))
+                .into_any_element()
+        };
+        let state_icon: gpui::AnyElement = match s.state {
+            AgentState::Working => {
+                self.spinner_drawn.set(true);
+                let phase = (SPIN_EPOCH.elapsed().as_millis() % 1000) as f32 / 1000.;
+                ui::icon(icon::SPINNER, 14., t.state.working)
+                    .with_transformation(Transformation::rotate(percentage(phase)))
+                    .into_any_element()
+            }
+            AgentState::NeedsYou => dot(8., Some(t.state.needs_you)),
+            AgentState::Done => {
+                ui::icon(icon::DONE, 14., if s.unseen { t.state.done } else { t.state.done_seen }).into_any_element()
+            }
+            AgentState::Ready => dot(7., None),
+            AgentState::Resumable => ui::icon(icon::RESUMABLE, 13., t.text.dim).into_any_element(),
+            AgentState::None => div().flex_none().size(z(14.)).into_any_element(),
+        };
+        let bar = if s.state == AgentState::NeedsYou {
+            Some(t.state.needs_you)
+        } else if active && !theme::modern() {
+            Some(t.accent)
+        } else {
+            None
+        };
+        let color = s.color.map_or(t.text.dim, theme::unpack);
+        let id = s.id;
+        let asking = self.remote.as_ref().is_some_and(|r| r.confirm_close == Some(id));
+        let gname = SharedString::from(format!("remote-row-{id}"));
+        // Its x: closes the session there; with an agent in it, a second click confirms.
+        let close = div()
+            .id(("remote-close", id as usize))
+            .absolute()
+            .top(z(space::XS))
+            .right(z(space::XS))
+            .flex()
+            .items_center()
+            .gap(z(space::XS))
+            .px(z(space::XS))
+            .rounded(z(radius::SM))
+            .bg(t.bg.hover)
+            .cursor_pointer()
+            .when(!asking, |d| d.opacity(0.).group_hover(gname.clone(), |s| s.opacity(1.)))
+            .when(asking, |d| {
+                d.child(div().text_size(z(text_size::XS)).text_color(t.state.needs_you).child("Close? Click again"))
+            })
+            .child(ui::icon(icon::CLOSE, 12., if asking { t.state.needs_you } else { t.text.muted }))
+            .tooltip(tip("Close this session there"))
+            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                w.remote_close(id, cx);
+            }));
+        div()
+            .id(("remote-row", id as usize))
+            .group(gname)
+            .child(close)
+            .relative()
+            .h(z(height::session_row()))
+            .mx(z(space::SM))
+            .px(z(space::MD))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(z(space::XXS))
+            .rounded(z(radius::MD))
+            .cursor_pointer()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(active, |d| d.bg(t.bg.selected).border_color(t.border.subtle))
+            .when(!active, |d| d.hover(|s| s.bg(t.bg.hover)))
+            .when(!live, |d| d.opacity(0.5))
+            .children(bar.map(|c| div().absolute().left_0().top(z(6.)).bottom(z(6.)).w(z(3.)).rounded_full().bg(c)))
+            .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                w.show_remote(true, window, cx);
+                w.remote_attach(id, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(z(text_size::MD))
+                            .font_weight(if bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if active || bold { t.text.primary } else { t.text.muted })
+                            .child(s.title.clone()),
+                    )
+                    .children(
+                        s.ago
+                            .clone()
+                            .map(|a| div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child(a)),
+                    )
+                    .child(div().flex_none().child(state_icon)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::XS))
+                    .text_size(z(text_size::XS))
+                    .text_color(t.text.dim)
+                    .when(s.branch, |d| d.child(ui::icon(icon::BRANCH, 11., color)))
+                    .child(div().min_w_0().truncate().child(s.second.clone()))
+                    .children(s.changes.map(|(files, add, del)| {
+                        let clamp = |v: u64| v.min(u32::MAX as u64) as u32;
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .flex()
+                            .gap(z(space::XS))
+                            .children(
+                                files.map(|n| {
+                                    div().child(if n == 1 { "1 file".to_string() } else { format!("{n} files") })
+                                }),
+                            )
+                            .child(line_counts(Some((clamp(add), clamp(del)))))
+                    })),
+            )
+            .into_any_element()
+    }
+
     /// The Sessions panel: project groups and their session rows.
     fn sessions_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         let now = now_secs();
         let mut items: Vec<gpui::AnyElement> = Vec::new();
+        if let Some(r) = self.remote.as_ref().filter(|r| r.list) {
+            self.remote_group(r, &mut items, cx);
+            self.remote_list(r, &mut items, cx);
+            return div().id("sessions").size_full().overflow_y_scroll().pb(z(space::MD)).children(items);
+        }
         for (gi, (key, members)) in self.groups().into_iter().enumerate() {
             let collapsed = self.collapsed.contains(&group_id(&key));
             let needs = members.iter().filter(|&&i| self.agent(i).state == agent::State::NeedsYou).count();
@@ -792,8 +1120,14 @@ impl Workspace {
         };
         let body = match shown {
             Panel::Sessions => self.sessions_list(cx).into_any_element(),
-            Panel::Changes => self.git_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
-            Panel::Files => self.files_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+            Panel::Changes => match self.remote.as_ref().filter(|r| r.shown && self.overlay.is_none()) {
+                Some(r) => self.remote_changes(r, cx),
+                None => self.git_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+            },
+            Panel::Files => match self.remote.as_ref().filter(|r| r.shown && self.overlay.is_none()) {
+                Some(r) => self.remote_files(r, cx),
+                None => self.files_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+            },
             Panel::Search => {
                 self.search_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }
@@ -1145,7 +1479,7 @@ impl Workspace {
         let plus = icon_button("new-terminal", icon::PLUS, false)
             .occlude()
             .flex_none()
-            .tooltip(tip("New terminal  Ctrl+T"))
+            .tooltip(tip(crate::keys::sub("New terminal  Ctrl+T")))
             .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.new_terminal(window, cx)));
         ui::overlay_header()
             .h(z(height::session_header()))
@@ -1304,7 +1638,7 @@ impl Workspace {
                             .cursor_pointer()
                             .hover(|s| s.bg(t.bg.selected))
                             .when(!active, |d| d.invisible().group_hover("file-tab", |s| s.visible()))
-                            .tooltip(tip("Close  Ctrl+W"))
+                            .tooltip(tip(crate::keys::sub("Close  Ctrl+W")))
                             .child(ui::icon(icon::CLOSE, 11., t.text.muted))
                             .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
@@ -1338,12 +1672,14 @@ impl Workspace {
         let tabs: Vec<_> = lay
             .panels(d)
             .map(|p| {
-                let active = p == shown;
+                let remote_list = p == Panel::Sessions && self.remote.as_ref().is_some_and(|r| r.list);
+                let here = p == shown;
+                let active = here && !remote_list;
                 let (glyph, hint) = match p {
-                    Panel::Sessions => (icon::SESSIONS, "Sessions  Ctrl+Shift+B"),
-                    Panel::Files => (icon::FILES, "Files  Ctrl+Shift+E"),
-                    Panel::Changes => (icon::CHANGES, "Changes  Ctrl+Shift+G"),
-                    Panel::Search => (icon::SEARCH, "Search in files  Ctrl+Shift+F"),
+                    Panel::Sessions => (icon::SESSIONS, crate::keys::sub("Sessions  Ctrl+Shift+B")),
+                    Panel::Files => (icon::FILES, crate::keys::sub("Files  Ctrl+Shift+E")),
+                    Panel::Changes => (icon::CHANGES, crate::keys::sub("Changes  Ctrl+Shift+G")),
+                    Panel::Search => (icon::SEARCH, crate::keys::sub("Search in files  Ctrl+Shift+F")),
                     Panel::Database => (icon::DATABASE, "Database"),
                 };
                 let ws = ws.clone();
@@ -1359,7 +1695,12 @@ impl Workspace {
                     .child(
                         square_button(SharedString::from(hint), glyph, active)
                             .tooltip(tip(hint))
-                            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.set_panel_tab(p, cx)))
+                            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                                if p == Panel::Sessions {
+                                    w.show_remote_list(false, cx);
+                                }
+                                w.set_panel_tab(p, cx)
+                            }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |w, e: &MouseDownEvent, _, cx| {
@@ -1378,6 +1719,33 @@ impl Workspace {
                                 cx.new(|_| RowGhost(label.into()))
                             }),
                     )
+                    // Connected to another machine: its sessions, one click away from these.
+                    .when(p == Panel::Sessions && self.remote.is_some(), |d| {
+                        let on = remote_list && here;
+                        let hint = format!("Sessions on {}", self.remote.as_ref().map_or("", |r| r.dest.as_str()));
+                        // A dot while one of them needs you and they aren't on screen.
+                        let needs = !on
+                            && self.remote.as_ref().is_some_and(|r| {
+                                r.sessions.iter().any(|s| s.state == crate::remote::AgentState::NeedsYou)
+                            });
+                        d.child(
+                            square_button(SharedString::from("remote-list"), icon::SERVER, on)
+                                .relative()
+                                .when(needs, |b| {
+                                    b.child(
+                                        div()
+                                            .absolute()
+                                            .top(z(3.))
+                                            .right(z(3.))
+                                            .size(z(6.))
+                                            .rounded_full()
+                                            .bg(theme::get().state.needs_you),
+                                    )
+                                })
+                                .tooltip(tip(hint))
+                                .on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.show_remote_list(true, cx))),
+                        )
+                    })
                     // The changed-file count belongs to the Changes icon, not the end of the row.
                     .when(p == Panel::Changes && changes > 0, |d| {
                         d.child(
@@ -1413,7 +1781,7 @@ impl Workspace {
                     if d == Dock::Left { icon::SIDEBAR_CLOSE } else { icon::DOCK_RIGHT_CLOSE },
                     false,
                 )
-                .tooltip(tip(if lay.sessions == d { "Hide dock  Ctrl+Shift+B" } else { "Hide dock" }))
+                .tooltip(tip(if lay.sessions == d { crate::keys::sub("Hide dock  Ctrl+Shift+B") } else { "Hide dock" }))
                 .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.set_dock_open(d, false, cx))),
             )
     }
@@ -1426,6 +1794,11 @@ impl Workspace {
             let b = h.board.lock().unwrap();
             (b.five_hour, b.seven_day)
         });
+        // Nothing here (no Claude ran on this machine): the connected host's.
+        let (five, seven) = match &self.remote {
+            Some(r) if five.is_none() && seven.is_none() => r.limits,
+            _ => (five, seven),
+        };
         let left = self.settings.limits_remaining;
         let limit = |label: &'static str, l: Option<hook::Limit>| {
             l.map(|l| {
@@ -1546,6 +1919,21 @@ impl Workspace {
                     .tooltip(tip(hint))
                     .on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.update_clicked(cx)))
             }))
+            .children(self.remote.as_ref().map(|r| {
+                let on = r.client.is_some();
+                div()
+                    .id("status-remote")
+                    .flex()
+                    .items_center()
+                    .gap(z(space::XS))
+                    .text_color(if on { t.accent } else { t.text.muted })
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(t.text.primary))
+                    .child(ui::icon(icon::SERVER, 11., if on { t.accent } else { t.text.dim }))
+                    .child(r.dest.clone())
+                    .tooltip(tip("Show this host's sessions"))
+                    .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.show_remote(true, window, cx)))
+            }))
             .children(branch.map(|(b, ab)| {
                 div()
                     .id("status-branch")
@@ -1558,7 +1946,7 @@ impl Workspace {
                     .child(ui::icon(icon::BRANCH, 11., t.text.dim))
                     .child(b)
                     .children(ab.map(ui::ahead_behind).filter(|s| !s.is_empty()))
-                    .tooltip(tip("Switch or create a branch (Ctrl+Shift+O)"))
+                    .tooltip(tip(crate::keys::sub("Switch or create a branch (Ctrl+Shift+O)")))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_branches(window, cx)))
             }))
             .child(div().text_color(t.text.dim).child(format!("{n} session{}", if n == 1 { "" } else { "s" })))
@@ -1754,6 +2142,10 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
+            Some(Modal::Connect { edit }) => Some(scrim().child(self.connect_view(card(), edit)).into_any_element()),
+            Some(Modal::RemoteCommit { edit }) => {
+                Some(scrim().child(self.remote_commit_view(card(), edit, cx)).into_any_element())
+            }
             // Drawn in the diff, under its line (`git_panel::Draft`).
             Some(Modal::Comment { .. }) => None,
             Some(Modal::ProjectDefaults(d)) => {
@@ -1832,7 +2224,7 @@ fn dropped_words(words: &[String], kept: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn text_field(edit: &LineEdit) -> impl IntoElement {
+pub(super) fn text_field(edit: &LineEdit) -> impl IntoElement {
     let t = theme::get();
     div()
         .flex()

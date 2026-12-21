@@ -5,7 +5,8 @@
 # containers. workflow_dispatch only rebuilds the APT repository from the published releases. The Windows x86_64 zip
 # (both exes and the static musl helper WSL sessions run) and an installer with the same files are built alongside and
 # added to the published release by `publish-windows`, with their lines in SHA256SUMS: a failed Windows build never
-# holds back Linux or apt. See RELEASING.md.
+# holds back Linux or apt. The macOS arm64 Dirigent.app (a tarball) is added the same way by `publish-macos`. See
+# RELEASING.md.
 name: Release
 
 on:
@@ -44,7 +45,7 @@ jobs:
           else
             # The files API, paged: `gh pr diff` refuses a PR of more than 300 files.
             files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename') || exit 1
-            path='^(\.github/workflows/release\.yml|scripts/(install|build-deb|apt-repo)\.sh|packaging/)'
+            path='^(\.github/workflows/release\.yml|scripts/(install|build-deb|apt-repo|build-macos-app)\.sh|packaging/)'
             dry_run=$(grep -qE "$path" <<<"$files" && echo true || echo false)
           fi
           echo "dry run: $dry_run"
@@ -198,6 +199,33 @@ jobs:
             dist/*-setup.exe
           if-no-files-found: error
 
+  # macOS arm64: Dirigent.app, ad-hoc signed, in a tarball (scripts/build-macos-app.sh).
+  build-macos:
+    needs: gate
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.gate.outputs.dry_run == 'true') }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Build
+        run: |
+          DIRIGENT_BUILD="$(git rev-parse --short HEAD) $(git log -1 --format=%cs)"
+          export DIRIGENT_BUILD
+          cargo build --release --locked
+          target/release/dirigent --version
+      - name: Package
+        run: |
+          brew install librsvg
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          scripts/build-macos-app.sh "$version" target/release dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos
+          path: dist/*-arm64-macos.tar.gz
+          if-no-files-found: error
+
   publish:
     needs: build
     # A plain `if` adds an implicit success(), which also checks the skipped `gate` behind `build` and skipped this
@@ -237,6 +265,13 @@ jobs:
           pattern: "{release,release-windows}"
           merge-multiple: true
           path: dist
+      # As published: a re-run after `publish-macos` keeps the macOS line.
+      - name: The release's SHA256SUMS
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir dist --clobber
       - name: SHA256SUMS with the zip
         run: |
           cd dist
@@ -250,6 +285,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*.zip dist/*-setup.exe dist/SHA256SUMS
+
+  # The macOS tarball into the release, and its line into the release's SHA256SUMS as published (after
+  # `publish-windows`, which rewrites that file too). A failed Windows build doesn't hold it back.
+  publish-macos:
+    needs: [build, build-macos, publish, publish-windows]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && needs.build-macos.result == 'success'
+      && (github.ref_type != 'tag' || needs.publish.result == 'success') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # upload to the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: dist
+      - name: The release's SHA256SUMS
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir dist
+      - name: SHA256SUMS with the tarball
+        run: |
+          cd dist
+          touch SHA256SUMS
+          grep -vE -- '-arm64-macos\.tar\.gz$' SHA256SUMS > sums || true
+          sha256sum -- *-arm64-macos.tar.gz >> sums
+          mv sums SHA256SUMS
+          cat SHA256SUMS
+      - name: Add to the GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*-arm64-macos.tar.gz dist/SHA256SUMS
 
   # PR dry run: the .deb through a signed repo (throwaway key) into clean containers: install, check, upgrade.
   apt-test:

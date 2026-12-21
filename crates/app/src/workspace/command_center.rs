@@ -214,7 +214,7 @@ impl Workspace {
                 cc.scroll.scroll_to_item(cc.sel, ScrollStrategy::Nearest);
                 return cx.notify();
             }
-            "enter" => return self.cc_run(None, ks.modifiers.control, window, cx),
+            "enter" => return self.cc_run(None, crate::keys::primary(&ks.modifiers), window, cx),
             "i" if ks.modifiers.alt && quick_open::parse(&cc.edit.text).0 == Mode::Files => {
                 cc.ignored = !cc.ignored;
                 self.cc_load(cx);
@@ -226,7 +226,7 @@ impl Workspace {
             Edit::Changed => self.cc_changed(cx),
             Edit::Moved => cx.notify(),
             Edit::Cancel => self.close_modal(window, cx),
-            Edit::Submit => self.cc_run(None, ks.modifiers.control, window, cx),
+            Edit::Submit => self.cc_run(None, crate::keys::primary(&ks.modifiers), window, cx),
             Edit::Ignored => {}
         }
     }
@@ -317,7 +317,9 @@ impl Workspace {
             .child(canvas(move |b, _, _| anchor.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
             .child(ui::icon(icon::SEARCH, 12., t.text.dim))
             .child(div().flex_1().min_w_0().truncate().child(project.unwrap_or_else(|| "Search".into())))
-            .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child("Ctrl+P"))
+            .child(
+                div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child(crate::keys::sub("Ctrl+P")),
+            )
             // Not a window drag / maximize.
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_cc("", window, cx)))
@@ -390,7 +392,7 @@ impl Workspace {
                 .border_color(t.border.subtle)
                 .text_size(z(text_size::XS))
                 .text_color(t.text.dim)
-                .child("Enter open · Ctrl+Enter diff · name:42 line")
+                .child(crate::keys::sub("Enter open · Ctrl+Enter diff · name:42 line"))
                 .child(div().flex_1())
                 .when(cc.capped, |d| {
                     d.child(div().text_color(t.state.needs_you).child("Too many files: not all indexed"))
@@ -477,9 +479,9 @@ fn cc_row(cc: &Cc, i: usize, cx: &mut Context<Workspace>) -> AnyElement {
         .cursor_pointer()
         .when(i == cc.sel, |d| d.bg(t.bg.selected))
         .hover(|s| s.bg(t.bg.hover))
-        .on_click(
-            cx.listener(move |w, e: &ClickEvent, window, cx| w.cc_run(Some(i), e.modifiers().control, window, cx)),
-        );
+        .on_click(cx.listener(move |w, e: &ClickEvent, window, cx| {
+            w.cc_run(Some(i), crate::keys::primary(&e.modifiers()), window, cx)
+        }));
     match &cc.rows[i] {
         Row::File(hit) => {
             let Some(e) = cc.files.get(hit.ix) else { return row.into_any_element() };

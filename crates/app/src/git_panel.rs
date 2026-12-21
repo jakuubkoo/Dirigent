@@ -390,7 +390,7 @@ impl GitPanel {
 
 /// A small bordered button for the panel's bars.
 /// `strong`: the accent look (the next step to take). Sets the hover itself: gpui allows one hover style.
-fn bar_button(id: &'static str, strong: bool) -> gpui::Stateful<gpui::Div> {
+pub fn bar_button(id: &'static str, strong: bool) -> gpui::Stateful<gpui::Div> {
     let t = theme::get();
     div()
         .id(id)
@@ -489,7 +489,7 @@ impl GitPanel {
                     .child(ui::icon(icon::BRANCH, 13., t.accent))
                     .child(div().flex_1().min_w_0().truncate().child(st.branch.clone()))
                     .child(ui::icon(icon::CHEVRON_DOWN, 12., t.text.dim))
-                    .tooltip(tip("Switch or create a branch (Ctrl+Shift+O)"))
+                    .tooltip(tip(crate::keys::sub("Switch or create a branch (Ctrl+Shift+O)")))
                     .on_click(move |_: &ClickEvent, window, cx| {
                         let _ = ws2.update(cx, |w, cx| w.open_branches(window, cx));
                     }),
@@ -1754,7 +1754,7 @@ impl DiffView {
                     .child(probe)
                     .child(view.join(" · "))
                     .child(ui::icon(icon::CHEVRON_DOWN, 11., t.text.dim))
-                    .tooltip(tip("Unified / split (Ctrl+Shift+D), split style, structural / word"))
+                    .tooltip(tip(crate::keys::sub("Unified / split (Ctrl+Shift+D), split style, structural / word")))
                     .on_click(move |ev: &ClickEvent, _, cx| {
                         let (at, below) = (ev.position(), view_at.get());
                         let _ = ws3.update(cx, |w, cx| {

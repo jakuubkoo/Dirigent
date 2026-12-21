@@ -139,7 +139,13 @@ fn decode(b: &[u8]) -> Vec<u8> {
 /// This machine's hostname (what zsh's `$HOST` holds).
 #[cfg(unix)]
 pub fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; gethostname NUL-terminates within it (or we cut at its end).
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
 /// This machine's name (what our PowerShell prompt hook puts in OSC 7).

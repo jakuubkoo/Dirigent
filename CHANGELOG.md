@@ -8,6 +8,14 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- macOS on Apple Silicon (experimental): `Dirigent.app` from CI (ad-hoc signed). Started from Finder or the Dock
+  it takes PATH from your login shell (Homebrew's `gh`, language servers) and writes its output to `dirigent.log`.
+  Shortcuts take Cmd where Linux and Windows take Ctrl (Cmd+Shift+T, Cmd+P, Cmd+1..9; Ctrl+Tab stays), Cmd+click
+  opens links in the terminal, Cmd+C / Cmd+V copy and paste there, Cmd+Q quits. A menu bar (Dirigent, Session, Go,
+  View, Git) lists the actions with their shortcuts. Saved database passwords go to the
+  Keychain, deleted files to the Trash (macOS 15 or newer). Notifications (needs you / done) come from Dirigent.app,
+  silent, and a click brings the session forward. Session history marks Claude sessions running outside Dirigent. Characters made with Option (Czech `@`, `[`, `{`) type as
+  themselves in the terminal.
 - Database panel (#99): a new dock tab browses a MySQL or MariaDB database. It fills the connection in from the
   project's `.env` (`DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`); edit
   it, then Connect. It lists the databases and their tables; a table opens over the terminal, 200 rows a page. The
@@ -31,6 +39,24 @@ All notable changes to Dirigent are recorded here. The format follows
   form. Dirigent runs the system `ssh` with a port forward, so your keys, ssh-agent and `~/.ssh/config` apply; it
   never asks for a password. Saved with the connection; Disconnect closes the tunnel. A project in WSL uses the
   distro's `ssh` (its `~/.ssh` and agent).
+- Remote mode (#121): Remote: Connect… (Command Center) or `dirigent --connect user@server` shows the sessions of
+  the Dirigent running on another machine: a server tab next to Sessions lists them as that machine shows them
+  (projects, branch, agent state, changes), the picked one runs live under a header naming that machine, and what you
+  type goes to it. Over `ssh` only (your keys and agent, no password prompt, no new port); the host runs the
+  installed `dirigent-hook attach` (a Windows host: ssh into its WSL). Sessions keep running on the host when you
+  disconnect. The terminal fits the smaller screen, so both show all of it (Settings, Terminal: "Remote: fit both
+  screens"; off, the side typed or clicked in last gets its size). The terminal header shows the agent's state, the
+  status bar that machine's Claude limits, and the screen is drawn again from the host while it changes, so it
+  can't stay garbled.
+  A `+` on a project there (or on the host's row) starts a new session on that machine and shows it; a row's x
+  closes one there (a second click confirms while an agent runs in it).
+  Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
+  The panels work on the shown session's repository there: Changes lists its changed files with their diffs, Commit
+  all… commits them, Push pushes the branch, and the branch button switches or creates one (it asks first when there
+  are uncommitted changes); Files browses its directory and shows files with syntax colors; Search searches them and
+  a result opens at its line.
+  A dropped connection (a laptop asleep, Wi-Fi gone) reconnects on its own and shows the same session again, and
+  Dirigent connects again at start when it was connected on quit.
 
 ## [0.7.0] - 2026-12-19
 

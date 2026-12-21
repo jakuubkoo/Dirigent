@@ -3,6 +3,7 @@
 //! Started under the name `claude` it is the shim instead (`hook::shim`).
 //! Windows: `dirigent-hook <pipe> 0 relay` passes a message the Linux helper built inside WSL on to the app.
 //! Linux: `dirigent-hook git-server` runs the app's git calls for repos inside a WSL distro (`gitserve`).
+//! `dirigent-hook attach`: run over SSH by another machine's Dirigent, joins stdin/stdout to the app running here.
 //!
 //! Fire-and-forget: forwards a small message to the app (Unix a non-blocking datagram, Windows a named pipe). If the
 //! app isn't running the send fails instantly and is ignored. Always exits 0 so Claude Code is never slowed down or
@@ -29,6 +30,15 @@ fn main() {
         && mode == "git-server"
     {
         std::process::exit(gitserve::serve());
+    }
+    if let [_, mode] = args.as_slice()
+        && mode == "attach"
+    {
+        if let Err(e) = hook::attach::bridge() {
+            eprintln!("dirigent: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     let [_, socket, tab, mode, rest @ ..] = args.as_slice() else { return };
     // Windows, started from WSL through interop: a message the Linux helper built, passed on as is.

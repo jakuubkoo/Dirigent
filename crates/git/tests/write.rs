@@ -94,7 +94,7 @@ fn files_stage_unstage_discard_and_trash() {
     write::discard(&r, &file(&r, "f.txt")).unwrap();
     assert_eq!(sh(&d, &["status", "--porcelain"]), "?? new.txt\n");
     // Untracked → the trash (a temp XDG_DATA_HOME on the same filesystem), never deleted.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let data = d.join("xdg-data");
         std::fs::create_dir_all(&data).unwrap();
@@ -103,6 +103,12 @@ fn files_stage_unstage_discard_and_trash() {
         write::discard(&r, &file(&r, "new.txt")).unwrap();
         assert!(!d.join("new.txt").exists());
         assert!(data.join("Trash/files/new.txt").exists(), "moved to the trash");
+    }
+    // macOS: the user's real Trash (`/usr/bin/trash`).
+    #[cfg(target_os = "macos")]
+    {
+        write::discard(&r, &file(&r, "new.txt")).unwrap();
+        assert!(!d.join("new.txt").exists());
     }
     // Windows: the real Recycle Bin, which lists it as deleted from this directory.
     #[cfg(windows)]

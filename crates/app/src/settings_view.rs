@@ -89,6 +89,7 @@ enum Key {
     Density,
     Ansi,
     DiskHistory,
+    RemoteFit,
 }
 
 enum Ctl {
@@ -187,6 +188,13 @@ const ITEMS: &[Item] = &[
         label: "Shell",
         desc: "What new sessions run. Automatic: PowerShell 7 when installed, else Windows PowerShell. Git Bash comes with Git for Windows.",
         ctl: Ctl::Choice(&["Automatic", "PowerShell 7", "Windows PowerShell", "Command Prompt", "Git Bash"]),
+    },
+    Item {
+        key: Key::RemoteFit,
+        cat: Cat::Terminal,
+        label: "Remote: fit both screens",
+        desc: "A session open here and on another machine (Remote: Connect…) gets the smaller screen's size, so both show all of it and the larger one has empty space around it. Off: it gets the size of the screen typed or clicked in last, and the other one shows it cut off or with empty space.",
+        ctl: Ctl::Toggle,
     },
     Item {
         key: Key::CtrlT,
@@ -432,6 +440,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::Accent => Val::Text(s.accent.clone().into()),
         Key::Ansi => Val::Text(s.ansi.clone().into()),
         Key::DiskHistory => Val::Bool(s.history_on_disk),
+        Key::RemoteFit => Val::Bool(s.remote_fit_both),
     }
 }
 
@@ -481,6 +490,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::Accent, Val::Text(t)) => s.accent = t.into(),
         (Key::Ansi, Val::Text(t)) => s.ansi = t.into(),
         (Key::DiskHistory, Val::Bool(b)) => s.history_on_disk = b,
+        (Key::RemoteFit, Val::Bool(b)) => s.remote_fit_both = b,
         _ => {}
     }
 }
@@ -1234,8 +1244,10 @@ impl Render for SettingsView {
                     let list = self.projects_of(&projects, &q);
                     if list.is_empty() {
                         rows.push(
-                            ui::note("No projects yet: open a session from the picker (Ctrl+Shift+T).")
-                                .into_any_element(),
+                            ui::note(crate::keys::sub(
+                                "No projects yet: open a session from the picker (Ctrl+Shift+T).",
+                            ))
+                            .into_any_element(),
                         );
                     }
                     for p in list {
@@ -1822,8 +1834,8 @@ impl SettingsView {
             .border_b_1()
             .border_color(t.border.subtle)
             .child(Self::row_text(
-                item.label.into(),
-                item.desc,
+                crate::keys::sub(item.label).into(),
+                crate::keys::sub(item.desc),
                 format!(
                     "Default: {}",
                     match (show(item, def.clone()), &item.ctl) {
@@ -2169,7 +2181,10 @@ fn theme_card(
 
 /// Settings that do nothing on this OS stay out of the list: Windows toasts are always silent (gpui), so Sound.
 fn shown(k: Key) -> bool {
-    !(cfg!(windows) && k == Key::Sound)
+    // macOS: Cmd+T always opens a terminal (it never was a terminal key there).
+    // Windows and macOS notifications are silent (gpui).
+    let silent = cfg!(any(windows, target_os = "macos"));
+    !(silent && k == Key::Sound) && !(cfg!(target_os = "macos") && k == Key::CtrlT)
 }
 
 /// "3 commands", "1 theme": the non-zero counts.
@@ -2400,8 +2415,9 @@ mod tests {
 
     #[test]
     fn sound_is_hidden_where_toasts_are_silent() {
-        assert_eq!(shown(Key::Sound), !cfg!(windows));
-        assert!(ITEMS.iter().filter(|i| i.key != Key::Sound).all(|i| shown(i.key)));
+        assert_eq!(shown(Key::Sound), !cfg!(any(windows, target_os = "macos")));
+        assert_eq!(shown(Key::CtrlT), !cfg!(target_os = "macos"));
+        assert!(ITEMS.iter().filter(|i| ![Key::Sound, Key::CtrlT].contains(&i.key)).all(|i| shown(i.key)));
     }
 
     #[test]

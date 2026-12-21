@@ -105,16 +105,21 @@ pub fn unstage(repo: &Repo, files: &[FileChange]) -> Result<()> {
     }
 }
 
-/// Moves a file to the desktop trash (`gio trash`); never deletes. Fails if it can't be trashed.
+/// Moves a file to the desktop trash (`gio trash`; macOS 15+: `trash`); never deletes. Fails if it can't be
+/// trashed.
 #[cfg(unix)]
 pub fn trash(path: &Path) -> Result<()> {
-    let out = std::process::Command::new("gio")
-        .arg("trash")
-        .arg("--")
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(GitError::Io)?;
+    let mut cmd = if cfg!(target_os = "macos") {
+        // macOS's `trash` takes no `--`: a relative path gets `./` so it can't pass for an option.
+        let mut c = std::process::Command::new("/usr/bin/trash");
+        c.arg(if path.is_relative() { Path::new(".").join(path) } else { path.to_path_buf() });
+        c
+    } else {
+        let mut c = std::process::Command::new("gio");
+        c.arg("trash").arg("--").arg(path);
+        c
+    };
+    let out = cmd.stdin(Stdio::null()).output().map_err(GitError::Io)?;
     if out.status.success() {
         Ok(())
     } else {

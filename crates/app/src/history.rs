@@ -420,7 +420,41 @@ pub fn running(own_runtime: &Path) -> Running {
     running_in(Path::new("/proc"), own_runtime)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS: the command lines from `ps`, the claude processes' working directories from `lsof`.
+#[cfg(target_os = "macos")]
+pub fn running(own_runtime: &Path) -> Running {
+    let run = |prog: &str, args: &[&str]| {
+        std::process::Command::new(prog).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let Ok(ps) = run("/bin/ps", &["-axww", "-o", "pid=,args="]) else { return Running::default() };
+    let (mut r, pids) = from_ps(&ps, own_runtime);
+    if !pids.is_empty()
+        && let Ok(cwds) = run("/usr/sbin/lsof", &["-a", "-d", "cwd", "-Fn", "-p", &pids.join(",")])
+    {
+        r.cwds.extend(cwds.lines().filter_map(|l| l.strip_prefix('n')).map(PathBuf::from));
+    }
+    r
+}
+
+/// `ps -o pid=,args=` lines → the claude processes' named sessions and their pids. Arguments split at spaces (`ps`
+/// joins them): flags, session ids and runtime paths have none.
+#[cfg(any(target_os = "macos", test))]
+fn from_ps(out: &str, own_runtime: &Path) -> (Running, Vec<String>) {
+    let (mut r, mut pids) = (Running::default(), Vec::new());
+    for line in out.lines() {
+        let Some((pid, cmd)) = line.trim_start().split_once(' ') else { continue };
+        let args: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+        let exe = PathBuf::from(args.first().map_or("", String::as_str));
+        if !is_claude(&args, &exe) || is_own(&args, own_runtime) {
+            continue;
+        }
+        r.sessions.extend(named_session(&args));
+        pids.push(pid.to_string());
+    }
+    (r, pids)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn running(_own_runtime: &Path) -> Running {
     Running::default()
 }
@@ -460,7 +494,7 @@ fn split_cmdline(raw: &[u8]) -> Vec<String> {
 
 /// The CLI itself: `claude` as typed or through a path (native installs exec `~/.local/share/claude/versions/<v>`),
 /// or node running the npm package. Not Claude Desktop (`claude-desktop`).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn is_claude(args: &[String], exe: &Path) -> bool {
     let name = |s: &str| Path::new(s).file_name().is_some_and(|n| n == "claude");
     let node = args.first().is_some_and(|a| Path::new(a).file_name().is_some_and(|n| n == "node"))
@@ -469,13 +503,13 @@ fn is_claude(args: &[String], exe: &Path) -> bool {
 }
 
 /// Started by this app's shim: `--settings <own runtime dir>/tab-<id>.json`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn is_own(args: &[String], own_runtime: &Path) -> bool {
     args.windows(2).any(|w| w[0] == "--settings" && Path::new(&w[1]).starts_with(own_runtime))
 }
 
 /// The session a command line names (before a `--`: what follows is the prompt).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn named_session(args: &[String]) -> Option<String> {
     let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
     args.iter().enumerate().skip(1).find_map(|(i, a)| {
@@ -621,6 +655,19 @@ mod tests {
         assert!(is_own(&shim, Path::new("/run/user/1000/dirigent-866966")));
         assert!(!is_own(&shim, Path::new("/run/user/1000/dirigent-1")), "another instance's claude is elsewhere");
         assert!(split_cmdline(b"").is_empty(), "kernel threads have an empty cmdline");
+    }
+
+    #[test]
+    fn reads_ps_output() {
+        let id = "37649fe7-f190-49cd-bfb8-233041d7377a";
+        let own = Path::new("/var/folders/x/T/dirigent-7");
+        let ps = format!(
+            "  100 claude --resume {id}\n  101 /Users/u/.local/bin/claude --settings /var/folders/x/T/dirigent-7/tab-1.json\n\
+             \x20 102 /Users/u/.local/share/claude/versions/2.1.319\n  103 vim claude\n"
+        );
+        let (r, pids) = from_ps(&ps, own);
+        assert_eq!(r.sessions, [id]);
+        assert_eq!(pids, ["100", "102"], "ours (101) and vim are skipped");
     }
 
     #[cfg(target_os = "linux")]

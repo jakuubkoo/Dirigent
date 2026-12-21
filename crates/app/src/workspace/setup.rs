@@ -1181,9 +1181,11 @@ impl Workspace {
                         } else if s.create_pending {
                             "Naming the session, then creating it… · Esc cancel"
                         } else if s.focus == Field::Prompt {
-                            "Enter new line · Ctrl+Enter create · Tab next field · Esc cancel"
+                            crate::keys::sub("Enter new line · Ctrl+Enter create · Tab next field · Esc cancel")
                         } else {
-                            "Tab / ↑↓ next field · Space toggles · Enter / Ctrl+Enter create · Esc cancel"
+                            crate::keys::sub(
+                                "Tab / ↑↓ next field · Space toggles · Enter / Ctrl+Enter create · Esc cancel",
+                            )
                         },
                     ))
                     .child(
