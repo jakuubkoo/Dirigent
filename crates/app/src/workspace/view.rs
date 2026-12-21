@@ -714,7 +714,9 @@ impl Workspace {
                     .px(z(space::MD))
                     .mx(z(space::SM))
                     .text_size(z(if modern { text_size::SM } else { text_size::MD }))
-                    .children(members[0].color.map(|c| div().flex_none().size(z(8.)).rounded_full().bg(theme::unpack(c))))
+                    .children(
+                        members[0].color.map(|c| div().flex_none().size(z(8.)).rounded_full().bg(theme::unpack(c))),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
