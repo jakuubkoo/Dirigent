@@ -225,7 +225,9 @@ impl Render for SearchPanel {
         };
         let status = match (&self.error, self.running, self.hits) {
             (Some(e), ..) => e.clone(),
-            (None, _, _) if self.query.text.is_empty() => "Type to search the project's files (Ctrl+Shift+F)".into(),
+            (None, _, _) if self.query.text.is_empty() => {
+                crate::keys::sub("Type to search the project's files (Ctrl+Shift+F)").into()
+            }
             (None, true, 0) => "Searching…".into(),
             (None, running, n) => format!(
                 "{n} result{} in {} file{}{}{}",

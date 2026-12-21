@@ -1,5 +1,6 @@
-//! Saved database passwords in the OS keyring: the Windows Credential Manager, the Secret Service on Linux. gpui's
-//! own credentials API would file them under Zed's name, so these entries say Dirigent. Run off the UI thread.
+//! Saved database passwords in the OS keyring: the Windows Credential Manager, the Secret Service on Linux, the
+//! Keychain on macOS. gpui's own credentials API would file them under Zed's name, so these entries say Dirigent.
+//! Run off the UI thread.
 
 /// `key`: what the password opens (`user@host:port`); the entry is "Dirigent: <key>".
 #[cfg(windows)]
@@ -101,4 +102,30 @@ fn attrs(key: &str) -> [(&'static str, &str); 2] {
 #[cfg(target_os = "linux")]
 fn fail(e: oo7::Error) -> String {
     format!("Keyring: {e}")
+}
+
+// macOS: an internet password whose server is "Dirigent: <key>" (the name Keychain Access lists).
+#[cfg(target_os = "macos")]
+pub async fn write(key: &str, secret: &str) -> Result<(), String> {
+    gpui_apple::keychain::write_credentials(&format!("Dirigent: {key}"), key, secret.as_bytes()).map_err(mac_fail)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn read(key: &str) -> Result<Option<String>, String> {
+    let item = gpui_apple::keychain::read_credentials(&format!("Dirigent: {key}")).map_err(mac_fail)?;
+    Ok(item.map(|(_, secret)| String::from_utf8_lossy(&secret).into_owned()))
+}
+
+#[cfg(target_os = "macos")]
+pub async fn delete(key: &str) -> Result<(), String> {
+    match gpui_apple::keychain::delete_credentials(&format!("Dirigent: {key}")) {
+        // errSecItemNotFound: nothing saved.
+        Err(gpui_apple::keychain::KeychainError::Security { status: -25300, .. }) => Ok(()),
+        r => r.map_err(mac_fail),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_fail(e: gpui_apple::keychain::KeychainError) -> String {
+    format!("Keychain: {e}")
 }

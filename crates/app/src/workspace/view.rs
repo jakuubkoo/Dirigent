@@ -56,7 +56,12 @@ impl Render for Workspace {
                 .gap(z(space::MD))
                 .child(ui::icon(icon::TERMINAL, 28., t.text.dim))
                 .child(div().text_color(t.text.dim).child("No sessions"))
-                .child(div().text_size(z(text_size::SM)).text_color(t.text.dim).child("Ctrl+Shift+T to start one"))
+                .child(
+                    div()
+                        .text_size(z(text_size::SM))
+                        .text_color(t.text.dim)
+                        .child(crate::keys::sub("Ctrl+Shift+T to start one")),
+                )
                 .into_any_element(),
         };
 
@@ -106,6 +111,11 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_action(cx.listener(|w, _: &QuitApp, window, cx| {
+                if !w.ask_before_quit(window, cx) {
+                    cx.quit();
+                }
+            }))
             .on_action(cx.listener(|w, _: &NewSession, window, cx| w.open_new_session(window, cx)))
             .on_action(cx.listener(|w, _: &NewInProject, window, cx| w.new_in_project(window, cx)))
             .on_action(cx.listener(|w, _: &NewTerminal, window, cx| w.ctrl_t(window, cx)))
@@ -542,13 +552,13 @@ impl Workspace {
             .child(
                 icon_button("new", icon::PLUS, false)
                     .occlude() // not a window drag area (Windows custom title bar)
-                    .tooltip(tip("New session  Ctrl+Shift+T"))
+                    .tooltip(tip(crate::keys::sub("New session  Ctrl+Shift+T")))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_new_session(window, cx))),
             )
             .child(
                 icon_button("settings", icon::SETTINGS, self.settings_open())
                     .occlude()
-                    .tooltip(tip("Settings  Ctrl+,"))
+                    .tooltip(tip(crate::keys::sub("Settings  Ctrl+,")))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_settings(window, cx))),
             )
     }
@@ -1400,7 +1410,7 @@ impl Workspace {
         let plus = icon_button("new-terminal", icon::PLUS, false)
             .occlude()
             .flex_none()
-            .tooltip(tip("New terminal  Ctrl+T"))
+            .tooltip(tip(crate::keys::sub("New terminal  Ctrl+T")))
             .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.new_terminal(window, cx)));
         ui::overlay_header()
             .h(z(height::session_header()))
@@ -1559,7 +1569,7 @@ impl Workspace {
                             .cursor_pointer()
                             .hover(|s| s.bg(t.bg.selected))
                             .when(!active, |d| d.invisible().group_hover("file-tab", |s| s.visible()))
-                            .tooltip(tip("Close  Ctrl+W"))
+                            .tooltip(tip(crate::keys::sub("Close  Ctrl+W")))
                             .child(ui::icon(icon::CLOSE, 11., t.text.muted))
                             .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
@@ -1597,10 +1607,10 @@ impl Workspace {
                 let here = p == shown;
                 let active = here && !remote_list;
                 let (glyph, hint) = match p {
-                    Panel::Sessions => (icon::SESSIONS, "Sessions  Ctrl+Shift+B"),
-                    Panel::Files => (icon::FILES, "Files  Ctrl+Shift+E"),
-                    Panel::Changes => (icon::CHANGES, "Changes  Ctrl+Shift+G"),
-                    Panel::Search => (icon::SEARCH, "Search in files  Ctrl+Shift+F"),
+                    Panel::Sessions => (icon::SESSIONS, crate::keys::sub("Sessions  Ctrl+Shift+B")),
+                    Panel::Files => (icon::FILES, crate::keys::sub("Files  Ctrl+Shift+E")),
+                    Panel::Changes => (icon::CHANGES, crate::keys::sub("Changes  Ctrl+Shift+G")),
+                    Panel::Search => (icon::SEARCH, crate::keys::sub("Search in files  Ctrl+Shift+F")),
                     Panel::Database => (icon::DATABASE, "Database"),
                 };
                 let ws = ws.clone();
@@ -1685,7 +1695,7 @@ impl Workspace {
                     if d == Dock::Left { icon::SIDEBAR_CLOSE } else { icon::DOCK_RIGHT_CLOSE },
                     false,
                 )
-                .tooltip(tip(if lay.sessions == d { "Hide dock  Ctrl+Shift+B" } else { "Hide dock" }))
+                .tooltip(tip(if lay.sessions == d { crate::keys::sub("Hide dock  Ctrl+Shift+B") } else { "Hide dock" }))
                 .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.set_dock_open(d, false, cx))),
             )
     }
@@ -1845,7 +1855,7 @@ impl Workspace {
                     .child(ui::icon(icon::BRANCH, 11., t.text.dim))
                     .child(b)
                     .children(ab.map(ui::ahead_behind).filter(|s| !s.is_empty()))
-                    .tooltip(tip("Switch or create a branch (Ctrl+Shift+O)"))
+                    .tooltip(tip(crate::keys::sub("Switch or create a branch (Ctrl+Shift+O)")))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_branches(window, cx)))
             }))
             .child(div().text_color(t.text.dim).child(format!("{n} session{}", if n == 1 { "" } else { "s" })))

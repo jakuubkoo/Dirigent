@@ -11,7 +11,7 @@ macro_rules! shortcuts {
 
         pub fn bind(cx: &mut App) {
             let ctx = Some("Workspace");
-            cx.bind_keys([$(KeyBinding::new($keys, $action, ctx)),*]);
+            cx.bind_keys([$(KeyBinding::new(platform($keys), $action, ctx)),*]);
         }
 
         /// The Command Center's `>` list: every labelled entry once (the first keys of a label), with its action.
@@ -112,7 +112,6 @@ pub const EXTRA: &[(&str, &str)] = &[
     ("Double / triple click", "Editor: select a word / a line"),
 ];
 
-/// `ctrl-shift-t` → `Ctrl+Shift+T`.
 /// Ctrl (Cmd on macOS) held as a shortcut. AltGr arrives as Ctrl+Alt on Windows: with a character typed (Czech `>`,
 /// `@`, `[`), that's typing, not Ctrl.
 pub fn ctrl(ks: &gpui::Keystroke) -> bool {
@@ -120,11 +119,56 @@ pub fn ctrl(ks: &gpui::Keystroke) -> bool {
     m.platform || (m.control && !(m.alt && ks.key_char.is_some()))
 }
 
-pub fn pretty(keys: &str) -> String {
-    let mut rest = keys;
+/// The shortcut modifier held: Cmd on macOS (Ctrl still works there), Ctrl elsewhere.
+pub fn primary(m: &gpui::Modifiers) -> bool {
+    m.control || (cfg!(target_os = "macos") && m.platform)
+}
+
+type Memo = std::sync::Mutex<Option<std::collections::HashMap<&'static str, &'static str>>>;
+
+/// `f(text)`, computed once per literal and kept for good (a bounded set: the table and the UI's texts).
+fn once(memo: &'static Memo, text: &'static str, f: fn(&str) -> String) -> &'static str {
+    let mut done = memo.lock().unwrap();
+    done.get_or_insert_default().entry(text).or_insert_with(|| Box::leak(f(text).into_boxed_str()))
+}
+
+/// A table key as bound on this platform: macOS takes Cmd for Ctrl, except Ctrl+Tab (Cmd+Tab is the app switcher).
+pub fn platform(keys: &'static str) -> &'static str {
+    static DONE: Memo = std::sync::Mutex::new(None);
+    if !cfg!(target_os = "macos") || keys.ends_with("-tab") || !keys.contains("ctrl-") {
+        return keys;
+    }
+    once(&DONE, keys, |k| k.replace("ctrl-", "cmd-"))
+}
+
+/// A UI text naming shortcuts ("New session  Ctrl+Shift+T"), as they are on this platform: Cmd on macOS, except
+/// Ctrl+Tab and Ctrl+V (Claude Code's image paste).
+pub fn sub(text: &'static str) -> &'static str {
+    static DONE: Memo = std::sync::Mutex::new(None);
+    if !cfg!(target_os = "macos") || !text.contains("Ctrl+") {
+        return text;
+    }
+    once(&DONE, text, mac_text)
+}
+
+fn mac_text(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(i) = rest.find("Ctrl+") {
+        let after = &rest[i + "Ctrl+".len()..];
+        let keep = ["Tab", "Shift+Tab", "V stays"].iter().any(|k| after.starts_with(k));
+        out.push_str(&rest[..i]);
+        out.push_str(if keep { "Ctrl+" } else { "Cmd+" });
+        rest = after;
+    }
+    out + rest
+}
+
+/// `ctrl-shift-t` → `Ctrl+Shift+T` (macOS: `Cmd+Shift+T`).
+pub fn pretty(keys: &'static str) -> String {
+    let mut rest = platform(keys);
     let mut out = String::new();
     // Modifiers are prefixes; what's left is the key itself (which may be "-").
-    while let Some((m, r)) = [("ctrl-", "Ctrl+"), ("shift-", "Shift+"), ("alt-", "Alt+")]
+    while let Some((m, r)) = [("ctrl-", "Ctrl+"), ("cmd-", "Cmd+"), ("shift-", "Shift+"), ("alt-", "Alt+")]
         .iter()
         .find_map(|(p, m)| rest.strip_prefix(p).map(|r| (*m, r)))
     {
@@ -140,7 +184,7 @@ pub fn listed() -> impl Iterator<Item = (String, &'static str)> {
         .iter()
         .filter(|(_, l)| !l.is_empty())
         .map(|(k, l)| (pretty(k), *l))
-        .chain(EXTRA.iter().map(|(k, l)| (k.to_string(), *l)))
+        .chain(EXTRA.iter().map(|(k, l)| (sub(k).to_string(), sub(l))))
 }
 
 #[cfg(test)]
@@ -153,20 +197,24 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), TABLE.len(), "a key bound twice");
-        assert_eq!(pretty("ctrl-shift-t"), "Ctrl+Shift+T");
-        assert_eq!(pretty("ctrl-,"), "Ctrl+,");
+        assert_eq!(pretty("ctrl-shift-t"), sub("Ctrl+Shift+T"));
+        assert_eq!(pretty("ctrl-,"), sub("Ctrl+,"));
         assert_eq!(pretty("f2"), "F2");
-        assert_eq!(pretty("ctrl--"), "Ctrl+-");
-        assert_eq!(pretty("ctrl-+"), "Ctrl++");
-        assert_eq!(pretty("ctrl-shift-tab"), "Ctrl+Shift+Tab");
+        assert_eq!(pretty("ctrl--"), sub("Ctrl+-"));
+        assert_eq!(pretty("ctrl-+"), sub("Ctrl++"));
+        assert_eq!(pretty("ctrl-shift-tab"), sub("Ctrl+Shift+Tab"));
         // gpui parses every key in the table the way it's shown.
         for (k, _) in TABLE {
             let ks = gpui::Keystroke::parse(k).unwrap_or_else(|e| panic!("{k}: {e:?}"));
+            gpui::Keystroke::parse(platform(k)).unwrap_or_else(|e| panic!("{k} on this platform: {e:?}"));
             // Without Ctrl only keys no terminal app relies on.
             assert!(ks.modifiers.control || ["f2", "shift-f10", "menu"].contains(k), "{k}");
         }
         assert_eq!(gpui::Keystroke::parse("ctrl--").unwrap().key, "-");
-        assert!(listed().any(|(k, l)| k == "Ctrl+," && l == "Settings"));
+        assert_eq!(mac_text("New session  Ctrl+Shift+T"), "New session  Cmd+Shift+T");
+        assert_eq!(mac_text("Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+1..9"), "Ctrl+Tab / Ctrl+Shift+Tab / Cmd+1..9");
+        assert_eq!(mac_text("paste text (Ctrl+V stays the app's)"), "paste text (Ctrl+V stays the app's)");
+        assert!(listed().any(|(k, l)| k == sub("Ctrl+,") && l == "Settings"));
         assert_eq!(pretty("shift-f10"), "Shift+F10");
         // The command list: every labelled entry once, with its action.
         let cmds = commands();

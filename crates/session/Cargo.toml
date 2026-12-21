@@ -12,6 +12,10 @@ async-channel = "2.5"
 # `escape` for literal find queries (already in the graph through alacritty's regex-automata).
 regex-syntax = "0.8"
 
+[target.'cfg(unix)'.dependencies]
+# gethostname for OSC 7 (macOS has no /proc); already in the graph.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # Waiting on the shell's process handle (ConPTY exit, `watch_exit`); already in the graph.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

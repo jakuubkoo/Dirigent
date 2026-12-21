@@ -13,7 +13,9 @@ license = "MIT"
 [workspace.dependencies]
 # gpui has no usable crates.io release (0.2.2 is from 2025-10): pinned Zed git rev. Bump procedure in CLAUDE.md.
 gpui = { git = "https://github.com/zed-industries/zed", rev = "c7bea343838f42b4c14151393e41f0bbe033c95e" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "c7bea343838f42b4c14151393e41f0bbe033c95e", features = ["wayland", "x11"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "c7bea343838f42b4c14151393e41f0bbe033c95e", features = ["wayland", "x11", "font-kit"] }
+# macOS: Keychain access for keyring.rs (gpui_platform pulls it in already).
+gpui_apple = { git = "https://github.com/zed-industries/zed", rev = "c7bea343838f42b4c14151393e41f0bbe033c95e" }
 alacritty_terminal = "=0.26.0"
 portable-pty = "=0.9.0"
 # Version of the Zed fork patched in below (Zed watches its worktrees with it too).

@@ -3,7 +3,7 @@
 <h1 align="center">Dirigent</h1>
 
 <p align="center">Conduct many Claude Code sessions at once: see who needs you, review what each agent changed.<br>
-Native, GPU-rendered, idle at 0 % CPU. Linux and Windows 11.</p>
+Native, GPU-rendered, idle at 0 % CPU. Linux, Windows 11 and macOS (Apple Silicon, experimental).</p>
 
 <p align="center"><b><a href="#features">Features</a> · <a href="#install">Install</a> · <a href="#update">Update</a> · <a href="#uninstall">Uninstall</a> · <a href="#usage">Usage</a> · <a href="#shortcuts">Shortcuts</a> · <a href="#state">State</a> · <a href="#license">License</a></b></p>
 
@@ -11,7 +11,8 @@ A native desktop app for conducting many [Claude Code](https://claude.com/claude
 session is a real terminal; Dirigent watches what the agents in them are doing, tells you which one needs you, shows
 what each agent changed in git, and lets you review, stage, commit or put an agent in its own git worktree, without
 leaving the window. Written in Rust on [gpui](https://github.com/zed-industries/zed) (GPU-rendered, no web view),
-built to stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11) and Windows 11 (with WSL).
+built to stay at zero lag and 0 % CPU when idle. Linux (Wayland and X11), Windows 11 (with WSL) and macOS on Apple
+Silicon (experimental).
 
 ![Dirigent with four Claude Code sessions: two need you, one is done](docs/screenshots/sessions.png)
 
@@ -54,6 +55,7 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
 | Ubuntu 22.04+ / Debian 12+ (amd64) | the apt repository, then `sudo apt install dirigent` | [details](#linux-apt) |
 | Other Linux x86_64 (glibc 2.35+) | release tarball, `install.sh --prebuilt` | [details](#linux-release-tarball) |
 | Any Linux, from source | `scripts/install.sh` (needs Rust) | [details](#from-source) |
+| macOS (Apple Silicon), experimental | `dirigent-X.Y.Z-arm64-macos.tar.gz` from [Releases](https://github.com/jakuubkoo/Dirigent/releases) | [details](#macos) |
 
 ### Windows 11
 
@@ -88,6 +90,26 @@ signed yet: SmartScreen asks once (More info → Run anyway).
 - **Uninstall:** delete the folder (and the two state folders above to drop your settings and sessions).
 
 </details>
+
+### macOS
+
+Apple Silicon, macOS 12 or newer (the Trash needs macOS 15). Download `dirigent-X.Y.Z-arm64-macos.tar.gz` from
+[Releases](https://github.com/jakuubkoo/Dirigent/releases) and, in Terminal:
+
+```sh
+tar xzf dirigent-*-arm64-macos.tar.gz
+xattr -dr com.apple.quarantine Dirigent.app   # not notarized yet: Gatekeeper blocks a download otherwise
+mv Dirigent.app /Applications/
+```
+
+- **Shortcuts:** Cmd where Linux and Windows take Ctrl (Cmd+Shift+T, Cmd+P, Cmd+1..9), except Ctrl+Tab. In the
+  terminal Cmd+C / Cmd+V copy and paste, Cmd+click opens a link, Ctrl+V stays Claude Code's image paste.
+- **From a terminal:** `ln -s /Applications/Dirigent.app/Contents/MacOS/dirigent /usr/local/bin/dirigent`, then
+  `dirigent some/dir` opens a session in the running window.
+- **State:** settings in `~/.config/dirigent`, sessions, state and the log in `~/.local/state/dirigent`; saved
+  database passwords in the Keychain.
+- **Update:** quit Dirigent and replace the app with the new release's. **Uninstall:** delete the app (and the two
+  folders above to drop your settings and sessions).
 
 ### Linux (apt)
 

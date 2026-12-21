@@ -588,7 +588,10 @@ fn remove_stale_dirs(runtime: &Path) {
 
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+    // Signal 0 only checks: EPERM = it exists under another user.
+    // SAFETY: plain FFI call, no signal is sent.
+    let sent = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(windows)]
@@ -1282,6 +1285,8 @@ mod tests {
         let (wrappers, user) = (d.join("wrap"), d.join("user"));
         std::fs::create_dir_all(&wrappers).unwrap();
         std::fs::create_dir_all(&user).unwrap();
+        // macOS: the temp dir is under the /var → /private/var link, and zsh reports the real path.
+        let d = d.canonicalize().unwrap();
         for (name, body) in ZSH_WRAPPERS {
             std::fs::write(wrappers.join(name), body).unwrap();
         }
