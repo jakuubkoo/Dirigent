@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub const USAGE: &str = "\
 Usage: dirigent [--new] [--claude] [PATH]
+       dirigent --connect HOST
 
 Opens a session in PATH (a directory, or a file's directory with the file shown in the preview) in the running
 dirigent, or starts it. Without PATH it just starts or focuses the app.
@@ -20,6 +21,7 @@ dirigent, or starts it. Without PATH it just starts or focuses the app.
 Options:
   --new             a new session even if one is already in that directory
   --claude          start claude in the session (with dirigent's hooks)
+  --connect HOST    show the sessions of the Dirigent running on HOST (ssh: user@server or a ~/.ssh/config host)
   -V, --version     print the version
   -h, --help        print this help
   --install-desktop / --uninstall-desktop
@@ -33,13 +35,18 @@ pub struct Cmd {
     pub new: bool,
     pub claude: bool,
     pub path: Option<String>,
+    pub connect: Option<String>,
 }
 
 pub fn parse(args: &[String]) -> Result<Cmd, String> {
     let mut cmd = Cmd::default();
     let mut only_paths = false;
-    for a in args {
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
         match a.as_str() {
+            "--connect" if !only_paths => {
+                cmd.connect = Some(args.next().ok_or("--connect needs a host")?.clone());
+            }
             "--" if !only_paths => only_paths = true,
             "-h" | "--help" if !only_paths => cmd.help = true,
             "--new" if !only_paths => cmd.new = true,
@@ -65,11 +72,15 @@ pub struct Request {
     pub claude: bool,
     /// The caller's activation token (Wayland `XDG_ACTIVATION_TOKEN`, X11 `DESKTOP_STARTUP_ID`).
     pub token: Option<String>,
+    /// Remote mode: the host to connect to (`--connect`).
+    #[serde(default)]
+    pub connect: Option<String>,
 }
 
 /// Checks the path (relative to `cwd`) and builds the request; a missing path fails here, before anything starts.
 pub fn request(cmd: &Cmd, cwd: &Path, token: Option<String>) -> Result<Request, String> {
-    let mut req = Request { new: cmd.new, claude: cmd.claude, token, ..Default::default() };
+    let mut req =
+        Request { new: cmd.new, claude: cmd.claude, token, connect: cmd.connect.clone(), ..Default::default() };
     let Some(p) = &cmd.path else {
         if cmd.claude || cmd.new {
             // A session needs a directory: the current one.
@@ -109,28 +120,9 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-/// The socket: one per state file, so test runs (`DIRIGENT_STATE`) never reach your real app.
-pub fn socket_path(runtime: &Path, state_override: Option<&Path>) -> PathBuf {
-    match state_override {
-        None => runtime.join("dirigent.sock"),
-        Some(state) => runtime.join(format!("dirigent.{:016x}.sock", fnv(state))),
-    }
-}
-
-/// FNV-1a: stable across Rust versions (an old running app and a new client agree).
-fn fnv(p: &Path) -> u64 {
-    p.as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
-}
-
-/// Windows has no unix sockets: the pipe stands for the socket path (per user, since the path is in your temp
-/// dir, and per state file like the socket).
 #[cfg(windows)]
-fn pipe_name(sock: &Path) -> String {
-    format!("dirigent-{:016x}", fnv(sock))
-}
+use hook::attach::pipe_name;
+pub use hook::attach::socket_path;
 
 #[cfg(windows)]
 pub type Listener = hook::pipe::Server;
@@ -374,11 +366,13 @@ mod tests {
     fn parses_flags_and_one_path() {
         assert_eq!(parse(&args(&[])).unwrap(), Cmd::default());
         let c = parse(&args(&["--claude", ".", "--new"])).unwrap();
-        assert_eq!(c, Cmd { help: false, new: true, claude: true, path: Some(".".into()) });
+        assert_eq!(c, Cmd { new: true, claude: true, path: Some(".".into()), ..Default::default() });
         assert!(parse(&args(&["-h"])).unwrap().help);
         assert_eq!(parse(&args(&["--", "-odd"])).unwrap().path.as_deref(), Some("-odd"));
         assert!(parse(&args(&["--bogus"])).unwrap_err().contains("--bogus"));
         assert!(parse(&args(&["a", "b"])).unwrap_err().contains("only one path"));
+        assert_eq!(parse(&args(&["--connect", "me@pc"])).unwrap().connect.as_deref(), Some("me@pc"));
+        assert!(parse(&args(&["--connect"])).unwrap_err().contains("needs a host"));
     }
 
     /// Per process (like the other test helpers): two test runs at once (CI shards, a run while another is going)
@@ -413,16 +407,6 @@ mod tests {
         let r = request(&Cmd { claude: true, ..Default::default() }, &d, None).unwrap();
         assert_eq!(r.dir, Some(d.clone()), "--claude alone: here");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn test_runs_get_their_own_socket() {
-        let rt = Path::new("/run/user/1000");
-        assert_eq!(socket_path(rt, None), rt.join("dirigent.sock"));
-        let a = socket_path(rt, Some(Path::new("/tmp/a/state.json")));
-        assert_ne!(a, socket_path(rt, None));
-        assert_ne!(a, socket_path(rt, Some(Path::new("/tmp/b/state.json"))));
-        assert_eq!(a, socket_path(rt, Some(Path::new("/tmp/a/state.json"))), "stable");
     }
 
     #[test]

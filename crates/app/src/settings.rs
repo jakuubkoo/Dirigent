@@ -179,6 +179,9 @@ pub struct Settings {
     /// `terminal.history_on_disk`: history beyond the last few screens goes to a file (deleted with the session),
     /// so a full terminal costs under 1 MB of memory instead of ~30 MB.
     pub history_on_disk: bool,
+    /// `terminal.remote_fit_both`: a session shown on another machine too (remote mode) fits the smaller screen;
+    /// off, it takes the size of the side that typed or clicked last.
+    pub remote_fit_both: bool,
     pub notifications: Notifications,
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
@@ -267,6 +270,7 @@ impl Default for Settings {
             line_height: 1.2,
             ansi: String::new(),
             history_on_disk: true,
+            remote_fit_both: true,
             notifications: Notifications::default(),
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
@@ -310,6 +314,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "line_height",
             "ansi",
             "history_on_disk",
+            "remote_fit_both",
         ],
     ),
     ("notifications", &["needs_you", "done", "sound"]),
@@ -359,6 +364,7 @@ impl Settings {
                     "line_height": s.line_height,
                     "ansi": s.ansi,
                     "history_on_disk": s.history_on_disk,
+                    "remote_fit_both": s.remote_fit_both,
                 },
                 "notifications": {
                     "needs_you": s.notifications.needs_you,
@@ -487,6 +493,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             |a: &String| crate::theme::parse_ansi(a).is_some(),
         ),
         history_on_disk: g.get("terminal", "history_on_disk", d.history_on_disk, "true or false", |_| true),
+        remote_fit_both: g.get("terminal", "remote_fit_both", d.remote_fit_both, "true or false", |_| true),
         notifications: Notifications {
             needs_you: g.get("notifications", "needs_you", d.notifications.needs_you, "true or false", |_| true),
             done: g.get("notifications", "done", d.notifications.done, "true or false", |_| true),
@@ -858,6 +865,7 @@ mod tests {
             line_height: 1.5,
             ansi: ["#000000"; 16].join(" "),
             history_on_disk: false,
+            remote_fit_both: false,
             split_style: SplitStyle::Classic,
             diff_engine: DiffEngine::Word,
             comment_style: CommentStyle::Row,

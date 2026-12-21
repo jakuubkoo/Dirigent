@@ -29,6 +29,9 @@ pub struct State {
     /// Review comments on diff lines, until they are sent or deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<crate::review::Comment>,
+    /// Connected to another machine's Dirigent when closed (remote mode): connected again at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 impl Default for State {
@@ -45,6 +48,7 @@ impl Default for State {
             projects: None,
             pr_hint_shown: false,
             comments: Vec::new(),
+            remote: None,
         }
     }
 }
