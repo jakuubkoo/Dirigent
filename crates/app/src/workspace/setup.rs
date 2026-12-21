@@ -26,7 +26,23 @@ pub(super) enum Field {
     Prompt,
 }
 
+/// The field a failed `add_worktree` is about.
+fn error_field(msg: &str) -> Option<Field> {
+    if msg.contains("a branch named") || msg.starts_with("Not a valid branch name") {
+        Some(Field::Branch)
+    } else if msg.contains("already exists") {
+        Some(Field::Location)
+    } else if msg.contains("invalid reference") || msg.contains("not a valid") {
+        Some(Field::Base)
+    } else {
+        None
+    }
+}
+
 pub(super) struct Setup {
+    /// The connected host the session starts on (None: here). `project` is then a path there, and the host puts
+    /// worktrees where that project has them: no Location.
+    pub host: Option<String>,
     /// The project: its directory in shared mode, the repo new worktrees branch from.
     pub project: PathBuf,
     /// Branches listed (off-thread): None while loading; Some(empty current + empty list) = not a git repo.
@@ -74,6 +90,7 @@ pub(super) struct Setup {
 impl Setup {
     fn new(project: PathBuf, claude: bool, prefix_saved: usize, claude_naming: bool) -> Self {
         Setup {
+            host: None,
             project,
             branches: None,
             name: LineEdit::new(""),
@@ -113,7 +130,10 @@ impl Setup {
     fn fields(&self) -> Vec<Field> {
         let mut f = vec![Field::Name, Field::Mode];
         if self.worktree {
-            f.extend([Field::Prefix, Field::Branch, Field::Base, Field::Location]);
+            f.extend([Field::Prefix, Field::Branch, Field::Base]);
+            if self.host.is_none() {
+                f.push(Field::Location);
+            }
         }
         f.push(Field::Claude);
         if self.claude {
@@ -263,6 +283,59 @@ impl Workspace {
         })
         .detach();
         window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The setup dialog for a new session in the host's project `dir`; the host answers with its branches and
+    /// defaults (`remote_project`).
+    pub(super) fn open_remote_setup(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((client, dest)) = self.remote.as_ref().and_then(|r| Some((r.client.clone()?, r.dest.clone()))) else {
+            return;
+        };
+        self.menu = None;
+        let naming = self.settings.name_with_claude;
+        let mut setup = Setup::new(PathBuf::from(&dir), false, projects::prefix_index(None), naming);
+        setup.host = Some(dest);
+        self.modal = Some(Modal::Setup(Box::new(setup)));
+        client.send(&crate::remote::Msg::Project(dir));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn remote_project(&mut self, p: crate::remote::ProjectInfo, cx: &mut Context<Self>) {
+        if let Some(Modal::Setup(s)) = &mut self.modal
+            && s.host.is_some()
+            && s.branches.is_none()
+            && s.project == Path::new(&p.dir)
+        {
+            s.branches = Some((p.current, p.branches));
+            s.claude |= p.claude;
+            s.prefix_saved = projects::prefix_index(p.prefix.as_deref());
+            s.derive(None);
+            cx.notify();
+        }
+    }
+
+    /// The host made the dialog's session (shown now), or couldn't: the dialog says why.
+    pub(super) fn remote_created(&mut self, made: Result<u64, String>, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = matches!(&self.modal, Some(Modal::Setup(s)) if s.host.is_some() && s.busy);
+        match made {
+            Ok(tab) => {
+                if waiting {
+                    self.modal = None;
+                }
+                self.show_remote(true, window, cx);
+                self.remote_attach(tab, cx);
+            }
+            Err(e) => {
+                if waiting && let Some(Modal::Setup(s)) = &mut self.modal {
+                    s.busy = false;
+                    let field = error_field(&e).filter(|f| s.fields().contains(f));
+                    s.focus = field.unwrap_or(s.focus);
+                    s.error = Some((field, e));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -508,6 +581,10 @@ impl Workspace {
         s.prefix_picked = true;
         s.prefix_open &= !close;
         s.focus = Field::Prefix;
+        if s.host.is_some() {
+            self.setup_derive(); // that project's prefix is remembered there
+            return cx.notify();
+        }
         let project = s.project.clone();
         if self.projects.get(&project).is_none() {
             self.projects.touch(&project, now_secs()); // a project not remembered yet
@@ -533,6 +610,24 @@ impl Workspace {
         let name = Some(s.name.text.trim().to_string()).filter(|n| !n.is_empty());
         let prompt = Some(s.prompt.text.trim().to_string()).filter(|p| s.claude && !p.is_empty());
         let project = s.project.clone();
+        if s.host.is_some() {
+            let base = s.bases().get(s.base_sel).cloned();
+            if s.worktree && base.is_none() {
+                s.error = Some((Some(Field::Base), "Pick a base branch".into()));
+                return cx.notify();
+            }
+            let worktree = base.filter(|_| s.worktree).map(|b| (s.full_branch(), b));
+            let Some(client) = self.remote.as_ref().and_then(|r| r.client.clone()) else {
+                s.error = Some((None, "Not connected to the host".into()));
+                return cx.notify();
+            };
+            s.busy = true;
+            s.error = None;
+            let dir = project.to_string_lossy().into_owned();
+            let q = crate::remote::NewReq { dir, name, claude: s.claude, prompt, worktree };
+            client.send(&crate::remote::Msg::Create(q));
+            return cx.notify();
+        }
         if !s.worktree {
             let opts = SessionOpts {
                 name,
@@ -562,22 +657,7 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if !git::write::valid_branch(&root, &b) {
-                        return Err((Some(Field::Branch), format!("Not a valid branch name: {b:?}")));
-                    }
-                    git::write::worktree_add(&root, &b, &p, &base).map_err(|e| {
-                        let msg = e.to_string();
-                        let field = if msg.contains("a branch named") {
-                            Some(Field::Branch)
-                        } else if msg.contains("already exists") {
-                            Some(Field::Location)
-                        } else if msg.contains("invalid reference") || msg.contains("not a valid") {
-                            Some(Field::Base)
-                        } else {
-                            None
-                        };
-                        (field, msg)
-                    })
+                    crate::git_ops::add_worktree(&root, &b, &p, &base).map_err(|msg| (error_field(&msg), msg))
                 })
                 .await;
             let _ = this.update_in(cx, |w, window, cx| match result {
@@ -1083,19 +1163,21 @@ impl Workspace {
                 .child(text_input(&s.base, s.focus == Field::Base, "filter branches"))
                 .child(list);
             rows.push(row(Field::Base, "Base", base.into_any_element()).into_any_element());
-            let loc = s.location_path();
-            let inside = projects::inside_repo(&s.project, &loc);
-            let location = div()
-                .flex()
-                .flex_col()
-                .gap(z(space::XS))
-                .child(text_input(&s.location, s.focus == Field::Location, "directory"))
-                .when(inside, |d| {
-                    d.child(div().text_size(z(text_size::XS)).text_color(t.state.needs_you).child(
+            if s.host.is_none() {
+                let loc = s.location_path();
+                let inside = projects::inside_repo(&s.project, &loc);
+                let location = div()
+                    .flex()
+                    .flex_col()
+                    .gap(z(space::XS))
+                    .child(text_input(&s.location, s.focus == Field::Location, "directory"))
+                    .when(inside, |d| {
+                        d.child(div().text_size(z(text_size::XS)).text_color(t.state.needs_you).child(
                         "Inside the repo: the main checkout will watch and list it too. A sibling directory is better.",
                     ))
-                });
-            rows.push(row(Field::Location, "Location", location.into_any_element()).into_any_element());
+                    });
+                rows.push(row(Field::Location, "Location", location.into_any_element()).into_any_element());
+            }
         }
         let check = div()
             .flex()
@@ -1159,14 +1241,12 @@ impl Workspace {
                     .gap(z(space::SM))
                     .child(ui::icon(icon::PLUS, 15., t.accent))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("New session"))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(z(text_size::SM))
-                            .text_color(t.text.dim)
-                            .child(tilde(&s.project)),
-                    ),
+                    .child(div().min_w_0().truncate().text_size(z(text_size::SM)).text_color(t.text.dim).child(
+                        match &s.host {
+                            Some(h) => format!("{} on {h}", s.project.display()),
+                            None => tilde(&s.project),
+                        },
+                    )),
             )
             .children(rows)
             .children(general.map(|e| div().text_size(z(text_size::SM)).text_color(t.state.error).child(e)))
@@ -1177,7 +1257,7 @@ impl Workspace {
                     .gap(z(space::SM))
                     .child(div().flex_1().min_w_0().text_size(z(text_size::XS)).text_color(t.text.dim).child(
                         if s.busy {
-                            "Creating worktree…"
+                            if s.worktree { "Creating worktree…" } else { "Creating the session…" }
                         } else if s.create_pending {
                             "Naming the session, then creating it… · Esc cancel"
                         } else if s.focus == Field::Prompt {
@@ -1566,6 +1646,19 @@ mod tests {
         s.claude = false;
         s.derive(None);
         assert_eq!(s.name.text, "", "no claude: no first prompt");
+    }
+
+    #[test]
+    fn a_host_picks_the_location_itself() {
+        let mut s = setup();
+        assert!(s.fields().contains(&Field::Location));
+        s.host = Some("me@pc".into());
+        assert!(!s.fields().contains(&Field::Location));
+        assert_eq!(error_field("fatal: a branch named 'x' already exists"), Some(Field::Branch));
+        assert_eq!(error_field("fatal: '/c/x' already exists"), Some(Field::Location));
+        assert_eq!(error_field("Not a valid branch name: \"a b\""), Some(Field::Branch));
+        assert_eq!(error_field("fatal: invalid reference: nope"), Some(Field::Base));
+        assert_eq!(error_field("no such directory on the host: /x"), None);
     }
 
     #[test]

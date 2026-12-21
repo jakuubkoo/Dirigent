@@ -769,10 +769,15 @@ impl Workspace {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.bg.selected))
                                     .child(ui::icon(icon::PLUS, 13., t.text.muted))
-                                    .tooltip(tip(format!("New session in {group} on {}", r.dest)))
-                                    .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                                    .tooltip(tip(match self.settings.plus_opens {
+                                        crate::settings::PlusOpens::Dialog if members[0].root.is_some() => {
+                                            format!("New session in {group} on {}… (Shift: right away)", r.dest)
+                                        }
+                                        _ => format!("New session in {group} on {}", r.dest),
+                                    }))
+                                    .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
-                                        w.remote_new(root.clone().unwrap_or_default(), window, cx);
+                                        w.remote_plus(root.clone(), ev.modifiers().shift, window, cx);
                                     })),
                             ),
                     )
@@ -1719,6 +1724,17 @@ impl Workspace {
                                 cx.new(|_| RowGhost(label.into()))
                             }),
                     )
+                    // Not connected, but a host was before: the way back to it.
+                    .when(p == Panel::Sessions && self.remote.is_none() && !self.remote_hosts.is_empty(), |d| {
+                        d.child(
+                            square_button(SharedString::from("remote-saved"), icon::SERVER, false)
+                                .tooltip(tip("Connect to another machine's Dirigent…"))
+                                .on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                                    w.open_connect(cx);
+                                    window.focus(&w.focus, cx);
+                                })),
+                        )
+                    })
                     // Connected to another machine: its sessions, one click away from these.
                     .when(p == Panel::Sessions && self.remote.is_some(), |d| {
                         let on = remote_list && here;
@@ -2142,7 +2158,9 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
-            Some(Modal::Connect { edit }) => Some(scrim().child(self.connect_view(card(), edit)).into_any_element()),
+            Some(Modal::Connect { edit }) => {
+                Some(scrim().child(self.connect_view(card(), edit, cx)).into_any_element())
+            }
             Some(Modal::RemoteCommit { edit }) => {
                 Some(scrim().child(self.remote_commit_view(card(), edit, cx)).into_any_element())
             }

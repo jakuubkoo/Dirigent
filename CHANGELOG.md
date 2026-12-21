@@ -48,8 +48,11 @@ All notable changes to Dirigent are recorded here. The format follows
   screens"; off, the side typed or clicked in last gets its size). The terminal header shows the agent's state, the
   status bar that machine's Claude limits, and the screen is drawn again from the host while it changes, so it
   can't stay garbled.
-  A `+` on a project there (or on the host's row) starts a new session on that machine and shows it; a row's x
-  closes one there (a second click confirms while an agent runs in it).
+  A `+` on a project there opens the New session dialog (name, new worktree, claude with a first prompt) for that
+  machine (Shift: right away, as for local projects); the one on the host's row starts a session right away. A row's
+  x closes one there (a second click confirms while an agent runs in it).
+  Hosts you connected to are saved: Remote: Connect… lists them, and after Disconnect the server button next to
+  Sessions leads back there.
   Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
   The panels work on the shown session's repository there: Changes lists its changed files with their diffs, Commit
   all… commits them, Push pushes the branch, and the branch button switches or creates one (it asks first when there

@@ -556,6 +556,8 @@ pub struct Workspace {
     prs: HashMap<PathBuf, PrSlot>,
     /// The one-time "install gh/glab" note was shown (saved).
     pr_hint_shown: bool,
+    /// Hosts connected to before, the latest first.
+    remote_hosts: Vec<String>,
     /// Review comments on diff lines, all repos (saved); sent to the active session's Claude from a diff.
     comments: Vec<crate::review::Comment>,
     /// Background fetch (Settings → Git), only while `fetch_minutes` > 0.
@@ -755,6 +757,7 @@ impl Workspace {
             commit_boxes: HashMap::new(),
             prs: HashMap::new(),
             pr_hint_shown: saved.pr_hint_shown,
+            remote_hosts: saved.remote_hosts.clone(),
             comments: saved.comments.clone(),
             fetch_task: None,
             pr_poll: None,
@@ -2270,6 +2273,20 @@ impl Workspace {
             Modal::CommandCenter(_) => return self.cc_key(ev, window, cx),
             Modal::Branches(_) => return self.branches_key(ev, window, cx),
             Modal::History(_) => return self.history_key(ev, window, cx),
+            // Up / Down: the saved hosts, into the field.
+            Modal::Connect { edit } if matches!(ks.key.as_str(), "up" | "down") && !self.remote_hosts.is_empty() => {
+                let (at, n) = (self.remote_hosts.iter().position(|h| *h == edit.text), self.remote_hosts.len());
+                let next = match (at, ks.key == "down") {
+                    (Some(i), true) => (i + 1) % n,
+                    (Some(i), false) => (i + n - 1) % n,
+                    (None, true) => 0,
+                    (None, false) => n - 1,
+                };
+                *edit = LineEdit::new(self.remote_hosts[next].clone());
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             Modal::ProjectDefaults(d) if ks.key == "tab" || (d.focus == 0 && ks.key == "space") => {
                 if ks.key == "tab" {
                     d.focus = (d.focus + if ks.modifiers.shift { 3 } else { 1 }) % 4;
@@ -2761,6 +2778,27 @@ impl Workspace {
                 });
                 let _ = tx.send(id);
             }
+            HostReq::Defaults(root, tx) => {
+                let _ = tx.send(self.projects.get(&root).cloned().unwrap_or_default());
+            }
+            HostReq::Create(q, worktree, tx) => {
+                let project = PathBuf::from(q.dir);
+                let setup = worktree.is_some();
+                let dir = worktree.unwrap_or_else(|| project.clone());
+                let id = dir.is_dir().then(|| {
+                    let opts = SessionOpts {
+                        name: q.name,
+                        claude: Some(q.claude),
+                        prompt: q.prompt,
+                        setup,
+                        project: Some(project),
+                        ..Default::default()
+                    };
+                    let i = self.new_session_with(dir, opts, window, cx);
+                    self.tabs[i].id as u64
+                });
+                let _ = tx.send(id);
+            }
             HostReq::Root(id, tx) => {
                 let root = self.tabs.iter().find(|t| t.id as u64 == id).map(|t| match &t.repo {
                     TabRepo::Repo(root) => root.clone(),
@@ -3022,6 +3060,7 @@ impl Workspace {
             },
             projects: Some(self.projects.0.clone()),
             pr_hint_shown: self.pr_hint_shown,
+            remote_hosts: self.remote_hosts.clone(),
             comments: self.comments.clone(),
             remote: self.remote.as_ref().map(|r| r.dest.clone()),
             ..Saved::default()

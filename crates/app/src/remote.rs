@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use session::{Feed, Viewer};
 
 /// Bumped when the frames change: each side refuses another.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const MAX_FRAME: usize = 64 << 20;
 
 /// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
@@ -172,6 +172,46 @@ pub struct FileText {
     pub error: Option<String>,
 }
 
+/// What the New session dialog needs to know about a project there (`Msg::Project`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub dir: String,
+    /// Its current branch and all of them (none: not a git repo).
+    pub current: String,
+    pub branches: Vec<String>,
+    /// The project's defaults: claude starts, the branch prefix.
+    pub claude: bool,
+    pub prefix: Option<String>,
+}
+
+/// The New session dialog's choices for a session in project `dir` there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NewReq {
+    pub dir: String,
+    pub name: Option<String>,
+    pub claude: bool,
+    pub prompt: Option<String>,
+    /// In a new worktree (where that project puts them): the branch to create and its base.
+    pub worktree: Option<(String, String)>,
+}
+
+/// A new session as `q` asks, its worktree first (git runs a while: not on the UI thread).
+fn create(ui: &async_channel::Sender<HostReq>, q: NewReq) -> Result<u64, String> {
+    let gone = || "the host is closing".to_string();
+    let root = PathBuf::from(&q.dir);
+    let path = match &q.worktree {
+        Some((branch, base)) => {
+            let d = ask(ui, |tx| HostReq::Defaults(root.clone(), tx)).ok_or_else(gone)?;
+            let path = crate::projects::worktree_path(&root, d.worktrees_dir.as_deref(), branch);
+            crate::git_ops::add_worktree(&root, branch, &path, base)?;
+            Some(path)
+        }
+        None => None,
+    };
+    let dir = q.dir.clone();
+    ask(ui, |tx| HostReq::Create(q, path, tx)).ok_or_else(gone)?.ok_or(format!("no such directory on the host: {dir}"))
+}
+
 /// The largest file sent whole.
 const MAX_FILE: u64 = 2 << 20;
 
@@ -240,6 +280,10 @@ pub enum Msg {
     Resize(u64, u16, u16),
     /// A new session in this directory on the host ("": where its last one opened); the client gets it attached.
     New(String),
+    /// The New session dialog for a project's directory there (`ProjectInfo` answers), and its Create (`Created`
+    /// answers: the new session's id, or why there is none).
+    Project(String),
+    Create(NewReq),
     /// A changed file's diff in a session's repo (`Changes`): answered with `Diff`.
     DiffOf(u64, String),
     /// A directory's entries / a file's text under a session's directory (`DirList`, `FileText`).
@@ -267,6 +311,8 @@ pub enum Msg {
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
+    ProjectInfo(ProjectInfo),
+    Created(Result<u64, String>),
     Snapshot(u64, u16, u16, Vec<u8>),
     Out(u64, Vec<u8>),
     Size(u64, u16, u16),
@@ -305,6 +351,22 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
         Msg::New(dir) => {
             b.push(5);
             b.extend(dir.as_bytes());
+        }
+        Msg::Project(dir) => {
+            b.push(35);
+            b.extend(dir.as_bytes());
+        }
+        Msg::Create(q) => {
+            b.push(36);
+            b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
+        }
+        Msg::ProjectInfo(p) => {
+            b.push(25);
+            b.extend(serde_json::to_vec(p).map_err(io::Error::other)?);
+        }
+        Msg::Created(r) => {
+            b.push(26);
+            b.extend(serde_json::to_vec(r).map_err(io::Error::other)?);
         }
         Msg::Close(t) => tab(&mut b, 7, *t),
         Msg::Commit(t, m) => {
@@ -423,6 +485,10 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
         7 => Msg::Close(u64_at(0)?),
+        35 => Msg::Project(String::from_utf8_lossy(p).into_owned()),
+        36 => Msg::Create(serde_json::from_slice(p).map_err(|_| bad("new session"))?),
+        25 => Msg::ProjectInfo(serde_json::from_slice(p).map_err(|_| bad("project"))?),
+        26 => Msg::Created(serde_json::from_slice(p).map_err(|_| bad("new session"))?),
         30 => Msg::Commit(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         31 => Msg::Push(u64_at(0)?),
         32 => Msg::Branches(u64_at(0)?),
@@ -465,6 +531,10 @@ pub enum HostReq {
     Root(u64, std::sync::mpsc::Sender<Option<PathBuf>>),
     /// A new session in a directory: its id, None when the directory isn't there.
     New(String, std::sync::mpsc::Sender<Option<u64>>),
+    /// A project's defaults (the default ones when it isn't remembered).
+    Defaults(PathBuf, std::sync::mpsc::Sender<crate::projects::Project>),
+    /// The dialog's session, in this new worktree if any: its id, None when the directory isn't there.
+    Create(NewReq, Option<PathBuf>, std::sync::mpsc::Sender<Option<u64>>),
     Viewer(u64, std::sync::mpsc::Sender<Option<Viewer>>),
     /// The client's columns and rows for a session (0, 0: it detached).
     Resize(u64, u16, u16),
@@ -729,6 +799,27 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     .name("attach-search".into())
                     .spawn(move || send(&Msg::Found(search(&root, q, &cancel))));
             }
+            Ok(Msg::Project(dir)) => {
+                let (ui, send) = (ui.clone(), send.clone());
+                let _ = std::thread::Builder::new().name("attach-git".into()).spawn(move || {
+                    let root = PathBuf::from(&dir);
+                    let Some(d) = ask(&ui, |tx| HostReq::Defaults(root.clone(), tx)) else { return };
+                    let (current, branches) = git::write::branches(&root).unwrap_or_default();
+                    send(&Msg::ProjectInfo(ProjectInfo {
+                        dir,
+                        current,
+                        branches,
+                        claude: d.auto_claude,
+                        prefix: d.branch_prefix,
+                    }));
+                });
+            }
+            Ok(Msg::Create(q)) => {
+                let (ui, send) = (ui.clone(), send.clone());
+                let _ = std::thread::Builder::new()
+                    .name("attach-git".into())
+                    .spawn(move || send(&Msg::Created(create(&ui, q))));
+            }
             Ok(Msg::Close(tab)) => {
                 if ui.send_blocking(HostReq::Close(tab)).is_err() {
                     break;
@@ -765,6 +856,8 @@ pub enum Event {
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
+    ProjectInfo(ProjectInfo),
+    Created(Result<u64, String>),
     /// The attached session's terminal: its host size and the queue its snapshot and output arrive on.
     Attached(u64, u16, u16, async_channel::Receiver<Feed>),
     Ended(u64),
@@ -892,6 +985,8 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
             Msg::GitDone(g) => Event::GitDone(g),
             Msg::BranchList(l) => Event::BranchList(l),
             Msg::Found(f) => Event::Found(f),
+            Msg::ProjectInfo(p) => Event::ProjectInfo(p),
+            Msg::Created(r) => Event::Created(r),
             Msg::File(f) => Event::File(f),
             Msg::Diff(d) => Event::Diff(d),
             Msg::Snapshot(tab, cols, rows, bytes) => {
@@ -949,6 +1044,23 @@ mod tests {
             Msg::Input(7, b"ls\r".to_vec()),
             Msg::Resize(7, 120, 40),
             Msg::New("/srv/api".into()),
+            Msg::Project("/srv/api".into()),
+            Msg::Create(NewReq {
+                dir: "/srv/api".into(),
+                name: Some("Esc key".into()),
+                claude: true,
+                prompt: Some("Fix Esc\nplease".into()),
+                worktree: Some(("fix/esc".into(), "main".into())),
+            }),
+            Msg::ProjectInfo(ProjectInfo {
+                dir: "/srv/api".into(),
+                current: "main".into(),
+                branches: vec!["main".into(), "dev".into()],
+                claude: true,
+                prefix: Some("fix/".into()),
+            }),
+            Msg::Created(Ok(9)),
+            Msg::Created(Err("already exists".into())),
             Msg::DiffOf(7, "src/a b.rs".into()),
             Msg::Close(7),
             Msg::Commit(7, "Fix the thing\n\nBody".into()),
@@ -1024,6 +1136,10 @@ mod tests {
                     HostReq::Close(_) => {}
                     HostReq::Root(_, tx) => drop(tx.send(None)),
                     HostReq::New(_, tx) => drop(tx.send(None)),
+                    HostReq::Defaults(_, tx) => drop(tx.send(Default::default())),
+                    HostReq::Create(q, path, tx) => {
+                        drop(tx.send((q.dir == "/there" && path.is_none() && q.name.is_some()).then_some(1)))
+                    }
                     HostReq::Viewer(id, tx) => drop(tx.send((id == 1).then(|| viewer.clone()))),
                     HostReq::Resize(id, c, r) => drop(resized_tx.send((id, c, r))),
                 }
@@ -1037,6 +1153,12 @@ mod tests {
         assert_eq!(read(&mut r).unwrap(), Msg::Hello(VERSION));
         assert!(matches!(read(&mut r).unwrap(), Msg::Limits((None, Some(l))) if l.used_pct == 39.));
         assert!(matches!(read(&mut r).unwrap(), Msg::Sessions(l) if l.len() == 1));
+        // The New session dialog: a made session answers its id, a missing directory why not.
+        let q = |dir: &str| Msg::Create(NewReq { dir: dir.into(), name: Some("n".into()), ..Default::default() });
+        write(&mut w, &q("/there")).unwrap();
+        assert_eq!(read(&mut r).unwrap(), Msg::Created(Ok(1)));
+        write(&mut w, &q("/gone")).unwrap();
+        assert!(matches!(read(&mut r).unwrap(), Msg::Created(Err(e)) if e.contains("/gone")));
         write(&mut w, &Msg::Attach(9)).unwrap();
         assert_eq!(read(&mut r).unwrap(), Msg::Ended(9), "no such session");
         write(&mut w, &Msg::Attach(1)).unwrap();
