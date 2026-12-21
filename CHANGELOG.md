@@ -29,7 +29,8 @@ All notable changes to Dirigent are recorded here. The format follows
   whatever order the server picks. Tables without one keep the server's order.
 - Database over SSH (#99): an optional SSH tunnel field (`user@server` or a `~/.ssh/config` host) in the connection
   form. Dirigent runs the system `ssh` with a port forward, so your keys, ssh-agent and `~/.ssh/config` apply; it
-  never asks for a password. Saved with the connection; Disconnect closes the tunnel.
+  never asks for a password. Saved with the connection; Disconnect closes the tunnel. A project in WSL uses the
+  distro's `ssh` (its `~/.ssh` and agent).
 
 ## [0.7.0] - 2026-12-19
 
