@@ -1138,7 +1138,8 @@ mod tests {
                     HostReq::New(_, tx) => drop(tx.send(None)),
                     HostReq::Defaults(_, tx) => drop(tx.send(Default::default())),
                     HostReq::Create(q, path, tx) => {
-                        drop(tx.send((q.dir == "/there" && path.is_none() && q.name.is_some()).then_some(1)))
+                        let made = q.dir == "/there" && path.is_none() && q.name.is_some();
+                        let _ = tx.send(made.then_some(1));
                     }
                     HostReq::Viewer(id, tx) => drop(tx.send((id == 1).then(|| viewer.clone()))),
                     HostReq::Resize(id, c, r) => drop(resized_tx.send((id, c, r))),
