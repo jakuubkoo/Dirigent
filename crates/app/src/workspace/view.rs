@@ -1124,7 +1124,10 @@ impl Workspace {
                 Some(r) => self.remote_changes(r, cx),
                 None => self.git_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             },
-            Panel::Files => self.files_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+            Panel::Files => match self.remote.as_ref().filter(|r| r.shown && self.overlay.is_none()) {
+                Some(r) => self.remote_files(r, cx),
+                None => self.files_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+            },
             Panel::Search => {
                 self.search_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             }

@@ -19,6 +19,9 @@ pub(super) struct Remote {
     /// The attached session's changed files (the Changes panel while this host is shown), and the diff picked there.
     pub changes: Option<crate::remote::Changes>,
     pub diff: Option<crate::remote::FileDiff>,
+    /// The Files panel's directory there, and the file opened from it (shown over the terminal like a diff).
+    pub dir: Option<crate::remote::DirList>,
+    pub file: Option<crate::remote::FileText>,
     /// The attached session and its terminal.
     pub view: Option<(u64, Entity<TerminalView>)>,
     /// Asked for, snapshot not here yet.
@@ -103,6 +106,8 @@ impl Workspace {
             limits: (None, None),
             changes: None,
             diff: None,
+            dir: None,
+            file: None,
             view: None,
             want: None,
             status,
@@ -165,12 +170,200 @@ impl Workspace {
                 c.send(&Msg::DiffOf(tab, path.clone()));
                 // Shown with its lines once they arrive.
                 r.diff = Some(crate::remote::FileDiff { tab, path, ..Default::default() });
+                r.file = None;
                 r.shown = true;
             }
             _ => r.diff = None,
         }
         self.focus_main(window, cx);
         cx.notify();
+    }
+
+    /// The Files panel's directory `rel` on the host (a click on a folder, or up).
+    pub(super) fn remote_cd(&mut self, rel: String, cx: &mut Context<Self>) {
+        let Some(r) = &self.remote else { return };
+        if let (Some(tab), Some(c)) = (r.attached(), &r.client) {
+            c.send(&Msg::ListDir(tab, rel));
+        }
+        cx.notify();
+    }
+
+    /// A file there over the terminal; `None` closes it.
+    pub(super) fn remote_open(&mut self, rel: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.remote else { return };
+        match (rel, r.attached(), &r.client) {
+            (Some(rel), Some(tab), Some(c)) => {
+                c.send(&Msg::ReadFile(tab, rel.clone()));
+                r.file = Some(crate::remote::FileText { tab, rel, ..Default::default() });
+                r.diff = None;
+                r.shown = true;
+            }
+            _ => r.file = None,
+        }
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    /// The Files panel while the host is shown: the attached session's directory there.
+    pub(super) fn remote_files(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let Some(d) = r.dir.as_ref().filter(|d| Some(d.tab) == r.attached()) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(z(text_size::SM))
+                .text_color(t.text.dim)
+                .child("Pick a session on the host")
+                .into_any_element();
+        };
+        let open = r.file.as_ref().map(|f| f.rel.as_str());
+        let join = |name: &str| if d.rel.is_empty() { name.to_string() } else { format!("{}/{name}", d.rel) };
+        let up = (!d.rel.is_empty()).then(|| d.rel.rsplit_once('/').map_or(String::new(), |(p, _)| p.to_string()));
+        let rows = d.entries.iter().enumerate().map(|(i, (name, is_dir, ignored))| {
+            let rel = join(name);
+            let active = open == Some(rel.as_str());
+            let is_dir = *is_dir;
+            div()
+                .id(("remote-entry", i))
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .h(z(24.))
+                .mx(z(space::SM))
+                .px(z(space::MD))
+                .rounded(z(radius::MD))
+                .cursor_pointer()
+                .when(active, |d| d.bg(t.bg.selected))
+                .when(!active, |d| d.hover(|s| s.bg(t.bg.hover)))
+                .when(*ignored, |d| d.opacity(0.55))
+                .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                    if is_dir {
+                        w.remote_cd(rel.clone(), cx);
+                    } else {
+                        w.remote_open(Some(rel.clone()), window, cx);
+                    }
+                }))
+                .child(ui::icon(if is_dir { icon::FOLDER } else { icon::FILE }, 13., t.text.muted))
+                .child(div().min_w_0().truncate().text_color(t.text.primary).child(name.clone()))
+        });
+        div()
+            .id("remote-files")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .px(z(space::LG))
+                    .py(z(space::MD))
+                    .text_size(z(text_size::SM))
+                    .child(Self::remote_badge())
+                    .children(up.map(|up| {
+                        div()
+                            .id("remote-up")
+                            .flex_none()
+                            .p(z(space::XXS))
+                            .rounded(z(radius::SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg.hover))
+                            .child(ui::icon(icon::CHEVRON_LEFT, 13., t.text.muted))
+                            .tooltip(ui::tip("Up"))
+                            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.remote_cd(up.clone(), cx)))
+                    }))
+                    .child(div().min_w_0().truncate().text_color(t.text.primary).child(if d.rel.is_empty() {
+                        "/".to_string()
+                    } else {
+                        format!("/{}", d.rel)
+                    })),
+            )
+            .children(
+                d.error
+                    .clone()
+                    .map(|e| div().px(z(space::LG)).text_size(z(text_size::SM)).text_color(t.state.needs_you).child(e)),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// A file opened from the Files panel, its text with line numbers.
+    fn remote_file_view(&self, f: &crate::remote::FileText, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let body: Vec<gpui::AnyElement> = match (&f.text, &f.error) {
+            (Some(text), _) => {
+                let width = text.lines().count().max(1).to_string().len();
+                text.lines()
+                    .take(20_000)
+                    .enumerate()
+                    .map(|(i, l)| {
+                        div()
+                            .flex()
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .pr(z(space::MD))
+                                    .text_color(t.text.dim)
+                                    .child(format!("{:>width$}", i + 1)),
+                            )
+                            .child(div().text_color(t.text.primary).child(if l.is_empty() {
+                                " ".to_string()
+                            } else {
+                                l.replace('\t', "    ")
+                            }))
+                            .into_any_element()
+                    })
+                    .collect()
+            }
+            (None, Some(e)) => vec![div().text_color(t.text.muted).child(e.clone()).into_any_element()],
+            (None, None) => vec![div().text_color(t.text.dim).child("loading…").into_any_element()],
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .h(z(32.))
+                    .flex_none()
+                    .px(z(space::MD))
+                    .border_b_1()
+                    .border_color(t.border.subtle)
+                    .child(ui::icon(icon::FILE, 13., t.text.muted))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(f.rel.clone()))
+                    .child(
+                        div()
+                            .id("remote-file-close")
+                            .ml_auto()
+                            .flex_none()
+                            .p(z(space::XXS))
+                            .rounded(z(radius::SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg.hover))
+                            .child(ui::icon(icon::CLOSE, 13., t.text.muted))
+                            .tooltip(ui::tip("Back to the terminal"))
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_open(None, window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("remote-file")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .p(z(space::MD))
+                    .font_family(theme::MONO_FONT)
+                    .text_size(z(text_size::SM))
+                    .children(body),
+            )
+            .into_any_element()
     }
 
     /// The Changes panel while the host is shown: the attached session's changed files there.
@@ -371,6 +564,18 @@ impl Workspace {
                 r.changes = Some(c);
                 cx.notify();
             }
+            Event::Dir(d) => {
+                if Some(d.tab) == r.attached() {
+                    r.dir = Some(d);
+                    cx.notify();
+                }
+            }
+            Event::File(f) => {
+                if r.file.as_ref().is_some_and(|w| w.tab == f.tab && w.rel == f.rel) {
+                    r.file = Some(f);
+                    cx.notify();
+                }
+            }
             Event::Diff(d) => {
                 if r.diff.as_ref().is_some_and(|w| w.tab == d.tab && w.path == d.path) {
                     r.diff = Some(d);
@@ -449,6 +654,9 @@ impl Workspace {
                 });
                 r.view = Some((tab, view));
                 r.last = Some(tab);
+                if r.dir.as_ref().is_none_or(|d| d.tab != tab) {
+                    client.send(&Msg::ListDir(tab, String::new()));
+                }
                 if r.shown {
                     self.focus_main(window, cx);
                 }
@@ -641,6 +849,9 @@ impl Workspace {
     pub(super) fn remote_main(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
         if let Some(d) = r.diff.as_ref().filter(|d| Some(d.tab) == r.attached()) {
             return self.remote_diff_view(d, cx);
+        }
+        if let Some(f) = r.file.as_ref().filter(|f| Some(f.tab) == r.attached()) {
+            return self.remote_file_view(f, cx);
         }
         if let Some((_, v)) = &r.view {
             return v.clone().cached(StyleRefinement::default().size_full()).into_any_element();

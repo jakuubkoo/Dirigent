@@ -51,7 +51,8 @@ All notable changes to Dirigent are recorded here. The format follows
   A `+` on a project there (or on the host's row) starts a new session on that machine and shows it; a row's x
   closes one there (a second click confirms while an agent runs in it).
   Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
-  The Changes panel lists the shown session's changed files on that machine; a click shows the file's diff.
+  The Changes panel lists the shown session's changed files on that machine; a click shows the file's diff. The
+  Files panel browses that session's directory there and shows a file's text.
   A dropped connection (a laptop asleep, Wi-Fi gone) reconnects on its own and shows the same session again, and
   Dirigent connects again at start when it was connected on quit.
 

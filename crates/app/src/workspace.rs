@@ -2744,6 +2744,13 @@ impl Workspace {
                 });
                 let _ = tx.send(id);
             }
+            HostReq::Root(id, tx) => {
+                let root = self.tabs.iter().find(|t| t.id as u64 == id).map(|t| match &t.repo {
+                    TabRepo::Repo(root) => root.clone(),
+                    _ => t.cwd.clone(),
+                });
+                let _ = tx.send(root);
+            }
             HostReq::Close(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id as u64 == id) {
                     self.close_tab(i, window, cx);

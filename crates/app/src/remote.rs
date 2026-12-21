@@ -8,6 +8,7 @@
 //! they happen; the client's own terminal parses the same bytes and stays identical. Typing goes the other way.
 
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -89,6 +90,70 @@ pub struct FileDiff {
     pub truncated: bool,
 }
 
+/// A directory under a session's directory on the host (`rel` from it, `/`-separated; "" is the directory).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DirList {
+    pub tab: u64,
+    pub rel: String,
+    /// Name, is a directory, ignored by git.
+    pub entries: Vec<(String, bool, bool)>,
+    pub error: Option<String>,
+}
+
+/// A file's text on the host, or why there is none to show.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileText {
+    pub tab: u64,
+    pub rel: String,
+    pub text: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The largest file sent whole.
+const MAX_FILE: u64 = 2 << 20;
+
+/// `rel` under `root` when it stays there (no `..`, not absolute).
+fn under(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut p = root.to_path_buf();
+    for part in rel.split('/').filter(|s| !s.is_empty()) {
+        if part == ".." || part == "." || part.contains(['\\', ':']) {
+            return None;
+        }
+        p.push(part);
+    }
+    Some(p)
+}
+
+fn list(tab: u64, root: &Path, rel: String) -> DirList {
+    let Some(dir) = under(root, &rel) else {
+        return DirList { tab, rel, error: Some("not under the session's directory".into()), ..Default::default() };
+    };
+    match git::list_dir(&dir) {
+        Ok(l) => DirList {
+            tab,
+            rel,
+            entries: l.entries.into_iter().map(|e| (e.name, e.is_dir, e.ignored)).collect(),
+            error: None,
+        },
+        Err(e) => DirList { tab, rel, error: Some(e.to_string()), ..Default::default() },
+    }
+}
+
+fn read_text(tab: u64, root: &Path, rel: String) -> FileText {
+    let err = |rel: String, e: String| FileText { tab, rel, text: None, error: Some(e) };
+    let Some(path) = under(root, &rel) else { return err(rel, "not under the session's directory".into()) };
+    match std::fs::metadata(&path) {
+        Ok(m) if m.len() > MAX_FILE => return err(rel, format!("too big to show here ({} KB)", m.len() / 1024)),
+        Err(e) => return err(rel, e.to_string()),
+        Ok(_) => {}
+    }
+    match std::fs::read(&path) {
+        Ok(b) if b.contains(&0) => err(rel, "binary file".into()),
+        Ok(b) => FileText { tab, rel, text: Some(String::from_utf8_lossy(&b).into_owned()), error: None },
+        Err(e) => err(rel, e.to_string()),
+    }
+}
+
 /// Claude's 5-hour and weekly usage limits as the host's status bar has them.
 pub type Limits = (Option<hook::Limit>, Option<hook::Limit>);
 
@@ -114,6 +179,9 @@ pub enum Msg {
     New(String),
     /// A changed file's diff in a session's repo (`Changes`): answered with `Diff`.
     DiffOf(u64, String),
+    /// A directory's entries / a file's text under a session's directory (`DirList`, `FileText`).
+    ListDir(u64, String),
+    ReadFile(u64, String),
     /// Close a session on the host, as its x there does (the client asked first when an agent runs in it).
     Close(u64),
     // Host → client.
@@ -123,6 +191,8 @@ pub enum Msg {
     /// The attached session's changed files, sent when they change.
     Changes(Changes),
     Diff(FileDiff),
+    Dir(DirList),
+    File(FileText),
     Snapshot(u64, u16, u16, Vec<u8>),
     Out(u64, Vec<u8>),
     Size(u64, u16, u16),
@@ -163,6 +233,22 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
             b.extend(dir.as_bytes());
         }
         Msg::Close(t) => tab(&mut b, 7, *t),
+        Msg::ListDir(t, rel) => {
+            tab(&mut b, 8, *t);
+            b.extend(rel.as_bytes());
+        }
+        Msg::ReadFile(t, rel) => {
+            tab(&mut b, 9, *t);
+            b.extend(rel.as_bytes());
+        }
+        Msg::Dir(d) => {
+            b.push(20);
+            b.extend(serde_json::to_vec(d).map_err(io::Error::other)?);
+        }
+        Msg::File(f) => {
+            b.push(21);
+            b.extend(serde_json::to_vec(f).map_err(io::Error::other)?);
+        }
         Msg::DiffOf(t, path) => {
             tab(&mut b, 6, *t);
             b.extend(path.as_bytes());
@@ -236,6 +322,10 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
         7 => Msg::Close(u64_at(0)?),
+        8 => Msg::ListDir(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
+        9 => Msg::ReadFile(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
+        20 => Msg::Dir(serde_json::from_slice(p).map_err(|_| bad("directory"))?),
+        21 => Msg::File(serde_json::from_slice(p).map_err(|_| bad("file"))?),
         6 => Msg::DiffOf(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         18 => Msg::Changes(serde_json::from_slice(p).map_err(|_| bad("changes"))?),
         19 => Msg::Diff(serde_json::from_slice(p).map_err(|_| bad("diff"))?),
@@ -258,6 +348,8 @@ pub enum HostReq {
     /// A session's repo and its latest status (None: not in a repo, or no such session).
     Changes(u64, std::sync::mpsc::Sender<Option<(git::Repo, Arc<git::Status>)>>),
     Close(u64),
+    /// A session's directory: its repo's root, else where it runs.
+    Root(u64, std::sync::mpsc::Sender<Option<PathBuf>>),
     /// A new session in a directory: its id, None when the directory isn't there.
     New(String, std::sync::mpsc::Sender<Option<u64>>),
     Viewer(u64, std::sync::mpsc::Sender<Option<Viewer>>),
@@ -434,6 +526,20 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     send(&Msg::Diff(FileDiff { tab, path, lines, truncated: d.truncated }));
                 });
             }
+            Ok(Msg::ListDir(tab, rel)) => {
+                let Some(Some(root)) = ask(ui, |tx| HostReq::Root(tab, tx)) else { continue };
+                let send = send.clone();
+                let _ = std::thread::Builder::new()
+                    .name("attach-files".into())
+                    .spawn(move || send(&Msg::Dir(list(tab, &root, rel))));
+            }
+            Ok(Msg::ReadFile(tab, rel)) => {
+                let Some(Some(root)) = ask(ui, |tx| HostReq::Root(tab, tx)) else { continue };
+                let send = send.clone();
+                let _ = std::thread::Builder::new()
+                    .name("attach-files".into())
+                    .spawn(move || send(&Msg::File(read_text(tab, &root, rel))));
+            }
             Ok(Msg::Close(tab)) => {
                 if ui.send_blocking(HostReq::Close(tab)).is_err() {
                     break;
@@ -465,6 +571,8 @@ pub enum Event {
     Limits(Limits),
     Changes(Changes),
     Diff(FileDiff),
+    Dir(DirList),
+    File(FileText),
     /// The attached session's terminal: its host size and the queue its snapshot and output arrive on.
     Attached(u64, u16, u16, async_channel::Receiver<Feed>),
     Ended(u64),
@@ -588,6 +696,8 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
             Msg::Sessions(list) => Event::Sessions(list),
             Msg::Limits(l) => Event::Limits(l),
             Msg::Changes(c) => Event::Changes(c),
+            Msg::Dir(d) => Event::Dir(d),
+            Msg::File(f) => Event::File(f),
             Msg::Diff(d) => Event::Diff(d),
             Msg::Snapshot(tab, cols, rows, bytes) => {
                 let (s, r) = async_channel::unbounded();
@@ -627,6 +737,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn files_stay_under_the_session() {
+        let root = Path::new("/srv/api");
+        assert_eq!(under(root, ""), Some(root.to_path_buf()));
+        assert_eq!(under(root, "src/a.rs"), Some(root.join("src").join("a.rs")));
+        for bad in ["..", "src/../../etc", "./x", "a\\..\\b", "C:x"] {
+            assert_eq!(under(root, bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn frames_round_trip() {
         let all = [
             Msg::Hello(VERSION),
@@ -636,6 +756,10 @@ mod tests {
             Msg::New("/srv/api".into()),
             Msg::DiffOf(7, "src/a b.rs".into()),
             Msg::Close(7),
+            Msg::ListDir(7, "src".into()),
+            Msg::ReadFile(7, "src/a.rs".into()),
+            Msg::Dir(DirList { tab: 7, rel: "src".into(), entries: vec![("a.rs".into(), false, false)], error: None }),
+            Msg::File(FileText { tab: 7, rel: "src/a.rs".into(), text: Some("fn main() {}".into()), error: None }),
             Msg::Changes(Changes {
                 tab: 7,
                 branch: "main".into(),
@@ -687,6 +811,7 @@ mod tests {
                     HostReq::Limits(tx) => drop(tx.send((None, Some(hook::Limit { used_pct: 39., resets_at: 1 })))),
                     HostReq::Changes(_, tx) => drop(tx.send(None)),
                     HostReq::Close(_) => {}
+                    HostReq::Root(_, tx) => drop(tx.send(None)),
                     HostReq::New(_, tx) => drop(tx.send(None)),
                     HostReq::Viewer(id, tx) => drop(tx.send((id == 1).then(|| viewer.clone()))),
                     HostReq::Resize(id, c, r) => drop(resized_tx.send((id, c, r))),
