@@ -317,10 +317,20 @@ impl Client {
         Ok(rows.into_iter().map(|(name, kind, rows)| Table { name, view: kind == "VIEW", rows }).collect())
     }
 
-    /// Rows `offset..offset + PAGE` in the server's order. ponytail: no ORDER BY, so pages of a table that changes
-    /// meanwhile may shift; order by the primary key when that bites.
-    pub fn page(&mut self, db: &str, table: &str, offset: usize) -> Result<Page, String> {
-        self.run(&page_sql(db, table, offset), PAGE)
+    /// Rows `offset..offset + PAGE` in primary key order (the server's order without one); `sql` gets the statement.
+    /// ponytail: OFFSET paging, so rows inserted or deleted before the page shift it by that many; keyset paging
+    /// (`WHERE pk > last`) if that bites.
+    pub fn page(&mut self, db: &str, table: &str, offset: usize, sql: &mut String) -> Result<Page, String> {
+        let key: Vec<String> = self
+            .conn
+            .exec(
+                "SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                 AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX",
+                (db, table),
+            )
+            .map_err(|e| clean(e, &self.pass))?;
+        *sql = page_sql(db, table, &key, offset);
+        self.run(sql, PAGE)
     }
 
     /// A typed statement, in `db` (empty: none chosen). Writes fail: the session is read-only. Keeps the first
@@ -391,9 +401,14 @@ pub fn prompt(db: &str, sql: &str, result: &Result<Page, String>) -> String {
     out
 }
 
-/// One row more than a page: tells whether another page follows.
-pub fn page_sql(db: &str, table: &str, offset: usize) -> String {
-    format!("SELECT * FROM {}.{} LIMIT {} OFFSET {offset}", quote(db), quote(table), PAGE + 1)
+/// One row more than a page: tells whether another page follows. Ordered by `key` (the primary key's columns) if
+/// any.
+pub fn page_sql(db: &str, table: &str, key: &[String], offset: usize) -> String {
+    let order = match key {
+        [] => String::new(),
+        k => format!(" ORDER BY {}", k.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ")),
+    };
+    format!("SELECT * FROM {}.{}{order} LIMIT {} OFFSET {offset}", quote(db), quote(table), PAGE + 1)
 }
 
 /// A string literal: quotes doubled, backslashes too (the server's default mode reads `\` as an escape).
@@ -577,7 +592,11 @@ mod tests {
     #[test]
     fn identifiers_are_quoted() {
         assert_eq!(quote("odd`name"), "`odd``name`");
-        assert_eq!(page_sql("shop", "a`b", 400), "SELECT * FROM `shop`.`a``b` LIMIT 201 OFFSET 400");
+        assert_eq!(page_sql("shop", "a`b", &[], 400), "SELECT * FROM `shop`.`a``b` LIMIT 201 OFFSET 400");
+        assert_eq!(
+            page_sql("shop", "t", &["a".into(), "b`c".into()], 0),
+            "SELECT * FROM `shop`.`t` ORDER BY `a`, `b``c` LIMIT 201 OFFSET 0"
+        );
         assert_eq!(literal(r"it's a\b"), r"'it''s a\\b'");
         assert!(columns_sql("shop", "o'k").contains("TABLE_SCHEMA = 'shop' AND TABLE_NAME = 'o''k'"));
         assert!(indexes_sql("sh\\op", "t").contains("TABLE_SCHEMA = 'sh\\\\op' AND TABLE_NAME = 't'"));

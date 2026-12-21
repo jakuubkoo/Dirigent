@@ -827,8 +827,8 @@ impl TableView {
         let table = table.clone();
         match self.mode {
             Mode::Rows => {
-                let sql = db::page_sql(&self.db, &table, offset);
-                self.fetch(sql, cx, move |c, db, _| c.page(db, &table, offset), offset)
+                let sql = db::page_sql(&self.db, &table, &[], offset);
+                self.fetch(sql, cx, move |c, db, sql| c.page(db, &table, offset, sql), offset)
             }
             Mode::Columns | Mode::Indexes => {
                 let sql = match self.mode {
@@ -847,20 +847,25 @@ impl TableView {
         }
     }
 
-    /// Runs `f` off the UI thread and shows what it returns.
+    /// Runs `f` off the UI thread and shows what it returns (`f` may replace the statement `sql` it ran).
     fn fetch(
         &mut self,
         sql: String,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut db::Client, &str, &str) -> Result<db::Page, String> + Send + 'static,
+        f: impl FnOnce(&mut db::Client, &str, &mut String) -> Result<db::Page, String> + Send + 'static,
         offset: usize,
     ) {
         self.loading = true;
         cx.notify();
         let (client, db) = (self.client.clone(), self.db.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
-            let s = sql.clone();
-            let page = cx.background_executor().spawn(async move { with(&client, |c| f(c, &db, &s)) }).await;
+            let (page, sql) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut sql = sql;
+                    (with(&client, |c| f(c, &db, &mut sql)), sql)
+                })
+                .await;
             let _ = this.update(cx, |v, cx| {
                 v.loading = false;
                 v.ran = sql;
