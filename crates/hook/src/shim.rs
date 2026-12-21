@@ -197,7 +197,7 @@ pub fn launcher_target(cmd: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-mod win {
+pub mod win {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
@@ -218,6 +218,9 @@ mod win {
     }
 
     pub struct Job(HANDLE);
+
+    // SAFETY: a kernel handle, usable from any thread; only Drop touches it.
+    unsafe impl Send for Job {}
 
     impl Drop for Job {
         fn drop(&mut self) {

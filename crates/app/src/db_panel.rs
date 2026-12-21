@@ -29,7 +29,7 @@ fn with<T>(c: &Shared, f: impl FnOnce(&mut db::Client) -> Result<T, String>) -> 
     f(c.lock().map_err(|_| "Connection lost".to_string())?.as_mut().ok_or("Disconnected")?)
 }
 
-const FIELDS: [&str; 5] = ["Host", "Port", "User", "Password", "Database"];
+const FIELDS: [&str; 6] = ["Host", "Port", "User", "Password", "Database", "SSH tunnel"];
 
 enum Conn {
     Off,
@@ -61,7 +61,7 @@ pub struct DbPanel {
     from_saved: bool,
     /// Typed into since the last prefill: a project switch keeps the form.
     edited: bool,
-    fields: [LineEdit; 5],
+    fields: [LineEdit; 6],
     tls: db::Tls,
     /// Picked by hand: a host edit no longer picks it.
     tls_set: bool,
@@ -131,6 +131,7 @@ impl DbPanel {
                         pass: String::new(),
                         db: s.db.clone(),
                         tls: s.tls,
+                        ssh: s.ssh.clone(),
                     },
                     None => t.unwrap_or_else(|| Target {
                         host: "127.0.0.1".into(),
@@ -139,7 +140,7 @@ impl DbPanel {
                     }),
                 };
                 let port = t.port.to_string();
-                for (f, v) in p.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db]) {
+                for (f, v) in p.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db, &t.ssh]) {
                     *f = LineEdit::new(v.as_str());
                 }
                 (p.tls, p.tls_set, p.error) = (t.tls, p.from_saved, None);
@@ -149,7 +150,7 @@ impl DbPanel {
     }
 
     fn target(&self) -> Result<Target, String> {
-        let [host, port, user, pass, db] = &self.fields;
+        let [host, port, user, pass, db, ssh] = &self.fields;
         let port = port.text.trim();
         Ok(Target {
             host: host.text.trim().to_string(),
@@ -158,6 +159,7 @@ impl DbPanel {
             pass: pass.text.clone(),
             db: db.text.trim().to_string(),
             tls: self.tls,
+            ssh: ssh.text.trim().to_string(),
         })
     }
 
@@ -384,8 +386,11 @@ impl DbPanel {
             _ => match self.fields[self.field].key(ks, cx) {
                 Edit::Changed => {
                     self.edited = true;
-                    if self.field == 0 && !self.tls_set {
-                        self.tls = db::default_tls(self.fields[0].text.trim());
+                    if (self.field == 0 || self.field == 5) && !self.tls_set {
+                        self.tls = match self.fields[5].text.trim() {
+                            "" => db::default_tls(self.fields[0].text.trim()),
+                            _ => db::Tls::Off, // SSH encrypts it
+                        };
                     }
                     cx.notify();
                 }
@@ -400,7 +405,8 @@ impl DbPanel {
     fn form(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         let connecting = matches!(self.conn, Conn::Connecting);
-        let local = db::is_local(self.fields[0].text.trim());
+        // Through SSH the data is encrypted on the way too.
+        let local = db::is_local(self.fields[0].text.trim()) || !self.fields[5].text.trim().is_empty();
         let source = if self.from_saved {
             Some(("Saved", KEYRING_HINT))
         } else if self.from_env {
@@ -507,6 +513,12 @@ impl DbPanel {
             .child(field(2, cx))
             .child(field(3, cx))
             .child(field(4, cx))
+            .child(div().flex().flex_col().gap(z(space::XS)).child(field(5, cx)).child(
+                div().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                    "Optional: user@server or a ~/.ssh/config host. Host and Port above are then as that server \
+                         sees them. Key or ssh-agent sign-in only.",
+                ),
+            ))
             .child(self.tls_row(cx))
             .when(!local && self.tls == db::Tls::Off, |d| {
                 d.child(notice(
@@ -678,7 +690,7 @@ impl Render for DbPanel {
             .border_b_1()
             .border_color(t.border.subtle)
             .child(div().size(z(7.)).rounded_full().bg(t.state.done))
-            .when(!db::is_local(&target.host) && target.tls == db::Tls::Off, |d| {
+            .when(!db::is_local(&target.host) && target.ssh.is_empty() && target.tls == db::Tls::Off, |d| {
                 d.child(
                     div()
                         .id("db-unencrypted")
@@ -686,14 +698,20 @@ impl Render for DbPanel {
                         .tooltip(tip("Unencrypted: TLS is off, the table data crosses the network in the clear")),
                 )
             })
-            .child(
+            .child({
+                let label = match target.ssh.as_str() {
+                    "" => format!("{}@{}:{}", target.user, target.host, target.port),
+                    ssh => format!("{}@{}:{} via {ssh}", target.user, target.host, target.port),
+                };
                 div()
+                    .id("db-target")
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_color(t.text.muted)
-                    .child(format!("{}@{}:{}", target.user, target.host, target.port)),
-            )
+                    .tooltip(tip(label.clone()))
+                    .child(label)
+            })
             .child(
                 icon_button("db-refresh", icon::REFRESH, "Refresh databases and tables")
                     .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.refresh(cx))),
