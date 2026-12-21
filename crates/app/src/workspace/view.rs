@@ -1723,8 +1723,25 @@ impl Workspace {
                     .when(p == Panel::Sessions && self.remote.is_some(), |d| {
                         let on = remote_list && here;
                         let hint = format!("Sessions on {}", self.remote.as_ref().map_or("", |r| r.dest.as_str()));
+                        // A dot while one of them needs you and they aren't on screen.
+                        let needs = !on
+                            && self.remote.as_ref().is_some_and(|r| {
+                                r.sessions.iter().any(|s| s.state == crate::remote::AgentState::NeedsYou)
+                            });
                         d.child(
                             square_button(SharedString::from("remote-list"), icon::SERVER, on)
+                                .relative()
+                                .when(needs, |b| {
+                                    b.child(
+                                        div()
+                                            .absolute()
+                                            .top(z(3.))
+                                            .right(z(3.))
+                                            .size(z(6.))
+                                            .rounded_full()
+                                            .bg(theme::get().state.needs_you),
+                                    )
+                                })
                                 .tooltip(tip(hint))
                                 .on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.show_remote_list(true, cx))),
                         )
