@@ -2172,7 +2172,9 @@ fn theme_card(
 /// Settings that do nothing on this OS stay out of the list: Windows toasts are always silent (gpui), so Sound.
 fn shown(k: Key) -> bool {
     // macOS: Cmd+T always opens a terminal (it never was a terminal key there).
-    !(cfg!(windows) && k == Key::Sound) && !(cfg!(target_os = "macos") && k == Key::CtrlT)
+    // Windows and macOS notifications are silent (gpui).
+    let silent = cfg!(any(windows, target_os = "macos"));
+    !(silent && k == Key::Sound) && !(cfg!(target_os = "macos") && k == Key::CtrlT)
 }
 
 /// "3 commands", "1 theme": the non-zero counts.
@@ -2403,7 +2405,7 @@ mod tests {
 
     #[test]
     fn sound_is_hidden_where_toasts_are_silent() {
-        assert_eq!(shown(Key::Sound), !cfg!(windows));
+        assert_eq!(shown(Key::Sound), !cfg!(any(windows, target_os = "macos")));
         assert_eq!(shown(Key::CtrlT), !cfg!(target_os = "macos"));
         assert!(ITEMS.iter().filter(|i| ![Key::Sound, Key::CtrlT].contains(&i.key)).all(|i| shown(i.key)));
     }

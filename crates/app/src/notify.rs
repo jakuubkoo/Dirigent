@@ -1,5 +1,5 @@
 //! Desktop notifications for agent states, behind a small trait (Linux: freedesktop notifications over D-Bus;
-//! Windows: toasts through gpui, always silent there).
+//! Windows and macOS: gpui's system notifications, always silent there; macOS only from Dirigent.app).
 //!
 //! Everything D-Bus runs off the UI thread and only after the first notification: a command thread owns the
 //! session connection (Notify / CloseNotification), a signal thread blocks on its socket for clicks. No timers,
@@ -12,16 +12,16 @@ use std::sync::Mutex;
 use crate::agent::State;
 use crate::settings::Notifications;
 
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
 pub struct Notice {
     pub tab: u32,
     pub title: String,
     pub body: String,
     /// Needs you (vs. done): higher urgency.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     pub urgent: bool,
-    /// Windows toasts have no sound (gpui shows them silent).
-    #[cfg_attr(windows, allow(dead_code))]
+    /// Windows and macOS notifications have no sound (gpui shows them silent).
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     pub sound: bool,
 }
 
@@ -49,14 +49,14 @@ pub fn should_notify(state: State, window_active: bool, active_tab: bool, settin
 }
 
 /// The platform notifier and the clicks it reports. `icon`: an image file for the notification.
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
 pub fn start(icon: PathBuf, cx: &gpui::App) -> (Box<dyn Notifier>, async_channel::Receiver<Click>) {
     let (clicks, rx) = async_channel::unbounded();
     #[cfg(target_os = "linux")]
     let n: Box<dyn Notifier> = Box::new(freedesktop::FreeDesktop { cmds: Mutex::new(None), icon, clicks });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let n: Box<dyn Notifier> = {
-        let _ = icon; // the toast shows the app's own icon (its AppUserModelID)
+        let _ = icon; // the app's own icon (Windows: its AppUserModelID; macOS: the bundle's)
         cx.on_system_notification_response(move |r, _| {
             if let Some(c) = click(&r) {
                 let _ = clicks.try_send(c);
@@ -64,7 +64,7 @@ pub fn start(icon: PathBuf, cx: &gpui::App) -> (Box<dyn Notifier>, async_channel
         });
         Box::new(Toasts)
     };
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let n: Box<dyn Notifier> = {
         let _ = (icon, clicks);
         Box::new(Silent)
@@ -73,13 +73,13 @@ pub fn start(icon: PathBuf, cx: &gpui::App) -> (Box<dyn Notifier>, async_channel
 }
 
 /// The toast tag of a tab's notification: a newer one with the same tag replaces it.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn tag(tab: u32) -> String {
     format!("tab-{tab}")
 }
 
 /// A toast response worth acting on: a click on the body of one of our tabs' toasts.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn click(r: &gpui::SystemNotificationResponse) -> Option<Click> {
     if r.action_id.is_some() {
         return None;
@@ -88,11 +88,12 @@ fn click(r: &gpui::SystemNotificationResponse) -> Option<Click> {
     Some(Click { tab, token: None })
 }
 
-/// Windows toasts (gpui: WinRT `ToastNotifier` under our AppUserModelID, set in `main`).
-#[cfg(windows)]
+/// Windows toasts (gpui: WinRT `ToastNotifier` under our AppUserModelID, set in `main`); macOS: gpui's
+/// `UNUserNotificationCenter` (nothing, with one log line, when not started from Dirigent.app).
+#[cfg(any(windows, target_os = "macos"))]
 struct Toasts;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Notifier for Toasts {
     fn show(&self, n: Notice, cx: &gpui::App) {
         cx.show_system_notification(gpui::SystemNotification {
@@ -108,10 +109,10 @@ impl Notifier for Toasts {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 struct Silent;
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 impl Notifier for Silent {
     fn show(&self, _: Notice, _: &gpui::App) {}
     fn close(&self, _: u32, _: &gpui::App) {}
