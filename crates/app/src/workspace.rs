@@ -3564,6 +3564,7 @@ impl Workspace {
 
     /// Makes `new` the live settings, touching only what changed.
     fn apply_settings(&mut self, new: Settings, cx: &mut Context<Self>) {
+        crate::terminal_view::OPTION_AS_META.store(new.option_as_meta, std::sync::atomic::Ordering::Relaxed);
         let old = std::mem::replace(&mut self.settings, new.clone());
         if old.plugins_disabled != new.plugins_disabled {
             self.sync_plugins();

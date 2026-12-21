@@ -166,6 +166,8 @@ pub struct Settings {
     /// `terminal.ctrl_t_new_terminal`: Ctrl+T opens another terminal in the session; off, it reaches the shell and
     /// Claude Code (its task list toggle) as before.
     pub ctrl_t_new_terminal: bool,
+    /// `terminal.option_as_meta` (macOS): Option+key sends Meta (ESC + key) instead of the character Option makes.
+    pub option_as_meta: bool,
     /// `terminal.cursor`, `terminal.cursor_blink`: the default cursor; a program can still set its own.
     pub cursor: Cursor,
     pub cursor_blink: bool,
@@ -259,6 +261,7 @@ impl Default for Settings {
             scrollback: 10_000,
             shell: Shell::Auto,
             ctrl_t_new_terminal: true,
+            option_as_meta: false,
             cursor: Cursor::Block,
             cursor_blink: false,
             line_height: 1.2,
@@ -301,6 +304,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "scrollback",
             "shell",
             "ctrl_t_new_terminal",
+            "option_as_meta",
             "cursor",
             "cursor_blink",
             "line_height",
@@ -349,6 +353,7 @@ impl Settings {
                     "scrollback": s.scrollback,
                     "shell": s.shell,
                     "ctrl_t_new_terminal": s.ctrl_t_new_terminal,
+                    "option_as_meta": s.option_as_meta,
                     "cursor": s.cursor,
                     "cursor_blink": s.cursor_blink,
                     "line_height": s.line_height,
@@ -468,6 +473,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             |_| true,
         ),
         ctrl_t_new_terminal: g.get("terminal", "ctrl_t_new_terminal", d.ctrl_t_new_terminal, "true or false", |_| true),
+        option_as_meta: g.get("terminal", "option_as_meta", d.option_as_meta, "true or false", |_| true),
         cursor: g.get("terminal", "cursor", d.cursor, "\"block\", \"bar\" or \"underline\"", |_| true),
         cursor_blink: g.get("terminal", "cursor_blink", d.cursor_blink, "true or false", |_| true),
         line_height: g.get("terminal", "line_height", d.line_height, "a number 1–2", |n: &f32| {
@@ -844,6 +850,7 @@ mod tests {
             scrollback: 500,
             shell: Shell::GitBash,
             ctrl_t_new_terminal: false,
+            option_as_meta: true,
             notifications: Notifications { needs_you: false, done: true, sound: true },
             diff_mode: DiffMode::Split,
             cursor: Cursor::Underline,

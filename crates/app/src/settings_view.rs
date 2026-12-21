@@ -66,6 +66,7 @@ enum Key {
     #[cfg(windows)]
     Shell,
     CtrlT,
+    OptionMeta,
     Cursor,
     CursorBlink,
     LineHeight,
@@ -193,6 +194,13 @@ const ITEMS: &[Item] = &[
         cat: Cat::Terminal,
         label: "Ctrl+T opens a new terminal",
         desc: "Another shell in the session, as a tab in its header. Off: Ctrl+T reaches the terminal as before (Claude Code's task list, the shell's transpose); the + in the session header still opens one.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::OptionMeta,
+        cat: Cat::Terminal,
+        label: "Option as Meta",
+        desc: "Option+key sends Meta to the terminal (Alt+B / Alt+F in the shell, Claude Code's Meta shortcuts). Off: Option types the character it makes on your layout (@, [, { on Czech).",
         ctl: Ctl::Toggle,
     },
     Item {
@@ -409,6 +417,7 @@ fn get(s: &Settings, k: Key) -> Val {
         #[cfg(windows)]
         Key::Shell => Val::Choice(SHELLS.iter().position(|&x| x == s.shell).unwrap_or(0)),
         Key::CtrlT => Val::Bool(s.ctrl_t_new_terminal),
+        Key::OptionMeta => Val::Bool(s.option_as_meta),
         Key::Cursor => Val::Choice(s.cursor as usize),
         Key::CursorBlink => Val::Bool(s.cursor_blink),
         Key::LineHeight => Val::Num(s.line_height as f64),
@@ -450,6 +459,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         #[cfg(windows)]
         (Key::Shell, Val::Choice(i)) => s.shell = SHELLS[i.min(SHELLS.len() - 1)],
         (Key::CtrlT, Val::Bool(b)) => s.ctrl_t_new_terminal = b,
+        (Key::OptionMeta, Val::Bool(b)) => s.option_as_meta = b,
         (Key::Cursor, Val::Choice(i)) => s.cursor = [Cursor::Block, Cursor::Bar, Cursor::Underline][i.min(2)],
         (Key::CursorBlink, Val::Bool(b)) => s.cursor_blink = b,
         (Key::LineHeight, Val::Num(n)) => s.line_height = n as f32,
@@ -2174,7 +2184,8 @@ fn shown(k: Key) -> bool {
     // macOS: Cmd+T always opens a terminal (it never was a terminal key there).
     // Windows and macOS notifications are silent (gpui).
     let silent = cfg!(any(windows, target_os = "macos"));
-    !(silent && k == Key::Sound) && !(cfg!(target_os = "macos") && k == Key::CtrlT)
+    let mac = cfg!(target_os = "macos");
+    !(silent && k == Key::Sound) && !(mac && k == Key::CtrlT) && (mac || k != Key::OptionMeta)
 }
 
 /// "3 commands", "1 theme": the non-zero counts.
@@ -2407,7 +2418,10 @@ mod tests {
     fn sound_is_hidden_where_toasts_are_silent() {
         assert_eq!(shown(Key::Sound), !cfg!(any(windows, target_os = "macos")));
         assert_eq!(shown(Key::CtrlT), !cfg!(target_os = "macos"));
-        assert!(ITEMS.iter().filter(|i| ![Key::Sound, Key::CtrlT].contains(&i.key)).all(|i| shown(i.key)));
+        assert_eq!(shown(Key::OptionMeta), cfg!(target_os = "macos"));
+        assert!(
+            ITEMS.iter().filter(|i| ![Key::Sound, Key::CtrlT, Key::OptionMeta].contains(&i.key)).all(|i| shown(i.key))
+        );
     }
 
     #[test]

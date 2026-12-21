@@ -220,6 +220,8 @@ fn main() {
         // the workspace draws its own title bar (window_chrome.rs).
         let custom = loaded.parsed.settings.custom_title_bar;
         window_chrome::WINDOWS_CUSTOM.store(cfg!(windows) && custom, std::sync::atomic::Ordering::Relaxed);
+        terminal_view::OPTION_AS_META
+            .store(loaded.parsed.settings.option_as_meta, std::sync::atomic::Ordering::Relaxed);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),

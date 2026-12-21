@@ -107,6 +107,9 @@ enum Press {
     Report(Button),
 }
 
+/// macOS: `terminal.option_as_meta` (set by the workspace whenever settings apply).
+pub static OPTION_AS_META: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Held over a link to make it clickable: Ctrl, Cmd on macOS (where Ctrl+click is a right click).
 fn link_mod(m: &Modifiers) -> bool {
     if cfg!(target_os = "macos") { m.platform } else { m.control }
@@ -362,11 +365,16 @@ impl TerminalView {
         let mode = *self.session.term.lock().mode(); // keys go to the program: its modes
         // macOS: Option makes characters (Czech `@`, `[`, `{`, `~`; `∫` for Option+B): one it made is typed as it is,
         // not sent as Alt+key (ESC + it). Option still is Alt where it changes nothing (arrows, Enter, Backspace).
+        // With `terminal.option_as_meta` it is Meta instead: ESC + the key itself.
         let composed = cfg!(target_os = "macos")
+            && m.alt
             && ks.key.chars().count() == 1
             && ks.key_char.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(&ks.key));
-        let mods = Mods { ctrl: m.control, alt: m.alt && !composed, shift: m.shift };
-        if let Some(mut bytes) = encode(&ks.key, ks.key_char.as_deref(), mods, mode.contains(TermMode::APP_CURSOR)) {
+        let meta = composed && OPTION_AS_META.load(std::sync::atomic::Ordering::Relaxed);
+        let plain_key = if m.shift { ks.key.to_uppercase() } else { ks.key.clone() };
+        let text = if meta { Some(plain_key.as_str()) } else { ks.key_char.as_deref() };
+        let mods = Mods { ctrl: m.control, alt: m.alt && (meta || !composed), shift: m.shift };
+        if let Some(mut bytes) = encode(&ks.key, text, mods, mode.contains(TermMode::APP_CURSOR)) {
             if self.unix && bytes == [0x08] && ks.key == "backspace" {
                 bytes = vec![0x17];
             }
