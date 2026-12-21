@@ -14,7 +14,7 @@ All notable changes to Dirigent are recorded here. The format follows
   opens links in the terminal, Cmd+C / Cmd+V copy and paste there, Cmd+Q quits. A menu bar (Dirigent, Session, Go,
   View, Git) lists the actions with their shortcuts. Saved database passwords go to the
   Keychain, deleted files to the Trash (macOS 15 or newer). Notifications (needs you / done) come from Dirigent.app,
-  silent, and a click brings the session forward. Characters made with Option (Czech `@`, `[`, `{`) type as
+  silent, and a click brings the session forward. Session history marks Claude sessions running outside Dirigent. Characters made with Option (Czech `@`, `[`, `{`) type as
   themselves in the terminal.
 - Database panel (#99): a new dock tab browses a MySQL or MariaDB database. It fills the connection in from the
   project's `.env` (`DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`); edit
