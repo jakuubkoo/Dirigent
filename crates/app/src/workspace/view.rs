@@ -2126,6 +2126,9 @@ impl Workspace {
                     .into_any_element(),
             ),
             Some(Modal::Connect { edit }) => Some(scrim().child(self.connect_view(card(), edit)).into_any_element()),
+            Some(Modal::RemoteCommit { edit }) => {
+                Some(scrim().child(self.remote_commit_view(card(), edit)).into_any_element())
+            }
             // Drawn in the diff, under its line (`git_panel::Draft`).
             Some(Modal::Comment { .. }) => None,
             Some(Modal::ProjectDefaults(d)) => {

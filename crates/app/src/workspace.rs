@@ -205,6 +205,10 @@ enum Modal {
     Connect {
         edit: LineEdit,
     },
+    /// Remote: the commit message for every change in the shown host session's repo.
+    RemoteCommit {
+        edit: LineEdit,
+    },
     /// A review comment on a diff line (new, or editing the one there; empty deletes it).
     Comment {
         root: PathBuf,
@@ -2281,7 +2285,8 @@ impl Workspace {
             Modal::Rename { edit, .. }
             | Modal::ProjectRename { edit, .. }
             | Modal::Comment { edit, .. }
-            | Modal::Connect { edit } => edit,
+            | Modal::Connect { edit }
+            | Modal::RemoteCommit { edit } => edit,
             Modal::Confirm { .. } => {
                 match ks.key.as_str() {
                     "enter" => self.confirm_ok(window, cx),
@@ -2308,6 +2313,14 @@ impl Workspace {
                 Some(Modal::Connect { edit }) => {
                     self.modal = None;
                     self.connect_remote(edit.text.trim().to_string(), window, cx);
+                }
+                Some(Modal::RemoteCommit { edit }) => {
+                    let message = edit.text.trim().to_string();
+                    if message.is_empty() {
+                        self.modal = Some(Modal::RemoteCommit { edit });
+                    } else {
+                        self.remote_git(Some(message), window, cx);
+                    }
                 }
                 Some(Modal::ProjectRename { root, edit }) => {
                     let name = edit.text.trim();

@@ -22,6 +22,8 @@ pub(super) struct Remote {
     /// The Files panel's directory there, and the file opened from it (shown over the terminal like a diff).
     pub dir: Option<crate::remote::DirList>,
     pub file: Option<crate::remote::FileText>,
+    /// A commit or push there: running (None) or what git said (worked, text).
+    pub git: Option<Option<(bool, String)>>,
     /// The attached session and its terminal.
     pub view: Option<(u64, Entity<TerminalView>)>,
     /// Asked for, snapshot not here yet.
@@ -108,6 +110,7 @@ impl Workspace {
             diff: None,
             dir: None,
             file: None,
+            git: None,
             view: None,
             want: None,
             status,
@@ -177,6 +180,35 @@ impl Workspace {
         }
         self.focus_main(window, cx);
         cx.notify();
+    }
+
+    /// Commit everything in the shown host session's repo with `message`, or push its branch (None).
+    pub(super) fn remote_git(&mut self, message: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.remote else { return };
+        if let (Some(tab), Some(c)) = (r.attached(), &r.client) {
+            c.send(&match message {
+                Some(m) => Msg::Commit(tab, m),
+                None => Msg::Push(tab),
+            });
+            r.git = Some(None);
+        }
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    /// The dialog behind Commit all….
+    pub(super) fn remote_commit_view(&self, card: gpui::Div, edit: &LineEdit) -> gpui::AnyElement {
+        let t = theme::get();
+        let dest = self.remote.as_ref().map_or("", |r| r.dest.as_str());
+        card.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Commit every change on {dest}")))
+            .child(
+                div().text_size(z(text_size::SM)).text_color(t.text.muted).child(
+                    "All changed and new files in this session's repository there, as git add -A would take them.",
+                ),
+            )
+            .child(super::view::text_field(edit))
+            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child("Enter to commit · Esc to cancel"))
+            .into_any_element()
     }
 
     /// The Files panel's directory `rel` on the host (a click on a folder, or up).
@@ -444,6 +476,37 @@ impl Workspace {
                         n => format!("{n} files"),
                     })),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .px(z(space::LG))
+                    .pb(z(space::MD))
+                    .child(ui::button("remote-commit", "Commit all…", true, n > 0 && r.git != Some(None)).when(
+                        n > 0,
+                        |b| {
+                            b.on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                                w.modal = Some(Modal::RemoteCommit { edit: LineEdit::new("") });
+                                window.focus(&w.focus, cx); // the dialog's keys, not the terminal's
+                                cx.notify();
+                            }))
+                        },
+                    ))
+                    .child(
+                        ui::button("remote-push", "Push", false, r.git != Some(None))
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_git(None, window, cx))),
+                    )
+                    .child(div().min_w_0().truncate().text_size(z(text_size::XS)).map(|d| {
+                        match &r.git {
+                            Some(None) => d.text_color(t.text.dim).child("running…"),
+                            Some(Some((ok, text))) => d
+                                .text_color(if *ok { t.text.muted } else { t.state.needs_you })
+                                .child(text.lines().last().unwrap_or_default().to_string()),
+                            None => d,
+                        }
+                    })),
+            )
             .children(rows)
             .into_any_element()
     }
@@ -563,6 +626,12 @@ impl Workspace {
                 }
                 r.changes = Some(c);
                 cx.notify();
+            }
+            Event::GitDone(g) => {
+                if Some(g.tab) == r.attached() {
+                    r.git = Some(Some((g.ok, g.text)));
+                    cx.notify();
+                }
             }
             Event::Dir(d) => {
                 if Some(d.tab) == r.attached() {

@@ -90,6 +90,14 @@ pub struct FileDiff {
     pub truncated: bool,
 }
 
+/// What a git action there did: `Commit` / `Push` answered with what git said.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GitDone {
+    pub tab: u64,
+    pub ok: bool,
+    pub text: String,
+}
+
 /// A directory under a session's directory on the host (`rel` from it, `/`-separated; "" is the directory).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DirList {
@@ -182,6 +190,9 @@ pub enum Msg {
     /// A directory's entries / a file's text under a session's directory (`DirList`, `FileText`).
     ListDir(u64, String),
     ReadFile(u64, String),
+    /// Every change in a session's repo committed with this message; its branch pushed (`GitDone` answers).
+    Commit(u64, String),
+    Push(u64),
     /// Close a session on the host, as its x there does (the client asked first when an agent runs in it).
     Close(u64),
     // Host → client.
@@ -193,6 +204,7 @@ pub enum Msg {
     Diff(FileDiff),
     Dir(DirList),
     File(FileText),
+    GitDone(GitDone),
     Snapshot(u64, u16, u16, Vec<u8>),
     Out(u64, Vec<u8>),
     Size(u64, u16, u16),
@@ -233,6 +245,15 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
             b.extend(dir.as_bytes());
         }
         Msg::Close(t) => tab(&mut b, 7, *t),
+        Msg::Commit(t, m) => {
+            tab(&mut b, 30, *t);
+            b.extend(m.as_bytes());
+        }
+        Msg::Push(t) => tab(&mut b, 31, *t),
+        Msg::GitDone(g) => {
+            b.push(22);
+            b.extend(serde_json::to_vec(g).map_err(io::Error::other)?);
+        }
         Msg::ListDir(t, rel) => {
             tab(&mut b, 8, *t);
             b.extend(rel.as_bytes());
@@ -322,6 +343,9 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
         7 => Msg::Close(u64_at(0)?),
+        30 => Msg::Commit(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
+        31 => Msg::Push(u64_at(0)?),
+        22 => Msg::GitDone(serde_json::from_slice(p).map_err(|_| bad("git result"))?),
         8 => Msg::ListDir(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         9 => Msg::ReadFile(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         20 => Msg::Dir(serde_json::from_slice(p).map_err(|_| bad("directory"))?),
@@ -540,6 +564,32 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     .name("attach-files".into())
                     .spawn(move || send(&Msg::File(read_text(tab, &root, rel))));
             }
+            Ok(m @ (Msg::Commit(..) | Msg::Push(_))) => {
+                let tab = match &m {
+                    Msg::Commit(t, _) | Msg::Push(t) => *t,
+                    _ => unreachable!(),
+                };
+                let Some(Some((repo, _))) = ask(ui, |tx| HostReq::Changes(tab, tx)) else {
+                    send(&Msg::GitDone(GitDone { tab, ok: false, text: "not in a repository".into() }));
+                    continue;
+                };
+                let send = send.clone();
+                let _ = std::thread::Builder::new().name("attach-git".into()).spawn(move || {
+                    let r = match m {
+                        Msg::Commit(_, message) => git::write::stage_all(&repo)
+                            .and_then(|_| git::write::commit(&repo, &message, false))
+                            .map(|_| "Committed".to_string()),
+                        _ => git::remote::push(&repo.root, &git::remote::Cancel::default()),
+                    };
+                    let g = match r {
+                        Ok(text) => {
+                            GitDone { tab, ok: true, text: if text.trim().is_empty() { "Done".into() } else { text } }
+                        }
+                        Err(e) => GitDone { tab, ok: false, text: e.to_string() },
+                    };
+                    send(&Msg::GitDone(g));
+                });
+            }
             Ok(Msg::Close(tab)) => {
                 if ui.send_blocking(HostReq::Close(tab)).is_err() {
                     break;
@@ -573,6 +623,7 @@ pub enum Event {
     Diff(FileDiff),
     Dir(DirList),
     File(FileText),
+    GitDone(GitDone),
     /// The attached session's terminal: its host size and the queue its snapshot and output arrive on.
     Attached(u64, u16, u16, async_channel::Receiver<Feed>),
     Ended(u64),
@@ -697,6 +748,7 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
             Msg::Limits(l) => Event::Limits(l),
             Msg::Changes(c) => Event::Changes(c),
             Msg::Dir(d) => Event::Dir(d),
+            Msg::GitDone(g) => Event::GitDone(g),
             Msg::File(f) => Event::File(f),
             Msg::Diff(d) => Event::Diff(d),
             Msg::Snapshot(tab, cols, rows, bytes) => {
@@ -756,6 +808,9 @@ mod tests {
             Msg::New("/srv/api".into()),
             Msg::DiffOf(7, "src/a b.rs".into()),
             Msg::Close(7),
+            Msg::Commit(7, "Fix the thing\n\nBody".into()),
+            Msg::Push(7),
+            Msg::GitDone(GitDone { tab: 7, ok: true, text: "Committed".into() }),
             Msg::ListDir(7, "src".into()),
             Msg::ReadFile(7, "src/a.rs".into()),
             Msg::Dir(DirList { tab: 7, rel: "src".into(), entries: vec![("a.rs".into(), false, false)], error: None }),
