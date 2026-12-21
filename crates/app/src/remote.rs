@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use session::{Feed, Viewer};
 
 /// Bumped when the frames change: each side refuses another.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const MAX_FRAME: usize = 64 << 20;
 
 /// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
