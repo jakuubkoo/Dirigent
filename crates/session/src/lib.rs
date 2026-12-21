@@ -540,21 +540,33 @@ impl Session {
     }
 
     /// The name of the program in the terminal's foreground (the shell at its prompt, else what it runs: `vim`,
-    /// `htop`, ...). None once the shell exited, and where it can't be read (off Linux).
+    /// `htop`, ...). None once the shell exited, and where it can't be read (Windows).
     pub fn foreground_name(&self) -> Option<String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if self.is_exited() {
                 return None;
             }
             let pid = self.master.lock().unwrap().as_ref()?.process_group_leader()?;
-            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-            let name = comm.trim();
-            (!name.is_empty()).then(|| name.to_string())
+            let name = process_name(pid)?;
+            (!name.is_empty()).then_some(name)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn process_name(pid: i32) -> Option<String> {
+    Some(std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn process_name(pid: i32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; proc_name returns how many bytes it wrote (0: no such process).
+    let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
 }
 
 impl Drop for Session {
@@ -692,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn foreground_name_follows_the_running_program() {
         // Job control on: sh puts `sleep` in its own process group, the one in front.
         let s = Session::spawn_command(sh("set -m; sleep 30"), Path::new("/"), SIZE).unwrap();
