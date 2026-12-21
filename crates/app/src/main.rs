@@ -195,9 +195,12 @@ fn main() {
             eprintln!("dirigent: bundled fonts failed to load: {e}");
         }
         keys::bind(cx);
-        // No app menu (yet): Cmd+Q bound here, so it quits like every other Mac app.
+        // macOS: the menu bar (its items show the shortcuts bound above) and Cmd+Q.
         #[cfg(target_os = "macos")]
-        cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitApp, Some("Workspace"))]);
+        {
+            cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitApp, Some("Workspace"))]);
+            cx.set_menus(mac::menus());
+        }
         // Wayland doesn't let clients place windows: only size + maximized/fullscreen take effect there.
         let window_bounds = match saved.window {
             // A size saved while minimized (older builds) opens at the default instead of the minimum.
@@ -338,6 +341,61 @@ mod win {
 #[cfg(target_os = "macos")]
 mod mac {
     use std::os::fd::IntoRawFd;
+
+    use gpui::{Menu, MenuItem, SystemMenuType};
+
+    use crate::workspace::*;
+
+    /// The menu bar: every item is a workspace action, so it runs like its shortcut.
+    pub fn menus() -> Vec<Menu> {
+        vec![
+            Menu::new("Dirigent").items([
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit Dirigent", QuitApp),
+            ]),
+            Menu::new("Session").items([
+                MenuItem::action("New Session…", NewSession),
+                MenuItem::action("New Session in This Project", NewInProject),
+                MenuItem::action("New Terminal", NewTerminal),
+                MenuItem::separator(),
+                MenuItem::action("Rename…", Rename),
+                MenuItem::action("Resume All Claude Sessions", ResumeAll),
+                MenuItem::action("Session History…", SessionHistory),
+                MenuItem::separator(),
+                MenuItem::action("Close Session", CloseSession),
+            ]),
+            Menu::new("Go").items([
+                MenuItem::action("Go to File…", QuickOpen),
+                MenuItem::action("Run a Command…", CommandPalette),
+                MenuItem::action("Search in Files…", FindInFiles),
+                MenuItem::separator(),
+                MenuItem::action("Next Session", NextSession),
+                MenuItem::action("Previous Session", PrevSession),
+                MenuItem::action("Next Session That Needs You", NextNeedsYou),
+            ]),
+            Menu::new("View").items([
+                MenuItem::action("Sessions", ToggleSidebar),
+                MenuItem::action("Changes", ShowChanges),
+                MenuItem::action("Files", ShowFiles),
+                MenuItem::action("Unified / Split Diff", ToggleDiffMode),
+                MenuItem::separator(),
+                MenuItem::action("Zoom In", ZoomIn),
+                MenuItem::action("Zoom Out", ZoomOut),
+                MenuItem::action("Actual Size", ZoomReset),
+            ]),
+            Menu::new("Git").items([
+                MenuItem::action("Sync", GitSync),
+                MenuItem::action("Fetch", GitFetch),
+                MenuItem::action("Pull", GitPull),
+                MenuItem::action("Push", GitPush),
+                MenuItem::separator(),
+                MenuItem::action("Switch or Create a Branch…", SwitchBranch),
+            ]),
+        ]
+    }
 
     /// The PATH your login shell sets up (Homebrew's `brew shellenv` in ~/.zprofile, /etc/paths): what `gh`, `glab`,
     /// language servers and the `claude` lookup need. launchd gives an app only /usr/bin:/bin:/usr/sbin:/sbin.
