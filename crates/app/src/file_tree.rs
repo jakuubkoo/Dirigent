@@ -230,12 +230,14 @@ mod tests {
     fn expand_all_skips_ignored_and_links_and_stops_at_max() {
         let c = cache();
         let list = |d: &Path| c.get(d).map(|l| (**l).clone());
-        let dirs = |v: Vec<(PathBuf, Listing)>| v.into_iter().map(|(d, _)| d.display().to_string()).collect::<Vec<_>>();
+        // Compared as paths, not text: on Windows the joined ones print with backslashes.
+        let dirs = |v: Vec<(PathBuf, Listing)>| v.into_iter().map(|(d, _)| d).collect::<Vec<_>>();
+        let paths = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
         let all = expand_all(Path::new("/r"), EXPAND_ALL_MAX, list, |_| false);
-        assert_eq!(dirs(all), vec!["/r", "/r/src", "/r/src/util"], "target/ is ignored: not opened");
+        assert_eq!(dirs(all), paths(&["/r", "/r/src", "/r/src/util"]), "target/ is ignored: not opened");
         let no_links = expand_all(Path::new("/r"), EXPAND_ALL_MAX, list, |p| p.ends_with("util"));
-        assert_eq!(dirs(no_links), vec!["/r", "/r/src"]);
-        assert_eq!(dirs(expand_all(Path::new("/r"), 0, list, |_| false)), vec!["/r"]);
+        assert_eq!(dirs(no_links), paths(&["/r", "/r/src"]));
+        assert_eq!(dirs(expand_all(Path::new("/r"), 0, list, |_| false)), paths(&["/r"]));
     }
 
     #[test]
