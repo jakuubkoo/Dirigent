@@ -2736,6 +2736,13 @@ impl Workspace {
                 });
                 let _ = tx.send(id);
             }
+            HostReq::Changes(id, tx) => {
+                let repo = self.tabs.iter().find(|t| t.id as u64 == id).and_then(|t| match &t.repo {
+                    TabRepo::Repo(root) => Some((self.repos.repo(root)?.clone(), self.repos.status(root)?)),
+                    _ => None,
+                });
+                let _ = tx.send(repo);
+            }
             HostReq::Limits(tx) => {
                 let _ = tx.send(self.agents.as_ref().map_or((None, None), |h| {
                     let b = h.board.lock().unwrap();

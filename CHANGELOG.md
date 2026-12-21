@@ -50,6 +50,7 @@ All notable changes to Dirigent are recorded here. The format follows
   can't stay garbled.
   A `+` on a project there (or on the host's row) starts a new session on that machine and shows it.
   Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
+  The Changes panel lists the shown session's changed files on that machine; a click shows the file's diff.
 
 ## [0.7.0] - 2026-12-19
 

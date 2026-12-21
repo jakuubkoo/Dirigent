@@ -16,6 +16,9 @@ pub(super) struct Remote {
     pub sessions: Vec<Info>,
     /// The host's Claude usage limits (5 hours, week): the status bar shows them when there are none here.
     pub limits: crate::remote::Limits,
+    /// The attached session's changed files (the Changes panel while this host is shown), and the diff picked there.
+    pub changes: Option<crate::remote::Changes>,
+    pub diff: Option<crate::remote::FileDiff>,
     /// The attached session and its terminal.
     pub view: Option<(u64, Entity<TerminalView>)>,
     /// Asked for, snapshot not here yet.
@@ -82,6 +85,8 @@ impl Workspace {
             client,
             sessions: Vec::new(),
             limits: (None, None),
+            changes: None,
+            diff: None,
             view: None,
             want: None,
             status,
@@ -120,6 +125,178 @@ impl Workspace {
         self.show_remote(true, window, cx);
     }
 
+    /// A changed file's diff from the host, over the terminal; `None` closes it.
+    pub(super) fn remote_diff(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.remote else { return };
+        match (path, r.changes.as_ref().map(|c| c.tab), &r.client) {
+            (Some(path), Some(tab), Some(c)) => {
+                c.send(&Msg::DiffOf(tab, path.clone()));
+                // Shown with its lines once they arrive.
+                r.diff = Some(crate::remote::FileDiff { tab, path, ..Default::default() });
+                r.shown = true;
+            }
+            _ => r.diff = None,
+        }
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    /// The Changes panel while the host is shown: the attached session's changed files there.
+    pub(super) fn remote_changes(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let attached = r.attached();
+        let Some(c) = r.changes.as_ref().filter(|c| Some(c.tab) == attached) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(z(space::XL))
+                .text_size(z(text_size::SM))
+                .text_color(t.text.dim)
+                .child("No repository for this session on the host")
+                .into_any_element();
+        };
+        let open = r.diff.as_ref().map(|d| d.path.as_str());
+        let n = c.files.len() + c.more;
+        let rows = c.files.iter().enumerate().map(|(i, f)| {
+            let (dir, name) = match f.path.rsplit_once('/') {
+                Some((d, n)) => (Some(d.to_string()), n.to_string()),
+                None => (None, f.path.clone()),
+            };
+            let path = f.path.clone();
+            let active = open == Some(f.path.as_str());
+            div()
+                .id(("remote-change", i))
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .h(z(26.))
+                .mx(z(space::SM))
+                .px(z(space::MD))
+                .rounded(z(radius::MD))
+                .cursor_pointer()
+                .when(active, |d| d.bg(t.bg.selected))
+                .when(!active, |d| d.hover(|s| s.bg(t.bg.hover)))
+                .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                    w.remote_diff(Some(path.clone()), window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(z(12.))
+                        .text_size(z(text_size::XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::git_kind(f.kind))
+                        .child(f.kind.to_string()),
+                )
+                .child(div().flex_none().max_w(gpui::relative(0.7)).truncate().text_color(t.text.primary).child(name))
+                .children(dir.map(|d| {
+                    div().flex_1().min_w_0().truncate().text_size(z(text_size::XS)).text_color(t.text.dim).child(d)
+                }))
+                .child(div().ml_auto().flex_none().text_size(z(text_size::XS)).child(ui::line_counts(f.lines)))
+        });
+        div()
+            .id("remote-changes")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .px(z(space::LG))
+                    .py(z(space::MD))
+                    .text_size(z(text_size::SM))
+                    .child(Self::remote_badge())
+                    .child(ui::icon(icon::BRANCH, 13., t.text.muted))
+                    .child(div().min_w_0().truncate().text_color(t.text.primary).child(c.branch.clone()))
+                    .child(div().ml_auto().flex_none().text_color(t.text.dim).child(match n {
+                        0 => "No changes".to_string(),
+                        1 => "1 file".to_string(),
+                        n => format!("{n} files"),
+                    })),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// The diff picked in the Changes panel, as git prints it, colored.
+    fn remote_diff_view(&self, d: &crate::remote::FileDiff, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        const MAX: usize = 5000;
+        let lines = d.lines.iter().take(MAX).enumerate().map(|(i, (k, text))| {
+            let (bg, fg) = match k {
+                '+' => (Some(t.diff.add_bg), t.diff.add_fg),
+                '-' => (Some(t.diff.del_bg), t.diff.del_fg),
+                '@' => (None, t.diff.hunk),
+                'h' | 'm' => (None, t.text.dim),
+                _ => (None, t.diff.context),
+            };
+            div()
+                .id(("remote-diff-line", i))
+                .px(z(space::MD))
+                .whitespace_nowrap()
+                .text_color(fg)
+                .when_some(bg, |d, bg| d.bg(bg))
+                .child(if text.is_empty() { " ".to_string() } else { text.replace('\t', "    ") })
+        });
+        let cut = d.truncated || d.lines.len() > MAX;
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::SM))
+                    .h(z(32.))
+                    .flex_none()
+                    .px(z(space::MD))
+                    .border_b_1()
+                    .border_color(t.border.subtle)
+                    .child(ui::icon(icon::CHANGES, 13., t.text.muted))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(d.path.clone()))
+                    .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                        if d.lines.is_empty() {
+                            "loading…"
+                        } else if cut {
+                            "(cut short)"
+                        } else {
+                            ""
+                        },
+                    ))
+                    .child(
+                        div()
+                            .id("remote-diff-close")
+                            .ml_auto()
+                            .flex_none()
+                            .p(z(space::XXS))
+                            .rounded(z(radius::SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg.hover))
+                            .child(ui::icon(icon::CLOSE, 13., t.text.muted))
+                            .tooltip(ui::tip("Back to the terminal"))
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_diff(None, window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("remote-diff")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .py(z(space::SM))
+                    .font_family(theme::MONO_FONT)
+                    .text_size(z(text_size::SM))
+                    .children(lines),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn remote_attach(&mut self, tab: u64, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
         if r.view.as_ref().is_some_and(|(t, _)| *t == tab) {
@@ -135,6 +312,22 @@ impl Workspace {
     fn remote_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
         match ev {
+            Event::Changes(c) => {
+                // A diff shown from it is read again: the file may have changed.
+                if let (Some(d), Some(cl)) = (&r.diff, &r.client)
+                    && d.tab == c.tab
+                {
+                    cl.send(&Msg::DiffOf(d.tab, d.path.clone()));
+                }
+                r.changes = Some(c);
+                cx.notify();
+            }
+            Event::Diff(d) => {
+                if r.diff.as_ref().is_some_and(|w| w.tab == d.tab && w.path == d.path) {
+                    r.diff = Some(d);
+                    cx.notify();
+                }
+            }
             Event::Limits(l) => {
                 r.limits = l;
                 cx.notify();
@@ -383,7 +576,10 @@ impl Workspace {
     }
 
     /// The main area in remote mode: the attached terminal, else what's going on.
-    pub(super) fn remote_main(&self, r: &Remote) -> gpui::AnyElement {
+    pub(super) fn remote_main(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if let Some(d) = r.diff.as_ref().filter(|d| Some(d.tab) == r.attached()) {
+            return self.remote_diff_view(d, cx);
+        }
         if let Some((_, v)) = &r.view {
             return v.clone().cached(StyleRefinement::default().size_full()).into_any_element();
         }

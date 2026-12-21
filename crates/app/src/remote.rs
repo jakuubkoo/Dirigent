@@ -61,6 +61,34 @@ pub struct Info {
     pub changes: Option<(Option<u64>, u64, u64)>,
 }
 
+/// The attached session's repo as the host's Changes panel has it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Changes {
+    pub tab: u64,
+    pub branch: String,
+    pub files: Vec<ChangedFile>,
+    /// Changed files beyond those listed.
+    pub more: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangedFile {
+    pub path: String,
+    /// git's status letter: M, A, D, R, C, T, U, ? (untracked).
+    pub kind: char,
+    pub lines: Option<(u32, u32)>,
+}
+
+/// One file's diff against HEAD on the host: each line's kind (`h` header, `m` meta, `@` hunk, `+`, `-`, ` `) and
+/// text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub tab: u64,
+    pub path: String,
+    pub lines: Vec<(char, String)>,
+    pub truncated: bool,
+}
+
 /// Claude's 5-hour and weekly usage limits as the host's status bar has them.
 pub type Limits = (Option<hook::Limit>, Option<hook::Limit>);
 
@@ -84,10 +112,15 @@ pub enum Msg {
     Resize(u64, u16, u16),
     /// A new session in this directory on the host ("": where its last one opened); the client gets it attached.
     New(String),
+    /// A changed file's diff in a session's repo (`Changes`): answered with `Diff`.
+    DiffOf(u64, String),
     // Host → client.
     Sessions(Vec<Info>),
     /// Claude's usage limits there (5 hours, week), for the status bar.
     Limits(Limits),
+    /// The attached session's changed files, sent when they change.
+    Changes(Changes),
+    Diff(FileDiff),
     Snapshot(u64, u16, u16, Vec<u8>),
     Out(u64, Vec<u8>),
     Size(u64, u16, u16),
@@ -126,6 +159,18 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
         Msg::New(dir) => {
             b.push(5);
             b.extend(dir.as_bytes());
+        }
+        Msg::DiffOf(t, path) => {
+            tab(&mut b, 6, *t);
+            b.extend(path.as_bytes());
+        }
+        Msg::Changes(c) => {
+            b.push(18);
+            b.extend(serde_json::to_vec(c).map_err(io::Error::other)?);
+        }
+        Msg::Diff(d) => {
+            b.push(19);
+            b.extend(serde_json::to_vec(d).map_err(io::Error::other)?);
         }
         Msg::Sessions(list) => {
             b.push(10);
@@ -187,6 +232,9 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         3 => Msg::Input(u64_at(0)?, rest(8)?),
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
+        6 => Msg::DiffOf(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
+        18 => Msg::Changes(serde_json::from_slice(p).map_err(|_| bad("changes"))?),
+        19 => Msg::Diff(serde_json::from_slice(p).map_err(|_| bad("diff"))?),
         10 => Msg::Sessions(serde_json::from_slice(p).map_err(|_| bad("session list"))?),
         11 => Msg::Snapshot(u64_at(0)?, u16_at(8)?, u16_at(10)?, rest(12)?),
         12 => Msg::Out(u64_at(0)?, rest(8)?),
@@ -203,6 +251,8 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
 pub enum HostReq {
     List(std::sync::mpsc::Sender<Vec<Info>>),
     Limits(std::sync::mpsc::Sender<Limits>),
+    /// A session's repo and its latest status (None: not in a repo, or no such session).
+    Changes(u64, std::sync::mpsc::Sender<Option<(git::Repo, Arc<git::Status>)>>),
     /// A new session in a directory: its id, None when the directory isn't there.
     New(String, std::sync::mpsc::Sender<Option<u64>>),
     Viewer(u64, std::sync::mpsc::Sender<Option<Viewer>>),
@@ -245,7 +295,7 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
     // Bumped when the client detaches (attaches elsewhere or leaves): that attachment's forwarder stops.
     let generation = Arc::new(AtomicU64::new(0));
     // The attached session, and whether it put out anything since its last redraw.
-    let current: Arc<Mutex<Option<Viewer>>> = Arc::default();
+    let current: Arc<Mutex<Option<(u64, Viewer)>>> = Arc::default();
     let dirty = Arc::new(AtomicBool::new(false));
     {
         // ponytail: the list is polled every second; push from the UI if that ever shows.
@@ -253,6 +303,7 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
         let (current, dirty) = (current.clone(), dirty.clone());
         let _ = std::thread::Builder::new().name("attach-list".into()).spawn(move || {
             let (mut last, mut last_limits) = (None, None);
+            let mut last_status: Option<(u64, Arc<git::Status>)> = None;
             while generation.load(Ordering::Relaxed) != u64::MAX {
                 let Some(limits) = ask(&ui, HostReq::Limits) else { return };
                 if last_limits != Some(limits) {
@@ -270,10 +321,27 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                 }
                 // Once a second while it changes: the screen again, so a client that drifted from it (whatever
                 // made it) shows it right. ponytail: a whole screen a second; diff it if that ever shows.
+                let now = current.lock().unwrap().clone();
                 if dirty.swap(false, Ordering::Relaxed)
-                    && let Some(v) = current.lock().unwrap().as_ref()
+                    && let Some((_, v)) = &now
                 {
                     v.redraw();
+                }
+                // Its changed files, when git's status of them is a new one.
+                if let Some((tab, _)) = now
+                    && let Some(Some((_, status))) = ask(&ui, |tx| HostReq::Changes(tab, tx))
+                    && last_status.as_ref().is_none_or(|(t, s)| *t != tab || !Arc::ptr_eq(s, &status))
+                {
+                    let files = status
+                        .files
+                        .iter()
+                        .map(|f| ChangedFile { path: f.path.clone(), kind: f.kind, lines: f.lines })
+                        .collect();
+                    let c = Changes { tab, branch: status.branch.clone(), files, more: status.more };
+                    if !send(&Msg::Changes(c)) {
+                        return;
+                    }
+                    last_status = Some((tab, status));
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -313,7 +381,7 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     feed.close();
                     break;
                 }
-                *current.lock().unwrap() = Some(viewer.clone());
+                *current.lock().unwrap() = Some((tab, viewer.clone()));
                 let (f, send, generation, dirty) = (feed.clone(), send.clone(), generation.clone(), dirty.clone());
                 let _ = std::thread::Builder::new().name("attach-out".into()).spawn(move || {
                     while let Ok(x) = f.recv_blocking() {
@@ -335,6 +403,31 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     }
                 });
                 attached = Some((tab, viewer, feed));
+            }
+            Ok(Msg::DiffOf(tab, path)) => {
+                let Some(Some((repo, status))) = ask(ui, |tx| HostReq::Changes(tab, tx)) else { continue };
+                let send = send.clone();
+                // git runs a while on big files: off this thread, which reads the client's input.
+                let _ = std::thread::Builder::new().name("attach-diff".into()).spawn(move || {
+                    let Some(file) = status.files.iter().find(|f| f.path == path) else { return };
+                    let d = git::diff(&repo, file, || false).unwrap_or_default();
+                    let lines = d
+                        .lines
+                        .into_iter()
+                        .map(|l| {
+                            let k = match l.kind {
+                                git::LineKind::Header => 'h',
+                                git::LineKind::Meta => 'm',
+                                git::LineKind::Hunk => '@',
+                                git::LineKind::Add => '+',
+                                git::LineKind::Del => '-',
+                                git::LineKind::Context => ' ',
+                            };
+                            (k, l.text)
+                        })
+                        .collect();
+                    send(&Msg::Diff(FileDiff { tab, path, lines, truncated: d.truncated }));
+                });
             }
             Ok(Msg::Input(tab, bytes)) => {
                 if let Some((t, v, _)) = &attached
@@ -360,6 +453,8 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
 pub enum Event {
     Sessions(Vec<Info>),
     Limits(Limits),
+    Changes(Changes),
+    Diff(FileDiff),
     /// The attached session's terminal: its host size and the queue its snapshot and output arrive on.
     Attached(u64, u16, u16, async_channel::Receiver<Feed>),
     Ended(u64),
@@ -482,6 +577,8 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
         let ev = match m {
             Msg::Sessions(list) => Event::Sessions(list),
             Msg::Limits(l) => Event::Limits(l),
+            Msg::Changes(c) => Event::Changes(c),
+            Msg::Diff(d) => Event::Diff(d),
             Msg::Snapshot(tab, cols, rows, bytes) => {
                 let (s, r) = async_channel::unbounded();
                 let _ = s.send_blocking(Feed::Out(bytes));
@@ -527,6 +624,14 @@ mod tests {
             Msg::Input(7, b"ls\r".to_vec()),
             Msg::Resize(7, 120, 40),
             Msg::New("/srv/api".into()),
+            Msg::DiffOf(7, "src/a b.rs".into()),
+            Msg::Changes(Changes {
+                tab: 7,
+                branch: "main".into(),
+                files: vec![ChangedFile { path: "a.rs".into(), kind: 'M', lines: Some((3, 1)) }],
+                more: 0,
+            }),
+            Msg::Diff(FileDiff { tab: 7, path: "a.rs".into(), lines: vec![('+', "x".into())], truncated: false }),
             Msg::Sessions(vec![Info { id: 3, title: "api".into(), state: AgentState::Working, ..Default::default() }]),
             Msg::Limits((Some(hook::Limit { used_pct: 32., resets_at: 1_800_000_000 }), None)),
             Msg::Snapshot(7, 80, 24, b"\x1b[0mhi".to_vec()),
@@ -569,6 +674,8 @@ mod tests {
                 match req {
                     HostReq::List(tx) => drop(tx.send(vec![Info { id: 1, title: "t".into(), ..Default::default() }])),
                     HostReq::Limits(tx) => drop(tx.send((None, Some(hook::Limit { used_pct: 39., resets_at: 1 })))),
+                    HostReq::Changes(_, tx) => drop(tx.send(None)),
+                    HostReq::New(_, tx) => drop(tx.send(None)),
                     HostReq::Viewer(id, tx) => drop(tx.send((id == 1).then(|| viewer.clone()))),
                     HostReq::Resize(id, c, r) => drop(resized_tx.send((id, c, r))),
                 }

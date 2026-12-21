@@ -33,7 +33,7 @@ impl Render for Workspace {
         let chrome = Chrome::of(window);
 
         let main = match (&self.overlay, self.tabs.get(self.active)) {
-            (None, _) if let Some(r) = self.remote.as_ref().filter(|r| r.shown) => self.remote_main(r),
+            (None, _) if let Some(r) = self.remote.as_ref().filter(|r| r.shown) => self.remote_main(r, cx),
             (Some(Overlay::Diff(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::File(v)), _) => v.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             (Some(Overlay::Terminal(v, _)), _) => {
@@ -1093,7 +1093,10 @@ impl Workspace {
         };
         let body = match shown {
             Panel::Sessions => self.sessions_list(cx).into_any_element(),
-            Panel::Changes => self.git_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+            Panel::Changes => match self.remote.as_ref().filter(|r| r.shown && self.overlay.is_none()) {
+                Some(r) => self.remote_changes(r, cx),
+                None => self.git_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+            },
             Panel::Files => self.files_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             Panel::Search => {
                 self.search_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element()
