@@ -45,7 +45,10 @@ All notable changes to Dirigent are recorded here. The format follows
   to it. Over `ssh` only (your keys and agent, no password prompt, no new port); the host runs the
   installed `dirigent-hook attach` (a Windows host: ssh into its WSL). Sessions keep running on the host when you
   disconnect. The terminal fits the smaller screen, so both show all of it (Settings, Terminal: "Remote: fit both
-  screens"; off, the side typed or clicked in last gets its size). The terminal header shows the agent's state.
+  screens"; off, the side typed or clicked in last gets its size). The terminal header shows the agent's state, the
+  status bar that machine's Claude limits, and the screen is drawn again from the host while it changes, so it
+  can't stay garbled.
+  A `+` on a project there (or on the host's row) starts a new session on that machine and shows it.
 
 ## [0.7.0] - 2026-12-19
 

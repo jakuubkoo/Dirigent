@@ -150,6 +150,9 @@ type Shared = Arc<FairMutex<Term<Listener>>>;
 pub enum Feed {
     Out(Vec<u8>),
     Resize(Size),
+    /// The screen as the session has it now (`snapshot::redraw`), drawn over whatever the viewer shows: after a
+    /// resize, and now and then (`Viewer::redraw`), so a viewer that drifted comes back.
+    Redraw(Vec<u8>),
 }
 
 /// Viewers' queues. Locked around parsing a chunk and around a resize, so a snapshot taken under it is exact.
@@ -185,6 +188,14 @@ impl Viewer {
     pub fn write(&self, bytes: &[u8]) {
         let mut w = self.writer.lock().unwrap();
         let _ = w.write_all(bytes).and_then(|_| w.flush());
+    }
+
+    /// Sends viewers the screen as it is now, between the output before and after it (`Feed::Redraw`).
+    /// ponytail: every viewer of the session gets it, not only the one that asked.
+    pub fn redraw(&self) {
+        let mut taps = self.taps.lock().unwrap();
+        let screen = snapshot::redraw(&self.term.lock());
+        tap(&mut taps, Feed::Redraw(screen));
     }
 }
 
@@ -417,6 +428,13 @@ impl Session {
                         drop(cur);
                         term2.lock().resize(s);
                     }
+                    Feed::Redraw(screen) => {
+                        flags2.output.fetch_add(1, Ordering::Relaxed);
+                        // A fresh parser: whatever it held (a sequence cut at a chunk's end, a synchronized update)
+                        // belongs to the screen this one replaces.
+                        parser = Processor::new();
+                        parser.advance(&mut *term2.lock(), &screen);
+                    }
                 }
                 let wake = flags2.visible.load(Ordering::Acquire) || !flags2.unread.swap(true, Ordering::AcqRel);
                 if wake && let Err(TrySendError::Closed(())) = tx.try_send(()) {
@@ -644,8 +662,15 @@ impl Session {
         let was = self.view.lock().unwrap().take().map(|v| v.lock().grid().display_offset());
         // Viewers get the size change between the output before and after it, like the grid.
         let mut taps = self.taps.lock().unwrap();
-        self.term.lock().resize(new);
-        tap(&mut taps, Feed::Resize(new));
+        let mut term = self.term.lock();
+        term.resize(new);
+        if !taps.is_empty() {
+            // The program redraws for the new size relative to the grid it reflowed: the viewer gets that grid too.
+            let screen = snapshot::redraw(&term);
+            drop(term);
+            tap(&mut taps, Feed::Resize(new));
+            tap(&mut taps, Feed::Redraw(screen));
+        }
         drop(taps);
         if let Some(offset) = was
             && self.open_history()

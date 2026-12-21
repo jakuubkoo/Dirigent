@@ -8,7 +8,7 @@
 //! they happen; the client's own terminal parses the same bytes and stays identical. Typing goes the other way.
 
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use session::{Feed, Viewer};
 
 /// Bumped when the frames change: each side refuses another.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAX_FRAME: usize = 64 << 20;
 
 /// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
@@ -32,9 +32,12 @@ pub struct Info {
     pub id: u64,
     pub title: String,
     pub cwd: String,
-    /// Its project group's name ("Other" outside projects) and color (0xRRGGBB).
+    /// Its project group's name ("Other" outside projects), directory (new sessions there; None: "Other") and
+    /// color (0xRRGGBB).
     #[serde(default)]
     pub group: String,
+    #[serde(default)]
+    pub root: Option<String>,
     #[serde(default)]
     pub color: Option<u32>,
     /// The second line: the branch (`branch`), else the short path.
@@ -58,6 +61,9 @@ pub struct Info {
     pub changes: Option<(Option<u64>, u64, u64)>,
 }
 
+/// Claude's 5-hour and weekly usage limits as the host's status bar has them.
+pub type Limits = (Option<hook::Limit>, Option<hook::Limit>);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentState {
     #[default]
@@ -76,11 +82,17 @@ pub enum Msg {
     Attach(u64),
     Input(u64, Vec<u8>),
     Resize(u64, u16, u16),
+    /// A new session in this directory on the host ("": where its last one opened); the client gets it attached.
+    New(String),
     // Host → client.
     Sessions(Vec<Info>),
+    /// Claude's usage limits there (5 hours, week), for the status bar.
+    Limits(Limits),
     Snapshot(u64, u16, u16, Vec<u8>),
     Out(u64, Vec<u8>),
     Size(u64, u16, u16),
+    /// The screen drawn again over what the client shows (`Feed::Redraw`).
+    Redraw(u64, Vec<u8>),
     /// The session ended, or the client fell too far behind its output (attach again for a new snapshot).
     Ended(u64),
     Error(String),
@@ -111,9 +123,17 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
             b.extend(c.to_le_bytes());
             b.extend(r.to_le_bytes());
         }
+        Msg::New(dir) => {
+            b.push(5);
+            b.extend(dir.as_bytes());
+        }
         Msg::Sessions(list) => {
             b.push(10);
             b.extend(serde_json::to_vec(list).map_err(io::Error::other)?);
+        }
+        Msg::Limits(l) => {
+            b.push(16);
+            b.extend(serde_json::to_vec(l).map_err(io::Error::other)?);
         }
         Msg::Snapshot(t, c, r, bytes) => {
             tab(&mut b, 11, *t);
@@ -131,6 +151,10 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
             b.extend(r.to_le_bytes());
         }
         Msg::Ended(t) => tab(&mut b, 14, *t),
+        Msg::Redraw(t, bytes) => {
+            tab(&mut b, 17, *t);
+            b.extend(bytes);
+        }
         Msg::Error(e) => {
             b.push(15);
             b.extend(e.as_bytes());
@@ -162,12 +186,15 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         2 => Msg::Attach(u64_at(0)?),
         3 => Msg::Input(u64_at(0)?, rest(8)?),
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
+        5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
         10 => Msg::Sessions(serde_json::from_slice(p).map_err(|_| bad("session list"))?),
         11 => Msg::Snapshot(u64_at(0)?, u16_at(8)?, u16_at(10)?, rest(12)?),
         12 => Msg::Out(u64_at(0)?, rest(8)?),
         13 => Msg::Size(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         14 => Msg::Ended(u64_at(0)?),
         15 => Msg::Error(String::from_utf8_lossy(p).into_owned()),
+        17 => Msg::Redraw(u64_at(0)?, rest(8)?),
+        16 => Msg::Limits(serde_json::from_slice(p).map_err(|_| bad("limits"))?),
         _ => return Err(bad("frame kind")),
     })
 }
@@ -175,6 +202,9 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
 /// What a client's connection thread needs from the UI thread (which owns the sessions).
 pub enum HostReq {
     List(std::sync::mpsc::Sender<Vec<Info>>),
+    Limits(std::sync::mpsc::Sender<Limits>),
+    /// A new session in a directory: its id, None when the directory isn't there.
+    New(String, std::sync::mpsc::Sender<Option<u64>>),
     Viewer(u64, std::sync::mpsc::Sender<Option<Viewer>>),
     /// The client's columns and rows for a session (0, 0: it detached).
     Resize(u64, u16, u16),
@@ -214,12 +244,23 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
     }
     // Bumped when the client detaches (attaches elsewhere or leaves): that attachment's forwarder stops.
     let generation = Arc::new(AtomicU64::new(0));
+    // The attached session, and whether it put out anything since its last redraw.
+    let current: Arc<Mutex<Option<Viewer>>> = Arc::default();
+    let dirty = Arc::new(AtomicBool::new(false));
     {
         // ponytail: the list is polled every second; push from the UI if that ever shows.
         let (ui, send, generation) = (ui.clone(), send.clone(), generation.clone());
+        let (current, dirty) = (current.clone(), dirty.clone());
         let _ = std::thread::Builder::new().name("attach-list".into()).spawn(move || {
-            let mut last = None;
+            let (mut last, mut last_limits) = (None, None);
             while generation.load(Ordering::Relaxed) != u64::MAX {
+                let Some(limits) = ask(&ui, HostReq::Limits) else { return };
+                if last_limits != Some(limits) {
+                    if !send(&Msg::Limits(limits)) {
+                        return;
+                    }
+                    last_limits = Some(limits);
+                }
                 let Some(list) = ask(&ui, HostReq::List) else { return };
                 if last.as_ref() != Some(&list) {
                     if !send(&Msg::Sessions(list.clone())) {
@@ -227,19 +268,38 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     }
                     last = Some(list);
                 }
+                // Once a second while it changes: the screen again, so a client that drifted from it (whatever
+                // made it) shows it right. ponytail: a whole screen a second; diff it if that ever shows.
+                if dirty.swap(false, Ordering::Relaxed)
+                    && let Some(v) = current.lock().unwrap().as_ref()
+                {
+                    v.redraw();
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
     }
     let mut attached: Option<(u64, Viewer, async_channel::Receiver<Feed>)> = None;
     let detach = |a: &mut Option<(u64, Viewer, async_channel::Receiver<Feed>)>| {
+        *current.lock().unwrap() = None;
         if let Some((tab, _, feed)) = a.take() {
             feed.close();
             let _ = ui.send_blocking(HostReq::Resize(tab, 0, 0)); // gone: the host's own size again
         }
     };
     loop {
-        match read(&mut r) {
+        // A new session is attached right away.
+        let m = match read(&mut r) {
+            Ok(Msg::New(dir)) => match ask(ui, |tx| HostReq::New(dir.clone(), tx)).flatten() {
+                Some(id) => Ok(Msg::Attach(id)),
+                None => {
+                    send(&Msg::Error(format!("no such directory on the host: {dir}")));
+                    continue;
+                }
+            },
+            m => m,
+        };
+        match m {
             Ok(Msg::Attach(tab)) => {
                 // Bumped first: the old forwarder must not report its closed queue as an ended session.
                 let my = generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -253,12 +313,17 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
                     feed.close();
                     break;
                 }
-                let (f, send, generation) = (feed.clone(), send.clone(), generation.clone());
+                *current.lock().unwrap() = Some(viewer.clone());
+                let (f, send, generation, dirty) = (feed.clone(), send.clone(), generation.clone(), dirty.clone());
                 let _ = std::thread::Builder::new().name("attach-out".into()).spawn(move || {
                     while let Ok(x) = f.recv_blocking() {
                         let ok = match x {
-                            Feed::Out(b) => send(&Msg::Out(tab, b)),
+                            Feed::Out(b) => {
+                                dirty.store(true, Ordering::Relaxed);
+                                send(&Msg::Out(tab, b))
+                            }
                             Feed::Resize(s) => send(&Msg::Size(tab, s.cols, s.rows)),
+                            Feed::Redraw(b) => send(&Msg::Redraw(tab, b)),
                         };
                         if !ok {
                             return;
@@ -294,6 +359,7 @@ fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_
 /// What the client's connection brings to the UI.
 pub enum Event {
     Sessions(Vec<Info>),
+    Limits(Limits),
     /// The attached session's terminal: its host size and the queue its snapshot and output arrive on.
     Attached(u64, u16, u16, async_channel::Receiver<Feed>),
     Ended(u64),
@@ -415,6 +481,7 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
         };
         let ev = match m {
             Msg::Sessions(list) => Event::Sessions(list),
+            Msg::Limits(l) => Event::Limits(l),
             Msg::Snapshot(tab, cols, rows, bytes) => {
                 let (s, r) = async_channel::unbounded();
                 let _ = s.send_blocking(Feed::Out(bytes));
@@ -423,6 +490,10 @@ fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
             }
             Msg::Out(tab, bytes) => {
                 to_feed(&feed, tab, Feed::Out(bytes));
+                continue;
+            }
+            Msg::Redraw(tab, bytes) => {
+                to_feed(&feed, tab, Feed::Redraw(bytes));
                 continue;
             }
             Msg::Size(tab, cols, rows) => {
@@ -455,11 +526,14 @@ mod tests {
             Msg::Attach(7),
             Msg::Input(7, b"ls\r".to_vec()),
             Msg::Resize(7, 120, 40),
+            Msg::New("/srv/api".into()),
             Msg::Sessions(vec![Info { id: 3, title: "api".into(), state: AgentState::Working, ..Default::default() }]),
+            Msg::Limits((Some(hook::Limit { used_pct: 32., resets_at: 1_800_000_000 }), None)),
             Msg::Snapshot(7, 80, 24, b"\x1b[0mhi".to_vec()),
             Msg::Out(7, Vec::new()),
             Msg::Size(7, 100, 30),
             Msg::Ended(7),
+            Msg::Redraw(7, b"\x1b[1;1Hx".to_vec()),
             Msg::Error("nope".into()),
         ];
         let mut buf = Vec::new();
@@ -494,6 +568,7 @@ mod tests {
             while let Ok(req) = reqs.recv_blocking() {
                 match req {
                     HostReq::List(tx) => drop(tx.send(vec![Info { id: 1, title: "t".into(), ..Default::default() }])),
+                    HostReq::Limits(tx) => drop(tx.send((None, Some(hook::Limit { used_pct: 39., resets_at: 1 })))),
                     HostReq::Viewer(id, tx) => drop(tx.send((id == 1).then(|| viewer.clone()))),
                     HostReq::Resize(id, c, r) => drop(resized_tx.send((id, c, r))),
                 }
@@ -505,6 +580,7 @@ mod tests {
         let (mut r, mut w) = (a.try_clone().unwrap(), a);
         write(&mut w, &Msg::Hello(VERSION)).unwrap();
         assert_eq!(read(&mut r).unwrap(), Msg::Hello(VERSION));
+        assert!(matches!(read(&mut r).unwrap(), Msg::Limits((None, Some(l))) if l.used_pct == 39.));
         assert!(matches!(read(&mut r).unwrap(), Msg::Sessions(l) if l.len() == 1));
         write(&mut w, &Msg::Attach(9)).unwrap();
         assert_eq!(read(&mut r).unwrap(), Msg::Ended(9), "no such session");
@@ -518,6 +594,7 @@ mod tests {
         loop {
             match read(&mut r).unwrap() {
                 Msg::Out(1, b) => out.extend(b),
+                Msg::Redraw(1, _) | Msg::Limits(_) => {}
                 Msg::Ended(1) => break,
                 m => panic!("{m:?}"),
             }

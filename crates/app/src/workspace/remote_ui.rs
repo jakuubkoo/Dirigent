@@ -14,6 +14,8 @@ pub(super) struct Remote {
     /// None once the connection ended (`status` says why).
     pub client: Option<Arc<Client>>,
     pub sessions: Vec<Info>,
+    /// The host's Claude usage limits (5 hours, week): the status bar shows them when there are none here.
+    pub limits: crate::remote::Limits,
     /// The attached session and its terminal.
     pub view: Option<(u64, Entity<TerminalView>)>,
     /// Asked for, snapshot not here yet.
@@ -26,6 +28,9 @@ pub(super) struct Remote {
     pub list: bool,
     _task: Task<()>,
 }
+
+/// `Remote::want` while a new session is starting on the host: whichever arrives is it.
+const NEW: u64 = u64::MAX;
 
 impl Remote {
     /// The session shown or being attached.
@@ -73,6 +78,7 @@ impl Workspace {
             dest,
             client,
             sessions: Vec::new(),
+            limits: (None, None),
             view: None,
             want: None,
             status,
@@ -101,6 +107,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A new session on the host in `dir` ("": where its last one opened), attached as soon as it's there.
+    pub(super) fn remote_new(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.remote.as_ref().and_then(|r| r.client.clone()) else { return };
+        if let Some(r) = &mut self.remote {
+            r.want = Some(NEW);
+        }
+        c.send(&Msg::New(dir));
+        self.show_remote(true, window, cx);
+    }
+
     pub(super) fn remote_attach(&mut self, tab: u64, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
         if r.view.as_ref().is_some_and(|(t, _)| *t == tab) {
@@ -116,6 +132,10 @@ impl Workspace {
     fn remote_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
         match ev {
+            Event::Limits(l) => {
+                r.limits = l;
+                cx.notify();
+            }
             Event::Sessions(list) => {
                 r.status = None;
                 if r.view.as_ref().is_some_and(|(t, _)| !list.iter().any(|i| i.id == *t)) {
@@ -128,7 +148,7 @@ impl Workspace {
                 }
             }
             Event::Attached(tab, cols, rows, feed) => {
-                if r.want != Some(tab) {
+                if r.want != Some(tab) && r.want != Some(NEW) {
                     return; // asked for another one since
                 }
                 r.want = None;
@@ -247,6 +267,13 @@ impl Workspace {
                             }
                         },
                     )))
+                })
+                .when(on, |d| {
+                    d.child(
+                        action("remote-new", icon::PLUS, "New session there (where its last one opened)").on_click(
+                            cx.listener(|w, _: &ClickEvent, window, cx| w.remote_new(String::new(), window, cx)),
+                        ),
+                    )
                 })
                 .child(
                     action("remote-disconnect", icon::CLOSE, "Disconnect (the sessions keep running there)")

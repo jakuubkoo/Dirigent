@@ -212,7 +212,7 @@ const STYLE: Flags = Flags::BOLD
 
 /// One row as text with SGR escapes; a row that wraps into the next has no line break, so a replay at another width
 /// wraps it anew. Hyperlinks and underline colors are dropped.
-fn encode_row(row: &Row<Cell>, out: &mut Vec<u8>) {
+pub(crate) fn encode_row(row: &Row<Cell>, out: &mut Vec<u8>) {
     let cols = row.len();
     let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
     let end = if wrapped {

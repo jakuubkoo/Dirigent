@@ -679,6 +679,7 @@ impl Workspace {
                     title: self.tab_title(i),
                     cwd: tab.cwd.display().to_string(),
                     group: group.clone(),
+                    root: key.as_ref().map(|r| r.display().to_string()),
                     color: color.map(theme::pack),
                     branch: branch.is_some(),
                     second: branch.unwrap_or_else(|| short_path(&tab.cwd)),
@@ -705,8 +706,13 @@ impl Workspace {
             let n = r.sessions[i..].iter().take_while(|s| &s.group == group).count();
             let members = &r.sessions[i..i + n];
             let needs = members.iter().filter(|s| s.state == crate::remote::AgentState::NeedsYou).count();
+            let root = members[0].root.clone();
+            let gname = SharedString::from(format!("remote-group-{i}"));
             items.push(
                 div()
+                    .id(("remote-group", i))
+                    .relative()
+                    .group(gname.clone())
                     .flex()
                     .items_center()
                     .gap(z(space::SM))
@@ -739,6 +745,37 @@ impl Workspace {
                                 .child(format!("{needs} need{} you", if needs == 1 { "s" } else { "" })),
                         )
                     })
+                    // A new session there on the host, shown here as it starts.
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right(z(space::XS))
+                            .pl(z(space::XS))
+                            .flex()
+                            .items_center()
+                            .bg(t.bg.hover)
+                            .opacity(0.)
+                            .group_hover(gname, |s| s.opacity(1.))
+                            .child(
+                                div()
+                                    .id(("remote-plus", i))
+                                    .size(z(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(z(radius::SM))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg.selected))
+                                    .child(ui::icon(icon::PLUS, 13., t.text.muted))
+                                    .tooltip(tip(format!("New session in {group} on {}", r.dest)))
+                                    .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        w.remote_new(root.clone().unwrap_or_default(), window, cx);
+                                    })),
+                            ),
+                    )
                     .into_any_element(),
             );
             for s in members {
@@ -1707,6 +1744,11 @@ impl Workspace {
             let b = h.board.lock().unwrap();
             (b.five_hour, b.seven_day)
         });
+        // Nothing here (no Claude ran on this machine): the connected host's.
+        let (five, seven) = match &self.remote {
+            Some(r) if five.is_none() && seven.is_none() => r.limits,
+            _ => (five, seven),
+        };
         let left = self.settings.limits_remaining;
         let limit = |label: &'static str, l: Option<hook::Limit>| {
             l.map(|l| {

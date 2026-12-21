@@ -917,7 +917,7 @@ impl Workspace {
                 Ok((reqs, file)) => {
                     this._attach_task = Some(cx.spawn(async move |this, cx| {
                         while let Ok(req) = reqs.recv().await {
-                            if this.update(cx, |w, cx| w.attach_request(req, cx)).is_err() {
+                            if this.update_in(cx, |w, window, cx| w.attach_request(req, window, cx)).is_err() {
                                 return;
                             }
                         }
@@ -2714,10 +2714,25 @@ impl Workspace {
     }
 
     /// A request from another machine's Dirigent attached to this one (`crate::remote`).
-    fn attach_request(&mut self, req: crate::remote::HostReq, cx: &mut Context<Self>) {
+    fn attach_request(&mut self, req: crate::remote::HostReq, window: &mut Window, cx: &mut Context<Self>) {
         use crate::remote::HostReq;
         let view = |w: &Self, id: u64| w.tabs.iter().find(|t| t.id as u64 == id).and_then(|t| t.view.clone());
         match req {
+            // A new session in a group's directory ("": where the last one opened), as its `+` does here.
+            HostReq::New(dir, tx) => {
+                let dir = if dir.is_empty() { self.last_dir.clone() } else { PathBuf::from(dir) };
+                let id = dir.is_dir().then(|| {
+                    let i = self.new_session(dir, None, window, cx);
+                    self.tabs[i].id as u64
+                });
+                let _ = tx.send(id);
+            }
+            HostReq::Limits(tx) => {
+                let _ = tx.send(self.agents.as_ref().map_or((None, None), |h| {
+                    let b = h.board.lock().unwrap();
+                    (b.five_hour, b.seven_day)
+                }));
+            }
             HostReq::List(tx) => {
                 let _ = tx.send(self.remote_rows(cx));
             }
