@@ -3,21 +3,36 @@
 //! app's attach endpoint; SSH does the auth and the encryption, no port is opened.
 //!
 //! Frames both ways: `u32 LE len | u8 kind | payload`, `len` counting from the kind. Both sides open with `Hello`
-//! (the version). The host sends its session list whenever it changes. The client attaches to one session at a time:
-//! the host answers with a snapshot of its terminal (`session::snapshot`), then its output bytes and size changes as
-//! they happen; the client's own terminal parses the same bytes and stays identical. Typing goes the other way.
+//! (the version and the kinds that side reads: `Caps`). The host sends its session list whenever it changes. The
+//! client attaches to one session at a time: the host answers with a snapshot of its terminal (`session::snapshot`),
+//! then its output bytes and size changes as they happen; the client's own terminal parses the same bytes and stays
+//! identical. Typing goes the other way.
+//!
+//! The two Dirigents may be of different ages. To change the frames without breaking the other side:
+//! - Something new is a new kind, added to `READS`. It is never sent to a side that doesn't read it; the client tells
+//!   the user which machine to update (`Event::HostLacks`).
+//! - A known kind only gains JSON fields, with `#[serde(default)]` (unknown fields are ignored).
+//!   Tuples and binary payloads stay as they are, and so do enums inside JSON: a `V5` side can't read a new variant.
+//! - Anything else bumps `VERSION`, and both machines have to be updated together.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use session::{Feed, Viewer};
 
-/// Bumped when the frames change: each side refuses another.
+/// Bumped only for a change that can't be bridged (see above): each side refuses another.
 pub const VERSION: u32 = 5;
+/// The kinds read by the Dirigents whose `Hello` doesn't list them (the first ones with version 5). Never changes.
+const V5: &[u8] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 30, 31, 32, 33, 34,
+    35, 36, 37,
+];
+/// The kinds `read` knows here. A new one makes this its own list.
+const READS: &[u8] = V5;
 const MAX_FRAME: usize = 64 << 20;
 
 /// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
@@ -27,46 +42,64 @@ pub const ATTACH: &str = "sh -c 'for f in /mnt/*/Users/*/AppData/Local/Programs/
     [ -x \"$f\" ] && [ -f \"$f\" ] && exec \"$f\" attach; done; \
     echo \"dirigent: not installed on this machine\" >&2; exit 127'";
 
+/// What a side can do, in its `Hello` after the version (a `V5` side ignores it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Caps {
+    /// The frame kinds it reads.
+    reads: Vec<u8>,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self { reads: V5.to_vec() }
+    }
+}
+
+impl Caps {
+    fn here() -> Self {
+        Self { reads: READS.to_vec() }
+    }
+}
+
+/// A value this version can't read (a newer side's enum variant) is the default one, not an error.
+fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
 /// A session on the host as the client lists it: what its row in the host's Sessions panel shows, in that order.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Info {
     pub id: u64,
     pub title: String,
     pub cwd: String,
     /// Its project group's name ("Other" outside projects), directory (new sessions there; None: "Other") and
     /// color (0xRRGGBB).
-    #[serde(default)]
     pub group: String,
-    #[serde(default)]
     pub root: Option<String>,
-    #[serde(default)]
     pub color: Option<u32>,
     /// The second line: the branch (`branch`), else the short path.
-    #[serde(default)]
     pub second: String,
-    #[serde(default)]
     pub branch: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "or_default")]
     pub state: AgentState,
     /// Finished while nobody looked.
-    #[serde(default)]
     pub unseen: bool,
     /// "5m": since the agent's last activity.
-    #[serde(default)]
     pub ago: Option<String>,
     /// "<1m": how long it's been in `state` (the session header's "Working · <1m").
-    #[serde(default)]
     pub since: Option<String>,
     /// Changed files (when its agent ran), lines added, removed.
-    #[serde(default)]
     pub changes: Option<(Option<u64>, u64, u64)>,
     /// The bar above its terminal ("Resume Claude session?").
-    #[serde(default)]
+    #[serde(deserialize_with = "or_default")]
     pub banner: Option<crate::terminal_view::Banner>,
 }
 
 /// The attached session's repo as the host's Changes panel has it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Changes {
     pub tab: u64,
     pub branch: String,
@@ -75,7 +108,8 @@ pub struct Changes {
     pub more: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChangedFile {
     pub path: String,
     /// git's status letter: M, A, D, R, C, T, U, ? (untracked).
@@ -86,6 +120,7 @@ pub struct ChangedFile {
 /// One file's diff against HEAD on the host: each line's kind (`h` header, `m` meta, `@` hunk, `+`, `-`, ` `) and
 /// text.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FileDiff {
     pub tab: u64,
     pub path: String,
@@ -95,6 +130,7 @@ pub struct FileDiff {
 
 /// What a git action there did: `Commit` / `Push` answered with what git said.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GitDone {
     pub tab: u64,
     pub ok: bool,
@@ -103,6 +139,7 @@ pub struct GitDone {
 
 /// A branch of a session's repo there (`git::write::Branch` without upstream details).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BranchInfo {
     pub name: String,
     pub remote: bool,
@@ -118,6 +155,7 @@ pub struct BranchList {
 
 /// A content search over a session's project there; `id` pairs it with its `Found`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SearchReq {
     pub id: u64,
     pub text: String,
@@ -131,6 +169,7 @@ pub type FoundLine = (u32, String, usize, usize);
 
 /// Matching files: path, then its lines.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Found {
     pub id: u64,
     pub files: Vec<(String, Vec<FoundLine>)>,
@@ -158,6 +197,7 @@ fn search(root: &Path, q: SearchReq, cancel: &AtomicBool) -> Found {
 
 /// A directory under a session's directory on the host (`rel` from it, `/`-separated; "" is the directory).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DirList {
     pub tab: u64,
     pub rel: String,
@@ -168,6 +208,7 @@ pub struct DirList {
 
 /// A file's text on the host, or why there is none to show.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FileText {
     pub tab: u64,
     pub rel: String,
@@ -177,6 +218,7 @@ pub struct FileText {
 
 /// What the New session dialog needs to know about a project there (`Msg::Project`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectInfo {
     pub dir: String,
     /// Its current branch and all of them (none: not a git repo).
@@ -189,6 +231,7 @@ pub struct ProjectInfo {
 
 /// The New session dialog's choices for a session in project `dir` there.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NewReq {
     pub dir: String,
     pub name: Option<String>,
@@ -276,7 +319,9 @@ pub enum AgentState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
-    Hello(u32),
+    Hello(u32, Caps),
+    /// A kind this version doesn't know, from a newer side: skipped.
+    Unknown(u8),
     // Client → host.
     Attach(u64),
     Input(u64, Vec<u8>),
@@ -328,21 +373,26 @@ pub enum Msg {
     Error(String),
 }
 
+const KIND: usize = 4;
+
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("remote: bad {what}"))
 }
 
-pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
+/// A whole frame; its kind is the byte at `KIND`.
+fn encode(m: &Msg) -> io::Result<Vec<u8>> {
     let mut b = vec![0u8; 4];
     let tab = |b: &mut Vec<u8>, kind: u8, t: u64| {
         b.push(kind);
         b.extend(t.to_le_bytes());
     };
     match m {
-        Msg::Hello(v) => {
+        Msg::Hello(v, caps) => {
             b.push(1);
             b.extend(v.to_le_bytes());
+            b.extend(serde_json::to_vec(caps).map_err(io::Error::other)?);
         }
+        Msg::Unknown(kind) => b.push(*kind),
         Msg::Attach(t) => tab(&mut b, 2, *t),
         Msg::Input(t, bytes) => {
             tab(&mut b, 3, *t);
@@ -468,8 +518,23 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
     }
     let len = (b.len() - 4) as u32;
     b[..4].copy_from_slice(&len.to_le_bytes());
-    w.write_all(&b)?;
+    Ok(b)
+}
+
+pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
+    w.write_all(&encode(m)?)?;
     w.flush()
+}
+
+/// `write` to a side with `caps`; false when it doesn't read this kind (nothing is sent).
+fn write_to(w: &mut dyn Write, caps: &Caps, m: &Msg) -> io::Result<bool> {
+    let b = encode(m)?;
+    if !caps.reads.contains(&b[KIND]) {
+        return Ok(false);
+    }
+    w.write_all(&b)?;
+    w.flush()?;
+    Ok(true)
 }
 
 pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
@@ -488,7 +553,10 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         |i: usize| p.get(i..i + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| bad("frame"));
     let rest = |i: usize| p.get(i..).map(<[u8]>::to_vec).ok_or_else(|| bad("frame"));
     Ok(match kind {
-        1 => Msg::Hello(p.get(..4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| bad("hello"))?),
+        1 => {
+            let v = p.get(..4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| bad("hello"))?;
+            Msg::Hello(v, serde_json::from_slice(&p[4..]).unwrap_or_default())
+        }
         2 => Msg::Attach(u64_at(0)?),
         3 => Msg::Input(u64_at(0)?, rest(8)?),
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
@@ -526,7 +594,7 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         15 => Msg::Error(String::from_utf8_lossy(p).into_owned()),
         17 => Msg::Redraw(u64_at(0)?, rest(8)?),
         16 => Msg::Limits(serde_json::from_slice(p).map_err(|_| bad("limits"))?),
-        _ => return Err(bad("frame kind")),
+        kind => Msg::Unknown(kind),
     })
 }
 
@@ -567,23 +635,24 @@ fn ask<T>(ui: &async_channel::Sender<HostReq>, req: impl FnOnce(std::sync::mpsc:
 }
 
 /// One client, until it disconnects.
-fn host_client(mut r: hook::attach::Reader, w: hook::attach::Writer, ui: &async_channel::Sender<HostReq>) {
-    let w = Arc::new(Mutex::new(w));
-    let send = {
-        let w = w.clone();
-        move |m: &Msg| write(&mut *w.lock().unwrap(), m).is_ok()
-    };
-    if !send(&Msg::Hello(VERSION)) {
+fn host_client(mut r: hook::attach::Reader, mut w: hook::attach::Writer, ui: &async_channel::Sender<HostReq>) {
+    if write(&mut w, &Msg::Hello(VERSION, Caps::here())).is_err() {
         return;
     }
-    match read(&mut r) {
-        Ok(Msg::Hello(VERSION)) => {}
-        Ok(Msg::Hello(v)) => {
-            send(&Msg::Error(format!("this Dirigent speaks remote version {VERSION}, yours {v}: update both")));
+    let caps = match read(&mut r) {
+        Ok(Msg::Hello(VERSION, caps)) => caps,
+        Ok(Msg::Hello(v, _)) => {
+            let e = format!("this Dirigent speaks remote version {VERSION}, yours {v}: update both");
+            let _ = write(&mut w, &Msg::Error(e));
             return;
         }
         _ => return,
-    }
+    };
+    // False once the client is gone; what it doesn't read is left out.
+    let send = {
+        let (w, caps) = (Arc::new(Mutex::new(w)), Arc::new(caps));
+        move |m: &Msg| write_to(&mut *w.lock().unwrap(), &caps, m).is_ok()
+    };
     // Bumped when the client detaches (attaches elsewhere or leaves): that attachment's forwarder stops.
     let generation = Arc::new(AtomicU64::new(0));
     // The attached session, and whether it put out anything since its last redraw.
@@ -880,6 +949,8 @@ pub enum Event {
     /// The attached session's terminal: its host size and the queue its snapshot and output arrive on.
     Attached(u64, u16, u16, async_channel::Receiver<Feed>),
     Ended(u64),
+    /// Asked for something the host's Dirigent is too old for: nothing was sent.
+    HostLacks,
     /// The connection is over: why.
     Closed(String),
 }
@@ -911,7 +982,7 @@ pub fn probe(dest: &str) -> HostStatus {
     let (stdin, mut stdout, stderr) = (child.stdin.take(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let hello = matches!(read(&mut stdout), Ok(Msg::Hello(_)));
+        let hello = matches!(read(&mut stdout), Ok(Msg::Hello(..)));
         let mut said = String::new();
         if !hello {
             let _ = stderr.take(16 * 1024).read_to_string(&mut said);
@@ -944,6 +1015,9 @@ fn host_status(said: &str) -> HostStatus {
 pub struct Client {
     child: Mutex<std::process::Child>,
     w: Arc<Mutex<std::process::ChildStdin>>,
+    /// What the host can do, once its Hello is here.
+    host: Arc<OnceLock<Caps>>,
+    tx: async_channel::Sender<Event>,
 }
 
 impl Client {
@@ -963,7 +1037,7 @@ impl Client {
             .map_err(|e| format!("can't run ssh: {e}"))?;
         let (mut stdin, mut stdout, stderr) =
             (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        write(&mut stdin, &Msg::Hello(VERSION)).map_err(|e| format!("ssh: {e}"))?;
+        write(&mut stdin, &Msg::Hello(VERSION, Caps::here())).map_err(|e| format!("ssh: {e}"))?;
         let (tx, rx) = async_channel::unbounded();
         // ssh's own complaints (host key, auth, the remote command) are why it ended.
         let errors = Arc::new(Mutex::new(String::new()));
@@ -973,21 +1047,28 @@ impl Client {
             let _ = std::io::BufReader::new(stderr).take(16 * 1024).read_to_string(&mut text);
             *errors2.lock().unwrap() = text;
         });
+        let host = Arc::new(OnceLock::new());
+        let (host2, tx2) = (host.clone(), tx.clone());
         std::thread::Builder::new()
             .name("remote-client".into())
             .spawn(move || {
-                let why = client_loop(&mut stdout, &tx);
+                let why = client_loop(&mut stdout, &host2, &tx);
                 // stderr is complete once ssh exits; give it a moment.
                 std::thread::sleep(Duration::from_millis(200));
                 let said = errors.lock().unwrap().trim().to_string();
                 let _ = tx.send_blocking(Event::Closed(if said.is_empty() { why } else { said }));
             })
             .map_err(|e| e.to_string())?;
-        Ok((Self { child: Mutex::new(child), w: Arc::new(Mutex::new(stdin)) }, rx))
+        Ok((Self { child: Mutex::new(child), w: Arc::new(Mutex::new(stdin)), host, tx: tx2 }, rx))
     }
 
+    /// To the host, or `Event::HostLacks` when it can't do this. Until its Hello is here it gets what every host reads.
+    /// ponytail: a caller's "Running…" / "Loading…" isn't undone then; return whether it went once a kind needs that.
     pub fn send(&self, m: &Msg) {
-        let _ = write(&mut *self.w.lock().unwrap(), m);
+        let v5 = Caps::default();
+        if let Ok(false) = write_to(&mut *self.w.lock().unwrap(), self.host.get().unwrap_or(&v5), m) {
+            let _ = self.tx.try_send(Event::HostLacks);
+        }
     }
 
     /// Typing into `tab` (`Session::remote`'s input).
@@ -1028,10 +1109,10 @@ impl Write for Input {
 }
 
 /// Reads the host's frames until the connection ends; returns why it did.
-fn client_loop(r: &mut dyn Read, tx: &async_channel::Sender<Event>) -> String {
+fn client_loop(r: &mut dyn Read, host: &OnceLock<Caps>, tx: &async_channel::Sender<Event>) -> String {
     match read(r) {
-        Ok(Msg::Hello(VERSION)) => {}
-        Ok(Msg::Hello(v)) => {
+        Ok(Msg::Hello(VERSION, caps)) => drop(host.set(caps)),
+        Ok(Msg::Hello(v, _)) => {
             return format!("the host's Dirigent speaks remote version {v}, this one {VERSION}: update both");
         }
         Ok(Msg::Error(e)) => return e,
@@ -1128,7 +1209,8 @@ mod tests {
     #[test]
     fn frames_round_trip() {
         let all = [
-            Msg::Hello(VERSION),
+            Msg::Hello(VERSION, Caps { reads: vec![1, 2, 200] }),
+            Msg::Unknown(99),
             Msg::Attach(7),
             Msg::Input(7, b"ls\r".to_vec()),
             Msg::Resize(7, 120, 40),
@@ -1205,7 +1287,109 @@ mod tests {
             assert_eq!(&read(&mut r).unwrap(), m);
         }
         assert!(read(&mut &[0u8, 0, 0, 0][..]).is_err(), "an empty frame");
-        assert!(read(&mut &[1u8, 0, 0, 0, 99][..]).is_err(), "an unknown kind");
+    }
+
+    #[test]
+    fn hello_lists_every_kind_read_here() {
+        for kind in 0..=255u8 {
+            let known = !matches!(read(&mut &[1u8, 0, 0, 0, kind][..]), Ok(Msg::Unknown(_)));
+            assert_eq!(known, READS.contains(&kind), "{kind}");
+        }
+        assert!(V5.iter().all(|k| READS.contains(k)), "no kind is ever dropped");
+    }
+
+    /// The bytes of the Dirigents that sent only the version.
+    const V5_HELLO: [u8; 9] = [5, 0, 0, 0, 1, 5, 0, 0, 0];
+
+    /// What the client makes of a host sending these bytes: its events, why it ended, what the host can do.
+    fn client_of(bytes: &[u8]) -> (Vec<Event>, String, Option<Caps>) {
+        let (tx, rx) = async_channel::unbounded();
+        let host = OnceLock::new();
+        let why = client_loop(&mut &bytes[..], &host, &tx);
+        drop(tx);
+        (std::iter::from_fn(|| rx.recv_blocking().ok()).collect(), why, host.into_inner())
+    }
+
+    #[test]
+    fn an_older_host() {
+        let mut b = V5_HELLO.to_vec();
+        write(&mut b, &Msg::Ended(3)).unwrap();
+        let (evs, why, caps) = client_of(&b);
+        assert!(matches!(evs[..], [Event::Ended(3)]), "{why}");
+        // What it doesn't read stays here, the rest goes out.
+        let caps = caps.unwrap();
+        assert_eq!(caps.reads, V5);
+        let mut out = Vec::new();
+        assert!(!write_to(&mut out, &caps, &Msg::Unknown(200)).unwrap());
+        assert!(out.is_empty());
+        assert!(write_to(&mut out, &caps, &Msg::Attach(3)).unwrap());
+        assert_eq!(read(&mut &out[..]).unwrap(), Msg::Attach(3));
+        // It takes our Hello for its own version: the version is still its first bytes.
+        let hello = encode(&Msg::Hello(VERSION, Caps::here())).unwrap();
+        assert_eq!(hello[4..9], V5_HELLO[4..]);
+    }
+
+    #[test]
+    fn a_newer_host() {
+        let hello = [&[1, 5, 0, 0, 0][..], br#"{"reads":[1,2,200],"later":{"x":1}}"#].concat();
+        let list = [&[10][..], br#"[{"id":3,"state":"Dreaming","banner":{"New":[1]},"later":true}]"#].concat();
+        let mut b = Vec::new();
+        for f in [&hello[..], &[200, 1, 2, 3], &list] {
+            b.extend((f.len() as u32).to_le_bytes());
+            b.extend(f);
+        }
+        let (evs, why, caps) = client_of(&b);
+        assert_eq!(caps.unwrap().reads, [1, 2, 200]);
+        let [Event::Sessions(l)] = &evs[..] else { panic!("{why}") };
+        assert_eq!(l[..], [Info { id: 3, ..Default::default() }]);
+    }
+
+    #[test]
+    fn a_host_that_cant_be_bridged() {
+        let (evs, why, _) = client_of(&encode(&Msg::Hello(VERSION + 1, Caps::here())).unwrap());
+        assert!(evs.is_empty() && why.contains("update both"), "{why}");
+    }
+
+    /// The host's side of clients of other ages: a request it doesn't know is skipped, what the client doesn't
+    /// read isn't sent.
+    #[test]
+    fn older_and_newer_clients() {
+        use std::net::{TcpListener, TcpStream};
+        let connect = |hello: &[u8]| {
+            let (ui, reqs) = async_channel::unbounded();
+            std::thread::spawn(move || {
+                while let Ok(req) = reqs.recv_blocking() {
+                    match req {
+                        HostReq::List(tx) => drop(tx.send(vec![])),
+                        HostReq::Limits(tx) => drop(tx.send((None, None))),
+                        HostReq::Viewer(_, tx) => drop(tx.send(None)),
+                        _ => {}
+                    }
+                }
+            });
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let b = l.accept().unwrap().0;
+            a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let r = b.try_clone().unwrap();
+            std::thread::spawn(move || host_client(Box::new(r), Box::new(b), &ui));
+            a.write_all(hello).unwrap();
+            assert_eq!(read(&mut a).unwrap(), Msg::Hello(VERSION, Caps::here()));
+            a
+        };
+        let mut old = connect(&V5_HELLO);
+        assert!(matches!(read(&mut old).unwrap(), Msg::Limits(_)));
+        assert!(matches!(read(&mut old).unwrap(), Msg::Sessions(_)));
+
+        let caps = Caps { reads: vec![1, 10, 14, 200] }; // no Limits
+        let mut new = connect(&encode(&Msg::Hello(VERSION, caps)).unwrap());
+        assert!(matches!(read(&mut new).unwrap(), Msg::Sessions(_)));
+        write(&mut new, &Msg::Unknown(200)).unwrap();
+        write(&mut new, &Msg::Attach(9)).unwrap();
+        assert_eq!(read(&mut new).unwrap(), Msg::Ended(9), "still connected");
+
+        let mut other = connect(&encode(&Msg::Hello(VERSION + 1, Caps::here())).unwrap());
+        assert!(matches!(read(&mut other).unwrap(), Msg::Error(e) if e.contains("update both")));
     }
 
     /// The host's side of one client, against a fake UI with one real session: list, attach, snapshot, output,
@@ -1247,8 +1431,8 @@ mod tests {
         let (hr, hw) = (b.try_clone().unwrap(), b);
         std::thread::spawn(move || host_client(Box::new(hr), Box::new(hw), &ui));
         let (mut r, mut w) = (a.try_clone().unwrap(), a);
-        write(&mut w, &Msg::Hello(VERSION)).unwrap();
-        assert_eq!(read(&mut r).unwrap(), Msg::Hello(VERSION));
+        write(&mut w, &Msg::Hello(VERSION, Caps::here())).unwrap();
+        assert_eq!(read(&mut r).unwrap(), Msg::Hello(VERSION, Caps::here()));
         assert!(matches!(read(&mut r).unwrap(), Msg::Limits((None, Some(l))) if l.used_pct == 39.));
         assert!(matches!(read(&mut r).unwrap(), Msg::Sessions(l) if l.len() == 1));
         // The New session dialog: a made session answers its id, a missing directory why not.

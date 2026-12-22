@@ -63,6 +63,8 @@ All notable changes to Dirigent are recorded here. The format follows
   a result opens at its line.
   A dropped connection (a laptop asleep, Wi-Fi gone) reconnects on its own and shows the same session again, and
   Dirigent connects again at start when it was connected on quit.
+  The two machines may run different versions: each says what it can do when connecting, and what the host is too old
+  for says to update it there. "Update both" is left for changes that can't work across versions.
 
 ## [0.7.0] - 2026-12-19
 

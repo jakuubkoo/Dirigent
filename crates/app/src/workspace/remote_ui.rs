@@ -901,6 +901,10 @@ impl Workspace {
                     }
                 }
             }
+            Event::HostLacks => {
+                let text = format!("The Dirigent on {} is too old for this: update it there", r.dest);
+                self.flash(text, cx);
+            }
             Event::Closed(why) => {
                 r.client = None;
                 r.want = None;
