@@ -45,6 +45,7 @@ pub fn is_final(why: &str) -> bool {
 
 /// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
 /// `sh -c`: the login shell may be zsh, where an unmatched glob is an error.
+/// Pairing writes it into the host's `authorized_keys`: machines paired before a change here keep the old one.
 pub const ATTACH: &str = "sh -c 'for f in /mnt/*/Users/*/AppData/Local/Programs/Dirigent/dirigent-hook.exe \
     \"$(command -v dirigent)\" \"$HOME/.local/bin/dirigent\" /usr/bin/dirigent; do \
     [ -x \"$f\" ] && [ -f \"$f\" ] && exec \"$f\" attach; done; \
@@ -631,15 +632,22 @@ pub enum HostReq {
 /// Whether other machines may attach (Settings → Remote).
 pub struct Gate {
     open: AtomicBool,
+    /// Bumped to end every connection there is; each belongs to the round it began in.
+    round: AtomicU64,
 }
 
 impl Gate {
     pub fn new(open: bool) -> Arc<Self> {
-        Arc::new(Self { open: AtomicBool::new(open) })
+        Arc::new(Self { open: AtomicBool::new(open), round: AtomicU64::new(0) })
     }
 
     pub fn set(&self, open: bool) {
         self.open.store(open, Ordering::Relaxed);
+    }
+
+    /// Ends every connection (one whose ssh key was removed must not go on); the others come back by themselves.
+    pub fn end_all(&self) {
+        self.round.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -666,8 +674,8 @@ fn host_client(
     gate: &Arc<Gate>,
 ) {
     let allowed = {
-        let gate = gate.clone();
-        move || gate.open.load(Ordering::Relaxed)
+        let (gate, round) = (gate.clone(), gate.round.load(Ordering::Relaxed));
+        move || gate.open.load(Ordering::Relaxed) && gate.round.load(Ordering::Relaxed) == round
     };
     if write(&mut w, &Msg::Hello(VERSION, Caps::here())).is_err() {
         return;
@@ -683,9 +691,12 @@ fn host_client(
     };
     let w = Arc::new(Mutex::new(w));
     let refuse = {
-        let w = w.clone();
+        let (w, gate) = (w.clone(), gate.clone());
         move || {
-            let e = format!("that machine {NOT_ACCEPTING}: turn it on there in Settings → Remote");
+            let e = match gate.open.load(Ordering::Relaxed) {
+                true => "The host ended the connection".into(),
+                false => format!("that machine {NOT_ACCEPTING}: turn it on there in Settings → Remote"),
+            };
             let _ = write(&mut *w.lock().unwrap(), &Msg::Error(e));
         }
     };
@@ -1448,6 +1459,16 @@ mod tests {
 
         let mut other = connect(&encode(&Msg::Hello(VERSION + 1, Caps::here())).unwrap());
         assert!(matches!(read(&mut other).unwrap(), Msg::Error(e) if e.contains("update both") && is_final(&e)));
+
+        // A machine's key was removed: every connection ends, and may be tried again.
+        let mut removed = connect(&V5_HELLO);
+        assert!(matches!(read(&mut removed).unwrap(), Msg::Limits(_)));
+        gate.end_all();
+        let said = std::iter::from_fn(|| read(&mut removed).ok()).find(|m| matches!(m, Msg::Error(_)));
+        assert!(matches!(said, Some(Msg::Error(e)) if !is_final(&e)));
+        let mut new = connect(&V5_HELLO);
+        assert!(matches!(read(&mut new).unwrap(), Msg::Limits(_)));
+        assert!(matches!(read(&mut new).unwrap(), Msg::Sessions(_)));
 
         // Settings → Remote turned off: the connected one is told and let go, a new one doesn't get in.
         gate.set(false);

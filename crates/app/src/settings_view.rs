@@ -684,6 +684,9 @@ enum HostAct {
     /// The Connect… dialog.
     Add,
     Check,
+    LetIn,
+    /// The paired machine with this `authorized_keys` line.
+    ShutOut(String),
 }
 
 /// A project's defaults as text (what `Project::apply_defaults` takes).
@@ -858,7 +861,10 @@ impl SettingsView {
         match c {
             Cat::Plugins => Self::hit(q, &["plugins extensions install themes file icons commands prompts scripts"]),
             Cat::Projects => !self.projects_of(projects, q).is_empty(),
-            Cat::Remote => Self::hit(q, &["remote hosts machines ssh connect"]) || !self.items_of(c, q).is_empty(),
+            Cat::Remote => {
+                Self::hit(q, &["remote hosts machines ssh pair pairing code connect"])
+                    || !self.items_of(c, q).is_empty()
+            }
             Cat::Keyboard => !Self::keys_of(q).is_empty(),
             Cat::Appearance => {
                 Self::hit(q, &["appearance theme themes colors dark light contrast"])
@@ -1147,7 +1153,17 @@ fn act(
                 w.open_connect(cx);
                 w.focus_dialog(window, cx);
             }
-            HostAct::Check => w.probe_hosts(cx),
+            HostAct::Check => {
+                w.probe_hosts(cx);
+                w.read_paired(cx);
+            }
+            HostAct::LetIn => w.open_let_in(window, cx),
+            HostAct::ShutOut(line) => {
+                let m = w.paired.iter().flatten().flatten().find(|m| m.line == line).cloned();
+                if let Some(m) = m {
+                    w.ask_shut_out(m, window, cx);
+                }
+            }
         }),
         Some(Apply::Close) => w.update(cx, |w, cx| w.close_overlay(window, cx)),
         Some(Apply::Settings(k, v)) => w.update(cx, |w, cx| w.change_settings(|s| set(s, k, v), cx)),
@@ -1712,7 +1728,7 @@ impl SettingsView {
         rows
     }
 
-    /// Settings → Remote: the saved hosts.
+    /// Settings → Remote: the saved hosts, and letting a machine in.
     fn hosts_section(
         w: &gpui::Entity<Workspace>,
         s: &Settings,
@@ -1742,7 +1758,7 @@ impl SettingsView {
                 .text_color(t.text.dim)
                 .child(
                     "Machines whose Dirigent you connected to from here. A new one: connect to it once, by its ssh \
-                     address.",
+                     address or with a pairing code.",
                 )
                 .into_any_element(),
             div()
@@ -1818,6 +1834,84 @@ impl SettingsView {
                     .child(bottom)
                     .into_any_element(),
             );
+        }
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(z(space::LG))
+                .py(z(space::MD))
+                .border_b_1()
+                .border_color(t.border.subtle)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(z(space::XXS))
+                        .child(
+                            div()
+                                .text_size(z(text_size::SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Let a machine connect here"),
+                        )
+                        .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                            "Type the pairing code it shows; it can then drive the sessions here, but gets no \
+                             shell of its own over ssh.",
+                        )),
+                )
+                .child(ui::button("let-in", "Let a machine in…", false, s.remote_accept).map(
+                    |b| match s.remote_accept {
+                        true => b.on_click(run(|_| HostAct::LetIn, "")),
+                        false => b.tooltip(tip("Turn on \"Other machines can connect here\" first")),
+                    },
+                ))
+                .into_any_element(),
+        );
+        match w.read(cx).paired.clone() {
+            None => {
+                let ws = ws.clone();
+                cx.defer(move |cx| drop(ws.update(cx, |w, cx| w.read_paired(cx))));
+            }
+            Some(Err(e)) => rows.push(
+                div()
+                    .py(z(space::SM))
+                    .text_size(z(text_size::XS))
+                    .text_color(t.state.error)
+                    .child(format!("Machines let in here: {e}"))
+                    .into_any_element(),
+            ),
+            Some(Ok(machines)) => {
+                if !machines.is_empty() {
+                    rows.push(
+                        div()
+                            .pt(z(space::MD))
+                            .text_size(z(text_size::XS))
+                            .text_color(t.text.dim)
+                            .child("Let in with a code:")
+                            .into_any_element(),
+                    );
+                }
+                rows.extend(machines.into_iter().map(|m| {
+                    div()
+                        .id(gpui::ElementId::Name(format!("paired-{}", m.line).into()))
+                        .flex()
+                        .items_center()
+                        .gap(z(space::MD))
+                        .mt(z(space::SM))
+                        .px(z(space::LG))
+                        .py(z(space::MD))
+                        .rounded(z(radius::LG))
+                        .border_1()
+                        .border_color(t.border.subtle)
+                        .bg(t.bg.elevated)
+                        .child(ui::icon(icon::SERVER, 15., t.text.muted))
+                        .child(div().flex_1().min_w_0().truncate().text_size(z(text_size::SM)).child(m.name))
+                        .child(ui::button("shut-out", "Remove…", false, true).on_click(run(HostAct::ShutOut, &m.line)))
+                        .into_any_element()
+                }))
+            }
         }
         rows
     }

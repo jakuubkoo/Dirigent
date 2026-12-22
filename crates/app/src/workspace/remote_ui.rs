@@ -11,6 +11,16 @@ use crate::remote::{AgentState, Client, Event, HostStatus, Info, Msg};
 use crate::theme::{height, radius, space, text_size, z};
 use crate::ui::{self, icon};
 
+/// The dialog where another machine's pairing code is typed.
+pub(super) struct LetIn {
+    pub addr: LineEdit,
+    pub code: LineEdit,
+    pub on_code: bool,
+    busy: bool,
+    /// The machine let in, or why not.
+    result: Option<Result<String, String>>,
+}
+
 pub(super) struct Remote {
     pub dest: String,
     /// The host as shown: the name the user gave it, else `dest`.
@@ -218,6 +228,265 @@ impl Workspace {
         }
         self.mark_dirty(cx);
         self.sync_settings_view(cx);
+    }
+
+    /// Remote: Show a pairing code…: connects to the host it is typed on.
+    pub(crate) fn open_pair_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = Some(Modal::PairCode(match crate::pair::offer() {
+            Ok((offer, done)) => {
+                let code = offer.code.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(result) = done.recv().await else { return };
+                    let _ = this.update_in(cx, |w, window, cx| {
+                        // Closed meanwhile (or another code is shown): not wanted any more.
+                        if !matches!(&w.modal, Some(Modal::PairCode(Ok(o))) if o.code == code) {
+                            return;
+                        }
+                        match result {
+                            Ok(dest) => {
+                                w.modal = None;
+                                w.connect_remote(dest, window, cx);
+                            }
+                            Err(e) => w.modal = Some(Modal::PairCode(Err(e))),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                Ok(offer)
+            }
+            Err(e) => Err(e),
+        }));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn pair_code_view(
+        &self,
+        card: gpui::Div,
+        offer: &Result<crate::pair::Offer, String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = theme::get();
+        let small = |s: String| div().text_size(z(text_size::SM)).text_color(t.text.muted).child(s);
+        let field = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(z(space::MD))
+                .child(div().w(z(64.)).flex_none().text_size(z(text_size::SM)).text_color(t.text.muted).child(label))
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(z(text_size::MD))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+        };
+        let card = card.child(div().font_weight(FontWeight::SEMIBOLD).child("Pair with another machine"));
+        match offer {
+            Ok(o) => card
+                .child(small(
+                    "On the machine you want to connect to, open Settings → Remote → Let a machine in… and type:"
+                        .into(),
+                ))
+                .child(field("Address", o.addr.clone()))
+                .child(field("Code", o.code.clone()))
+                .child(small("Waiting for it…".into()))
+                .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(format!(
+                    "While this is open (5 minutes at most) this machine listens on port {}; a firewall here has to \
+                     allow it. Only a machine that knows the code gets an answer, and the code works once. It adds \
+                     your ssh key there; an address reachable from there works too (Tailscale, a host name).",
+                    crate::pair::PORT
+                )))
+                .child(
+                    div().flex().justify_end().child(
+                        ui::button("pair-cancel", "Cancel", false, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                    ),
+                ),
+            Err(e) => card.child(div().text_size(z(text_size::SM)).text_color(t.state.error).child(e.clone())).child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(z(space::SM))
+                    .child(
+                        ui::button("pair-close", "Close", false, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                    )
+                    .child(
+                        ui::button("pair-again", "New code", true, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_pair_code(window, cx))),
+                    ),
+            ),
+        }
+        .into_any_element()
+    }
+
+    /// Remote: Let another machine in…
+    pub(crate) fn open_let_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let (addr, code) = (LineEdit::new(""), LineEdit::new(""));
+        self.modal = Some(Modal::LetIn(LetIn { addr, code, on_code: false, busy: false, result: None }));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The dialog's Let in (Enter).
+    pub(super) fn let_in(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::LetIn(l)) = &mut self.modal else { return };
+        if l.busy || l.addr.text.trim().is_empty() || l.code.text.trim().is_empty() {
+            return;
+        }
+        (l.busy, l.result) = (true, None);
+        let (addr, code) = (l.addr.text.clone(), l.code.text.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || tx.send_blocking(crate::pair::let_in(&addr, &code)));
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else { return };
+            let _ = this.update(cx, |w, cx| {
+                w.read_paired(cx);
+                match &mut w.modal {
+                    Some(Modal::LetIn(l)) if l.busy => (l.busy, l.result) = (false, Some(result)),
+                    // Closed meanwhile: a machine let in is still said.
+                    _ => {
+                        if let Ok(name) = result {
+                            w.flash(format!("Let {name} in: it can connect now"), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Reads which machines were let in here (WSL may take a second to start).
+    pub(crate) fn read_paired(&mut self, cx: &mut Context<Self>) {
+        self.change_paired(|| Ok(()), cx);
+    }
+
+    /// Settings → Remote → Remove…: asks first.
+    pub(crate) fn ask_shut_out(&mut self, m: crate::pair::Machine, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Some(Modal::Confirm {
+            title: format!("Remove {}?", m.name),
+            body:
+                "Its ssh key is taken out here, so it can't connect until it is paired again. Machines connected now \
+                   are disconnected; the others reconnect by themselves. The sessions keep running."
+                    .into(),
+            files: Vec::new(),
+            ok: "Remove",
+            danger: true,
+            then: Then::ShutOut(m),
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn shut_out(&mut self, m: crate::pair::Machine, cx: &mut Context<Self>) {
+        let gate = self.remote_gate.clone();
+        self.paired_reading = false;
+        self.change_paired(
+            move || {
+                crate::pair::shut_out(&m)?;
+                gate.end_all(); // after the key is gone: it can't come back
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    /// Runs `change` on the paired machines, then reads them.
+    fn change_paired(&mut self, change: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.paired_reading, true) {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || tx.send_blocking(change().and_then(|()| crate::pair::machines())));
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else { return };
+            let _ = this.update(cx, |w, cx| {
+                (w.paired, w.paired_reading) = (Some(result), false);
+                w.sync_settings_view(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn let_in_view(&self, card: gpui::Div, l: &LetIn, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let card = card.child(div().font_weight(FontWeight::SEMIBOLD).child("Let another machine in"));
+        if let Some(Ok(name)) = &l.result {
+            return card
+                .child(
+                    div()
+                        .text_size(z(text_size::SM))
+                        .text_color(t.text.muted)
+                        .child(format!("{name} can connect to this machine now; it does so by itself.")),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        ui::button("let-in-done", "Done", true, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                    ),
+                )
+                .into_any_element();
+        }
+        let field = |id: &'static str, label: &'static str, edit: &LineEdit, code: bool, hint: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(z(space::MD))
+                .child(div().w(z(64.)).flex_none().text_size(z(text_size::SM)).text_color(t.text.muted).child(label))
+                .child(
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_text()
+                        .child(ui::text_input(edit, l.on_code == code, hint))
+                        .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                            if let Some(Modal::LetIn(l)) = &mut w.modal {
+                                l.on_code = code;
+                                cx.notify();
+                            }
+                        })),
+                )
+        };
+        let ready = !l.busy && !l.addr.text.trim().is_empty() && !l.code.text.trim().is_empty();
+        let key_in = if cfg!(windows) { "~/.ssh/authorized_keys in WSL" } else { "~/.ssh/authorized_keys" };
+        card.child(div().text_size(z(text_size::SM)).text_color(t.text.muted).child(
+            "On the other machine: Remote: Connect… → Pair with a code…, then type here what it shows. It can show and \
+             drive the sessions here, typing into them as you do.",
+        ))
+        .child(field("let-in-addr", "Address", &l.addr, false, "192.168.0.5"))
+        .child(field("let-in-code", "Code", &l.code, true, "XXXX-XXXX-XXXX-XXXX"))
+        .children(match &l.result {
+            Some(Err(e)) => Some(div().text_size(z(text_size::SM)).text_color(t.state.error).child(e.clone())),
+            _ => None,
+        })
+        .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(format!(
+            "Adds its ssh key to {key_in}, for Dirigent only: no shell or port forwarding, and nothing at all while \
+             Dirigent is closed. Take it out again in Settings → Remote. No port is opened here."
+        )))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(z(space::SM))
+                .child(
+                    ui::button("let-in-cancel", "Cancel", false, true)
+                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                )
+                .child(
+                    ui::button("let-in-ok", if l.busy { "Pairing…" } else { "Let in" }, true, ready)
+                        .when(ready, |b| b.on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.let_in(cx)))),
+                ),
+        )
+        .into_any_element()
     }
 
     /// ssh to `dest` running the attach helper, its events coming to `remote_event`.
@@ -1321,6 +1590,24 @@ impl Workspace {
             )
             .child(super::view::text_field(edit))
             .children(saved)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::MD))
+                    .child(
+                        ui::button("connect-pair", "Pair with a code…", false, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_pair_code(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(z(text_size::XS))
+                            .text_color(t.text.dim)
+                            .child("The first time: sets up the ssh key for you, with a code typed on that machine."),
+                    ),
+            )
             .child(
                 div()
                     .text_size(z(text_size::XS))

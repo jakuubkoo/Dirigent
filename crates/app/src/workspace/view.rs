@@ -132,6 +132,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &OpenSettings, window, cx| w.open_settings(window, cx)))
             .on_action(cx.listener(|w, _: &ConnectRemote, _, cx| w.open_connect(cx)))
             .on_action(cx.listener(|w, _: &DisconnectRemote, window, cx| w.disconnect_remote(window, cx)))
+            .on_action(cx.listener(|w, _: &PairShowCode, window, cx| w.open_pair_code(window, cx)))
+            .on_action(cx.listener(|w, _: &PairLetIn, window, cx| w.open_let_in(window, cx)))
             .on_action(cx.listener(|w, _: &ZoomIn, window, cx| w.zoom(Some(1), window, cx)))
             .on_action(cx.listener(|w, _: &ZoomOut, window, cx| w.zoom(Some(-1), window, cx)))
             .on_action(cx.listener(|w, _: &ZoomReset, window, cx| w.zoom(None, window, cx)))
@@ -2161,6 +2163,10 @@ impl Workspace {
             Some(Modal::Connect { edit }) => {
                 Some(scrim().child(self.connect_view(card(), edit, cx)).into_any_element())
             }
+            Some(Modal::PairCode(offer)) => {
+                Some(scrim().child(self.pair_code_view(card(), offer, cx)).into_any_element())
+            }
+            Some(Modal::LetIn(l)) => Some(scrim().child(self.let_in_view(card(), l, cx)).into_any_element()),
             Some(Modal::HostRename { host, edit }) => Some(
                 scrim()
                     .child(

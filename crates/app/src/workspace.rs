@@ -62,6 +62,8 @@ actions!(
         SessionHistory,
         ConnectRemote,
         DisconnectRemote,
+        PairShowCode,
+        PairLetIn,
         Activate1,
         Activate2,
         Activate3,
@@ -205,6 +207,10 @@ enum Modal {
     Connect {
         edit: LineEdit,
     },
+    /// Remote: a pairing code to type on the host; `Err` when it didn't work out.
+    PairCode(Result<crate::pair::Offer, String>),
+    /// Remote: another machine's pairing code typed here.
+    LetIn(remote_ui::LetIn),
     /// A saved host's name (Settings → Remote).
     HostRename {
         host: String,
@@ -301,6 +307,8 @@ enum Then {
         id: String,
         project: PathBuf,
     },
+    /// Take this paired machine's ssh key out.
+    ShutOut(crate::pair::Machine),
     /// Download and run this release's installer, then quit.
     Update(crate::update::Version),
     /// A review session for this repo (Changes panel → Review…).
@@ -567,6 +575,9 @@ pub struct Workspace {
     remote_names: std::collections::BTreeMap<String, String>,
     /// Settings → Remote: whether other machines may attach (the attach endpoint reads it).
     remote_gate: Arc<crate::remote::Gate>,
+    /// The machines let in here by pairing; None: not read yet (Settings → Remote reads them), or being read.
+    pub(crate) paired: Option<Result<Vec<crate::pair::Machine>, String>>,
+    paired_reading: bool,
     /// Whether each answers, as last looked when the Connect… dialog opened.
     pub(crate) host_status: HashMap<String, crate::remote::HostStatus>,
     /// Review comments on diff lines, all repos (saved); sent to the active session's Claude from a diff.
@@ -771,6 +782,8 @@ impl Workspace {
             remote_hosts: saved.remote_hosts.clone(),
             remote_names: saved.remote_names.clone(),
             remote_gate: crate::remote::Gate::new(loaded.parsed.settings.remote_accept),
+            paired: None,
+            paired_reading: false,
             host_status: HashMap::new(),
             comments: saved.comments.clone(),
             fetch_task: None,
@@ -2315,6 +2328,21 @@ impl Workspace {
                 cx.notify();
                 return;
             }
+            Modal::PairCode(_) => {
+                if ks.key == "escape" {
+                    self.close_modal(window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            Modal::LetIn(l) => {
+                if ks.key == "tab" {
+                    l.on_code = !l.on_code;
+                    cx.stop_propagation();
+                    return cx.notify();
+                }
+                if l.on_code { &mut l.code } else { &mut l.addr }
+            }
             Modal::ProjectDefaults(d) if ks.key == "tab" || (d.focus == 0 && ks.key == "space") => {
                 if ks.key == "tab" {
                     d.focus = (d.focus + if ks.modifiers.shift { 3 } else { 1 }) % 4;
@@ -2371,6 +2399,10 @@ impl Workspace {
                 Some(Modal::HostRename { host, edit }) => {
                     self.name_host(host, edit.text.trim(), cx);
                     self.close_modal(window, cx);
+                }
+                let_in @ Some(Modal::LetIn(_)) => {
+                    self.modal = let_in;
+                    self.let_in(cx);
                 }
                 commit @ Some(Modal::RemoteCommit { .. }) => {
                     self.modal = commit;
