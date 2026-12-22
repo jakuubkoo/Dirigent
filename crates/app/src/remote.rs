@@ -35,6 +35,14 @@ const V5: &[u8] = &[
 const READS: &[u8] = V5;
 const MAX_FRAME: usize = 64 << 20;
 
+/// In what a host says that doesn't take clients (Settings → Remote).
+const NOT_ACCEPTING: &str = "doesn't let other machines in";
+
+/// Whether a connection that ended for this reason isn't worth trying again by itself.
+pub fn is_final(why: &str) -> bool {
+    why.contains("update both") || why.contains(NOT_ACCEPTING) || why.starts_with("can't run ssh")
+}
+
 /// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
 /// `sh -c`: the login shell may be zsh, where an unmatched glob is an error.
 pub const ATTACH: &str = "sh -c 'for f in /mnt/*/Users/*/AppData/Local/Programs/Dirigent/dirigent-hook.exe \
@@ -620,10 +628,26 @@ pub enum HostReq {
     Resize(u64, u16, u16),
 }
 
+/// Whether other machines may attach (Settings → Remote).
+pub struct Gate {
+    open: AtomicBool,
+}
+
+impl Gate {
+    pub fn new(open: bool) -> Arc<Self> {
+        Arc::new(Self { open: AtomicBool::new(open) })
+    }
+
+    pub fn set(&self, open: bool) {
+        self.open.store(open, Ordering::Relaxed);
+    }
+}
+
 /// Serves clients on the attach endpoint; their requests come out of the returned channel for the UI to answer.
-pub fn serve(l: hook::attach::Listener) -> io::Result<async_channel::Receiver<HostReq>> {
+/// While `gate` is shut none gets in, and shutting it ends those connected.
+pub fn serve(l: hook::attach::Listener, gate: Arc<Gate>) -> io::Result<async_channel::Receiver<HostReq>> {
     let (tx, rx) = async_channel::unbounded();
-    hook::attach::serve(l, move |r, w| host_client(r, w, &tx))?;
+    hook::attach::serve(l, move |r, w| host_client(r, w, &tx, &gate))?;
     Ok(rx)
 }
 
@@ -635,7 +659,16 @@ fn ask<T>(ui: &async_channel::Sender<HostReq>, req: impl FnOnce(std::sync::mpsc:
 }
 
 /// One client, until it disconnects.
-fn host_client(mut r: hook::attach::Reader, mut w: hook::attach::Writer, ui: &async_channel::Sender<HostReq>) {
+fn host_client(
+    mut r: hook::attach::Reader,
+    mut w: hook::attach::Writer,
+    ui: &async_channel::Sender<HostReq>,
+    gate: &Arc<Gate>,
+) {
+    let allowed = {
+        let gate = gate.clone();
+        move || gate.open.load(Ordering::Relaxed)
+    };
     if write(&mut w, &Msg::Hello(VERSION, Caps::here())).is_err() {
         return;
     }
@@ -648,10 +681,21 @@ fn host_client(mut r: hook::attach::Reader, mut w: hook::attach::Writer, ui: &as
         }
         _ => return,
     };
-    // False once the client is gone; what it doesn't read is left out.
+    let w = Arc::new(Mutex::new(w));
+    let refuse = {
+        let w = w.clone();
+        move || {
+            let e = format!("that machine {NOT_ACCEPTING}: turn it on there in Settings → Remote");
+            let _ = write(&mut *w.lock().unwrap(), &Msg::Error(e));
+        }
+    };
+    if !allowed() {
+        return refuse();
+    }
+    // False once the client is gone or not let in any more; what it doesn't read is left out.
     let send = {
-        let (w, caps) = (Arc::new(Mutex::new(w)), Arc::new(caps));
-        move |m: &Msg| write_to(&mut *w.lock().unwrap(), &caps, m).is_ok()
+        let (caps, allowed) = (Arc::new(caps), allowed.clone());
+        move |m: &Msg| allowed() && write_to(&mut *w.lock().unwrap(), &caps, m).is_ok()
     };
     // Bumped when the client detaches (attaches elsewhere or leaves): that attachment's forwarder stops.
     let generation = Arc::new(AtomicU64::new(0));
@@ -661,50 +705,59 @@ fn host_client(mut r: hook::attach::Reader, mut w: hook::attach::Writer, ui: &as
     {
         // ponytail: the list is polled every second; push from the UI if that ever shows.
         let (ui, send, generation) = (ui.clone(), send.clone(), generation.clone());
-        let (current, dirty) = (current.clone(), dirty.clone());
+        let (current, dirty, allowed) = (current.clone(), dirty.clone(), allowed.clone());
         let _ = std::thread::Builder::new().name("attach-list".into()).spawn(move || {
-            let (mut last, mut last_limits) = (None, None);
-            let mut last_status: Option<(u64, Arc<git::Status>)> = None;
-            while generation.load(Ordering::Relaxed) != u64::MAX {
-                let Some(limits) = ask(&ui, HostReq::Limits) else { return };
-                if last_limits != Some(limits) {
-                    if !send(&Msg::Limits(limits)) {
+            let poll = || {
+                let (mut last, mut last_limits) = (None, None);
+                let mut last_status: Option<(u64, Arc<git::Status>)> = None;
+                while generation.load(Ordering::Relaxed) != u64::MAX {
+                    if !allowed() {
                         return;
                     }
-                    last_limits = Some(limits);
-                }
-                let Some(list) = ask(&ui, HostReq::List) else { return };
-                if last.as_ref() != Some(&list) {
-                    if !send(&Msg::Sessions(list.clone())) {
-                        return;
+                    let Some(limits) = ask(&ui, HostReq::Limits) else { return };
+                    if last_limits != Some(limits) {
+                        if !send(&Msg::Limits(limits)) {
+                            return;
+                        }
+                        last_limits = Some(limits);
                     }
-                    last = Some(list);
-                }
-                // Once a second while it changes: the screen again, so a client that drifted from it (whatever
-                // made it) shows it right. ponytail: a whole screen a second; diff it if that ever shows.
-                let now = current.lock().unwrap().clone();
-                if dirty.swap(false, Ordering::Relaxed)
-                    && let Some((_, v)) = &now
-                {
-                    v.redraw();
-                }
-                // Its changed files, when git's status of them is a new one.
-                if let Some((tab, _)) = now
-                    && let Some(Some((_, status))) = ask(&ui, |tx| HostReq::Changes(tab, tx))
-                    && last_status.as_ref().is_none_or(|(t, s)| *t != tab || !Arc::ptr_eq(s, &status))
-                {
-                    let files = status
-                        .files
-                        .iter()
-                        .map(|f| ChangedFile { path: f.path.clone(), kind: f.kind, lines: f.lines })
-                        .collect();
-                    let c = Changes { tab, branch: status.branch.clone(), files, more: status.more };
-                    if !send(&Msg::Changes(c)) {
-                        return;
+                    let Some(list) = ask(&ui, HostReq::List) else { return };
+                    if last.as_ref() != Some(&list) {
+                        if !send(&Msg::Sessions(list.clone())) {
+                            return;
+                        }
+                        last = Some(list);
                     }
-                    last_status = Some((tab, status));
+                    // Once a second while it changes: the screen again, so a client that drifted from it (whatever
+                    // made it) shows it right. ponytail: a whole screen a second; diff it if that ever shows.
+                    let now = current.lock().unwrap().clone();
+                    if dirty.swap(false, Ordering::Relaxed)
+                        && let Some((_, v)) = &now
+                    {
+                        v.redraw();
+                    }
+                    // Its changed files, when git's status of them is a new one.
+                    if let Some((tab, _)) = now
+                        && let Some(Some((_, status))) = ask(&ui, |tx| HostReq::Changes(tab, tx))
+                        && last_status.as_ref().is_none_or(|(t, s)| *t != tab || !Arc::ptr_eq(s, &status))
+                    {
+                        let files = status
+                            .files
+                            .iter()
+                            .map(|f| ChangedFile { path: f.path.clone(), kind: f.kind, lines: f.lines })
+                            .collect();
+                        let c = Changes { tab, branch: status.branch.clone(), files, more: status.more };
+                        if !send(&Msg::Changes(c)) {
+                            return;
+                        }
+                        last_status = Some((tab, status));
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
                 }
-                std::thread::sleep(Duration::from_secs(1));
+            };
+            poll();
+            if !allowed() {
+                refuse(); // the client leaves on it
             }
         });
     }
@@ -729,6 +782,9 @@ fn host_client(mut r: hook::attach::Reader, mut w: hook::attach::Writer, ui: &as
             },
             m => m,
         };
+        if !allowed() {
+            break;
+        }
         match m {
             Ok(Msg::Attach(tab)) => {
                 // Bumped first: the old forwarder must not report its closed queue as an ended session.
@@ -1355,6 +1411,7 @@ mod tests {
     #[test]
     fn older_and_newer_clients() {
         use std::net::{TcpListener, TcpStream};
+        let gate = Gate::new(true);
         let connect = |hello: &[u8]| {
             let (ui, reqs) = async_channel::unbounded();
             std::thread::spawn(move || {
@@ -1372,7 +1429,8 @@ mod tests {
             let b = l.accept().unwrap().0;
             a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let r = b.try_clone().unwrap();
-            std::thread::spawn(move || host_client(Box::new(r), Box::new(b), &ui));
+            let gate = gate.clone();
+            std::thread::spawn(move || host_client(Box::new(r), Box::new(b), &ui, &gate));
             a.write_all(hello).unwrap();
             assert_eq!(read(&mut a).unwrap(), Msg::Hello(VERSION, Caps::here()));
             a
@@ -1389,7 +1447,15 @@ mod tests {
         assert_eq!(read(&mut new).unwrap(), Msg::Ended(9), "still connected");
 
         let mut other = connect(&encode(&Msg::Hello(VERSION + 1, Caps::here())).unwrap());
-        assert!(matches!(read(&mut other).unwrap(), Msg::Error(e) if e.contains("update both")));
+        assert!(matches!(read(&mut other).unwrap(), Msg::Error(e) if e.contains("update both") && is_final(&e)));
+
+        // Settings → Remote turned off: the connected one is told and let go, a new one doesn't get in.
+        gate.set(false);
+        assert!(matches!(read(&mut new).unwrap(), Msg::Error(e) if is_final(&e)));
+        write(&mut new, &Msg::Attach(9)).unwrap();
+        assert!(read(&mut new).is_err(), "gone");
+        let mut late = connect(&V5_HELLO);
+        assert!(matches!(read(&mut late).unwrap(), Msg::Error(e) if is_final(&e)));
     }
 
     /// The host's side of one client, against a fake UI with one real session: list, attach, snapshot, output,
@@ -1429,7 +1495,7 @@ mod tests {
         });
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         let (hr, hw) = (b.try_clone().unwrap(), b);
-        std::thread::spawn(move || host_client(Box::new(hr), Box::new(hw), &ui));
+        std::thread::spawn(move || host_client(Box::new(hr), Box::new(hw), &ui, &Gate::new(true)));
         let (mut r, mut w) = (a.try_clone().unwrap(), a);
         write(&mut w, &Msg::Hello(VERSION, Caps::here())).unwrap();
         assert_eq!(read(&mut r).unwrap(), Msg::Hello(VERSION, Caps::here()));

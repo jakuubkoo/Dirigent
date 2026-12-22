@@ -771,9 +771,9 @@ impl Workspace {
                                     .child(ui::icon(icon::PLUS, 13., t.text.muted))
                                     .tooltip(tip(match self.settings.plus_opens {
                                         crate::settings::PlusOpens::Dialog if members[0].root.is_some() => {
-                                            format!("New session in {group} on {}… (Shift: right away)", r.dest)
+                                            format!("New session in {group} on {}… (Shift: right away)", r.name)
                                         }
-                                        _ => format!("New session in {group} on {}", r.dest),
+                                        _ => format!("New session in {group} on {}", r.name),
                                     }))
                                     .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
@@ -1738,7 +1738,7 @@ impl Workspace {
                     // Connected to another machine: its sessions, one click away from these.
                     .when(p == Panel::Sessions && self.remote.is_some(), |d| {
                         let on = remote_list && here;
-                        let hint = format!("Sessions on {}", self.remote.as_ref().map_or("", |r| r.dest.as_str()));
+                        let hint = format!("Sessions on {}", self.remote.as_ref().map_or("", |r| r.name.as_str()));
                         // A dot while one of them needs you and they aren't on screen.
                         let needs = !on
                             && self.remote.as_ref().is_some_and(|r| {
@@ -1946,7 +1946,7 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|s| s.text_color(t.text.primary))
                     .child(ui::icon(icon::SERVER, 11., if on { t.accent } else { t.text.dim }))
-                    .child(r.dest.clone())
+                    .child(r.name.clone())
                     .tooltip(tip("Show this host's sessions"))
                     .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.show_remote(true, window, cx)))
             }))
@@ -2161,6 +2161,27 @@ impl Workspace {
             Some(Modal::Connect { edit }) => {
                 Some(scrim().child(self.connect_view(card(), edit, cx)).into_any_element())
             }
+            Some(Modal::HostRename { host, edit }) => Some(
+                scrim()
+                    .child(
+                        card()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Rename {host}")))
+                            .child(
+                                div()
+                                    .text_size(z(text_size::SM))
+                                    .text_color(t.text.muted)
+                                    .child("Shown instead of the address. Empty: the address."),
+                            )
+                            .child(text_field(edit))
+                            .child(
+                                div()
+                                    .text_size(z(text_size::XS))
+                                    .text_color(t.text.dim)
+                                    .child("Enter to save · Esc to cancel"),
+                            ),
+                    )
+                    .into_any_element(),
+            ),
             Some(Modal::RemoteCommit { edit }) => {
                 Some(scrim().child(self.remote_commit_view(card(), edit, cx)).into_any_element())
             }

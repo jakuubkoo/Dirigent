@@ -65,6 +65,9 @@ All notable changes to Dirigent are recorded here. The format follows
   Dirigent connects again at start when it was connected on quit.
   The two machines may run different versions: each says what it can do when connecting, and what the host is too old
   for says to update it there. "Update both" is left for changes that can't work across versions.
+  Settings → Remote: the hosts you connected to with their status (rename, forget, connect to one at every start),
+  notifications from the host on or off, whether other machines may connect here (off disconnects them), and "Fit both
+  screens" (moved from Terminal).
 
 ## [0.7.0] - 2026-12-19
 

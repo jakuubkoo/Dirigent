@@ -35,6 +35,9 @@ pub struct State {
     /// Hosts connected to before, the latest first (Remote: Connect… offers them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_hosts: Vec<String>,
+    /// Names given to some of them (Settings → Remote), by host.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub remote_names: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for State {
@@ -53,6 +56,7 @@ impl Default for State {
             comments: Vec::new(),
             remote: None,
             remote_hosts: Vec::new(),
+            remote_names: Default::default(),
         }
     }
 }

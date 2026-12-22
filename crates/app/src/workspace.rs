@@ -205,6 +205,11 @@ enum Modal {
     Connect {
         edit: LineEdit,
     },
+    /// A saved host's name (Settings → Remote).
+    HostRename {
+        host: String,
+        edit: LineEdit,
+    },
     /// Remote: the commit message for every change in the shown host session's repo.
     RemoteCommit {
         edit: LineEdit,
@@ -557,9 +562,13 @@ pub struct Workspace {
     /// The one-time "install gh/glab" note was shown (saved).
     pr_hint_shown: bool,
     /// Hosts connected to before, the latest first.
-    remote_hosts: Vec<String>,
+    pub(crate) remote_hosts: Vec<String>,
+    /// Names the user gave to some of them.
+    remote_names: std::collections::BTreeMap<String, String>,
+    /// Settings → Remote: whether other machines may attach (the attach endpoint reads it).
+    remote_gate: Arc<crate::remote::Gate>,
     /// Whether each answers, as last looked when the Connect… dialog opened.
-    host_status: HashMap<String, crate::remote::HostStatus>,
+    pub(crate) host_status: HashMap<String, crate::remote::HostStatus>,
     /// Review comments on diff lines, all repos (saved); sent to the active session's Claude from a diff.
     comments: Vec<crate::review::Comment>,
     /// Background fetch (Settings → Git), only while `fetch_minutes` > 0.
@@ -760,6 +769,8 @@ impl Workspace {
             prs: HashMap::new(),
             pr_hint_shown: saved.pr_hint_shown,
             remote_hosts: saved.remote_hosts.clone(),
+            remote_names: saved.remote_names.clone(),
+            remote_gate: crate::remote::Gate::new(loaded.parsed.settings.remote_accept),
             host_status: HashMap::new(),
             comments: saved.comments.clone(),
             fetch_task: None,
@@ -909,7 +920,11 @@ impl Workspace {
             }
         }));
         let crate::cli::Launch { req: launch_req, listener, sock } = launch;
-        let saved_remote = saved.remote.clone();
+        let start_remote = match this.settings.remote_start.as_str() {
+            "last" => saved.remote.clone(),
+            "never" => None,
+            host => Some(host.to_string()),
+        };
         if let Some(listener) = listener {
             let requests = crate::cli::serve(listener);
             this._cli_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -922,9 +937,10 @@ impl Workspace {
                 }
             }));
             // Only the instance holding the single-instance socket serves attaches (another one would be a test run).
+            let gate = this.remote_gate.clone();
             let attach = hook::attach::bind(&sock).and_then(|l| {
                 let file = l.path().map(Path::to_path_buf);
-                Ok((crate::remote::serve(l)?, file))
+                Ok((crate::remote::serve(l, gate)?, file))
             });
             let attach_file = match attach {
                 Ok((reqs, file)) => {
@@ -1029,9 +1045,9 @@ impl Workspace {
             let _ = this.open_request(launch_req, window, cx);
         }
 
-        // Connected when it was closed: again (`--connect` already did).
+        // Connected when it was closed: again, or as Settings → Remote says (`--connect` already did).
         if this.remote.is_none()
-            && let Some(dest) = saved_remote
+            && let Some(dest) = start_remote
         {
             this.connect_remote(dest, window, cx);
         }
@@ -2323,6 +2339,7 @@ impl Workspace {
             | Modal::ProjectRename { edit, .. }
             | Modal::Comment { edit, .. }
             | Modal::Connect { edit }
+            | Modal::HostRename { edit, .. }
             | Modal::RemoteCommit { edit } => edit,
             Modal::Confirm { .. } => {
                 match ks.key.as_str() {
@@ -2350,6 +2367,10 @@ impl Workspace {
                 Some(Modal::Connect { edit }) => {
                     self.modal = None;
                     self.connect_remote(edit.text.trim().to_string(), window, cx);
+                }
+                Some(Modal::HostRename { host, edit }) => {
+                    self.name_host(host, edit.text.trim(), cx);
+                    self.close_modal(window, cx);
                 }
                 commit @ Some(Modal::RemoteCommit { .. }) => {
                     self.modal = commit;
@@ -3084,6 +3105,7 @@ impl Workspace {
             projects: Some(self.projects.0.clone()),
             pr_hint_shown: self.pr_hint_shown,
             remote_hosts: self.remote_hosts.clone(),
+            remote_names: self.remote_names.clone(),
             comments: self.comments.clone(),
             remote: self.remote.as_ref().map(|r| r.dest.clone()),
             ..Saved::default()
@@ -3324,6 +3346,7 @@ mod projects_ui;
 mod remote_code;
 mod remote_ui;
 pub(crate) use projects_ui::open_folder;
+pub(crate) use remote_ui::host_status;
 mod setup;
 mod view;
 
@@ -3789,6 +3812,7 @@ impl Workspace {
     /// Makes `new` the live settings, touching only what changed.
     fn apply_settings(&mut self, new: Settings, cx: &mut Context<Self>) {
         crate::terminal_view::OPTION_AS_META.store(new.option_as_meta, std::sync::atomic::Ordering::Relaxed);
+        self.remote_gate.set(new.remote_accept);
         let old = std::mem::replace(&mut self.settings, new.clone());
         if old.plugins_disabled != new.plugins_disabled {
             self.sync_plugins();

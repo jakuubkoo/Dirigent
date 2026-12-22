@@ -289,7 +289,7 @@ impl Workspace {
     /// The setup dialog for a new session in the host's project `dir`; the host answers with its branches and
     /// defaults (`remote_project`).
     pub(super) fn open_remote_setup(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((client, dest)) = self.remote.as_ref().and_then(|r| Some((r.client.clone()?, r.dest.clone()))) else {
+        let Some((client, dest)) = self.remote.as_ref().and_then(|r| Some((r.client.clone()?, r.name.clone()))) else {
             return;
         };
         self.menu = None;
