@@ -2216,8 +2216,8 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
-            Some(Modal::RemoteCommit { edit }) => {
-                Some(scrim().child(self.remote_commit_view(card(), edit, cx)).into_any_element())
+            Some(Modal::RemoteCommit { files, edit, .. }) => {
+                Some(scrim().child(self.remote_commit_view(card(), files.as_deref(), edit, cx)).into_any_element())
             }
             // Drawn in the diff, under its line (`git_panel::Draft`).
             Some(Modal::Comment { .. }) => None,
