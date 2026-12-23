@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod attach;
 pub mod notice;
 #[cfg(windows)]
 pub mod pipe;

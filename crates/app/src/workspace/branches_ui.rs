@@ -15,9 +15,11 @@ use git::write::Branch;
 
 pub(super) struct Branches {
     root: PathBuf,
+    /// A host session's repo (remote mode): listed and switched there.
+    pub(super) remote: Option<u64>,
     edit: LineEdit,
     /// None while listing.
-    all: Option<Result<Vec<Branch>, String>>,
+    pub(super) all: Option<Result<Vec<Branch>, String>>,
     rows: Vec<Row>,
     sel: usize,
     scroll: UniformListScrollHandle,
@@ -49,10 +51,29 @@ fn filter(all: &[Branch], q: &str) -> Vec<Row> {
 impl Workspace {
     /// The repo bar's branch button, the status bar branch, Ctrl+Shift+O.
     pub fn open_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A host session on screen: its repo there.
+        if let Some(r) = self.remote.as_mut().filter(|r| r.shown)
+            && let (Some(tab), Some(c)) = (r.attached(), &r.client)
+        {
+            c.send(&crate::remote::Msg::Branches(tab));
+            self.menu = None;
+            self.modal = Some(Modal::Branches(Box::new(Branches {
+                root: PathBuf::new(),
+                remote: Some(tab),
+                edit: LineEdit::new(""),
+                all: None,
+                rows: Vec::new(),
+                sel: 0,
+                scroll: UniformListScrollHandle::new(),
+            })));
+            window.focus(&self.focus, cx);
+            return cx.notify();
+        }
         let Some(root) = self.active_root() else { return self.flash("Not in a git repository".into(), cx) };
         self.menu = None;
         self.modal = Some(Modal::Branches(Box::new(Branches {
             root: root.clone(),
+            remote: None,
             edit: LineEdit::new(""),
             all: None,
             rows: Vec::new(),
@@ -76,7 +97,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn branches_refilter(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn branches_refilter(&mut self, cx: &mut Context<Self>) {
         let Some(Modal::Branches(b)) = &mut self.modal else { return };
         let all = b.all.as_ref().and_then(|r| r.as_ref().ok()).map_or(&[][..], |v| v.as_slice());
         b.rows = filter(all, &b.edit.text);
@@ -99,7 +120,7 @@ impl Workspace {
             "escape" => return self.close_modal(window, cx),
             "up" => moved(b, b.sel.saturating_sub(1)),
             "down" => moved(b, b.sel + 1),
-            "enter" if ks.modifiers.control => {
+            "enter" if crate::keys::primary(&ks.modifiers) => {
                 let name = b.edit.text.trim().to_string();
                 if !name.is_empty() {
                     return self.branch_create(name, window, cx);
@@ -121,6 +142,9 @@ impl Workspace {
     fn branch_create(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::Branches(b)) = &self.modal else { return };
         let root = b.root.clone();
+        if let Some(tab) = b.remote {
+            return self.remote_switch(tab, b'c', name, window, cx);
+        }
         self.close_modal(window, cx);
         // Uncommitted changes come along to a new branch from HEAD: nothing can clash, no question.
         self.run_git(root, Job::CreateBranch(name), cx);
@@ -136,6 +160,17 @@ impl Workspace {
                 let Some(br) = b.all.as_ref().and_then(|r| r.as_ref().ok()).and_then(|v| v.get(*ix)) else { return };
                 if br.current {
                     return self.close_modal(window, cx);
+                }
+                if let Some(tab) = b.remote {
+                    let (how, name) = (if br.remote { b'r' } else { b'l' }, br.name.clone());
+                    let changes = self.remote.as_ref().and_then(|r| r.changes.as_ref()).filter(|c| c.tab == tab);
+                    let dirty = changes.map_or(0, |c| c.files.len() + c.more);
+                    let target = if br.remote { name.split_once('/').map_or(&*name, |(_, n)| n) } else { &name };
+                    let target = target.to_string();
+                    return match dirty {
+                        0 => self.remote_switch(tab, how, name, window, cx),
+                        _ => self.confirm_switch(dirty, &target, Then::RemoteSwitch(tab, how, name), window, cx),
+                    };
                 }
                 let job = if br.remote { Job::SwitchRemote(br.name.clone()) } else { Job::Switch(br.name.clone()) };
                 (job, br.name.clone())
@@ -160,10 +195,15 @@ impl Workspace {
             return self.run_git(root, job, cx);
         }
         let local = target.split_once('/').filter(|_| matches!(job, Job::SwitchRemote(_))).map_or(&*target, |(_, n)| n);
+        self.confirm_switch(dirty, local, Then::Git(root, job.clone()), window, cx);
+    }
+
+    /// Asks before a switch that takes `dirty` uncommitted changes along.
+    fn confirm_switch(&mut self, dirty: usize, to: &str, then: Then, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = Some(Modal::Confirm {
-            title: format!("Switch to {local}?"),
+            title: format!("Switch to {to}?"),
             body: format!(
-                "{dirty} uncommitted change{} move{} with you to {local}. If they clash with that branch, git refuses \
+                "{dirty} uncommitted change{} move{} with you to {to}. If they clash with that branch, git refuses \
                  and nothing changes.",
                 if dirty == 1 { "" } else { "s" },
                 if dirty == 1 { "s" } else { "" }
@@ -171,7 +211,7 @@ impl Workspace {
             files: Vec::new(),
             ok: "Switch",
             danger: false,
-            then: Then::Git(root, job),
+            then,
         });
         window.focus(&self.focus, cx);
         cx.notify();
@@ -225,7 +265,7 @@ impl Workspace {
                 .child(ui::icon(icon::CHANGES, 12., t.git.modified))
                 .child(format!("{dirty} uncommitted change{s} along to the branch you switch to"))
         });
-        let hint = "↑↓ select · Enter switch · Ctrl+Enter create · Esc";
+        let hint = crate::keys::sub("↑↓ select · Enter switch · Ctrl+Enter create · Esc");
         div()
             .w(z(560.))
             .h(h)

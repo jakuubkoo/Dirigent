@@ -29,7 +29,7 @@ fn with<T>(c: &Shared, f: impl FnOnce(&mut db::Client) -> Result<T, String>) -> 
     f(c.lock().map_err(|_| "Connection lost".to_string())?.as_mut().ok_or("Disconnected")?)
 }
 
-const FIELDS: [&str; 5] = ["Host", "Port", "User", "Password", "Database"];
+const FIELDS: [&str; 6] = ["Host", "Port", "User", "Password", "Database", "SSH tunnel"];
 
 enum Conn {
     Off,
@@ -61,7 +61,7 @@ pub struct DbPanel {
     from_saved: bool,
     /// Typed into since the last prefill: a project switch keeps the form.
     edited: bool,
-    fields: [LineEdit; 5],
+    fields: [LineEdit; 6],
     tls: db::Tls,
     /// Picked by hand: a host edit no longer picks it.
     tls_set: bool,
@@ -131,6 +131,7 @@ impl DbPanel {
                         pass: String::new(),
                         db: s.db.clone(),
                         tls: s.tls,
+                        ssh: s.ssh.clone(),
                     },
                     None => t.unwrap_or_else(|| Target {
                         host: "127.0.0.1".into(),
@@ -139,7 +140,7 @@ impl DbPanel {
                     }),
                 };
                 let port = t.port.to_string();
-                for (f, v) in p.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db]) {
+                for (f, v) in p.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db, &t.ssh]) {
                     *f = LineEdit::new(v.as_str());
                 }
                 (p.tls, p.tls_set, p.error) = (t.tls, p.from_saved, None);
@@ -149,7 +150,7 @@ impl DbPanel {
     }
 
     fn target(&self) -> Result<Target, String> {
-        let [host, port, user, pass, db] = &self.fields;
+        let [host, port, user, pass, db, ssh] = &self.fields;
         let port = port.text.trim();
         Ok(Target {
             host: host.text.trim().to_string(),
@@ -158,6 +159,7 @@ impl DbPanel {
             pass: pass.text.clone(),
             db: db.text.trim().to_string(),
             tls: self.tls,
+            ssh: ssh.text.trim().to_string(),
         })
     }
 
@@ -180,6 +182,8 @@ impl DbPanel {
         let wanted = t.db.clone();
         // The saved connection's password, unless one was typed over it.
         let key = (self.from_saved && t.pass.is_empty()).then(|| db::Saved::of(&t).key());
+        // A WSL project tunnels with the distro's ssh (its keys and config).
+        let dir = self.project.clone();
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -188,7 +192,7 @@ impl DbPanel {
                     if let Some(key) = key {
                         t.pass = crate::keyring::read(&key).await?.unwrap_or_default();
                     }
-                    let mut c = db::connect(&t)?;
+                    let mut c = db::connect(&t, dir.as_deref())?;
                     let dbs = c.databases()?;
                     Ok::<_, String>((c, dbs, t))
                 })
@@ -384,8 +388,11 @@ impl DbPanel {
             _ => match self.fields[self.field].key(ks, cx) {
                 Edit::Changed => {
                     self.edited = true;
-                    if self.field == 0 && !self.tls_set {
-                        self.tls = db::default_tls(self.fields[0].text.trim());
+                    if (self.field == 0 || self.field == 5) && !self.tls_set {
+                        self.tls = match self.fields[5].text.trim() {
+                            "" => db::default_tls(self.fields[0].text.trim()),
+                            _ => db::Tls::Off, // SSH encrypts it
+                        };
                     }
                     cx.notify();
                 }
@@ -400,7 +407,8 @@ impl DbPanel {
     fn form(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = theme::get();
         let connecting = matches!(self.conn, Conn::Connecting);
-        let local = db::is_local(self.fields[0].text.trim());
+        // Through SSH the data is encrypted on the way too.
+        let local = db::is_local(self.fields[0].text.trim()) || !self.fields[5].text.trim().is_empty();
         let source = if self.from_saved {
             Some(("Saved", KEYRING_HINT))
         } else if self.from_env {
@@ -507,6 +515,12 @@ impl DbPanel {
             .child(field(2, cx))
             .child(field(3, cx))
             .child(field(4, cx))
+            .child(div().flex().flex_col().gap(z(space::XS)).child(field(5, cx)).child(
+                div().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                    "Optional: user@server or a ~/.ssh/config host. Host and Port above are then as that server \
+                         sees them. Key or ssh-agent sign-in only.",
+                ),
+            ))
             .child(self.tls_row(cx))
             .when(!local && self.tls == db::Tls::Off, |d| {
                 d.child(notice(
@@ -678,7 +692,7 @@ impl Render for DbPanel {
             .border_b_1()
             .border_color(t.border.subtle)
             .child(div().size(z(7.)).rounded_full().bg(t.state.done))
-            .when(!db::is_local(&target.host) && target.tls == db::Tls::Off, |d| {
+            .when(!db::is_local(&target.host) && target.ssh.is_empty() && target.tls == db::Tls::Off, |d| {
                 d.child(
                     div()
                         .id("db-unencrypted")
@@ -686,14 +700,20 @@ impl Render for DbPanel {
                         .tooltip(tip("Unencrypted: TLS is off, the table data crosses the network in the clear")),
                 )
             })
-            .child(
+            .child({
+                let label = match target.ssh.as_str() {
+                    "" => format!("{}@{}:{}", target.user, target.host, target.port),
+                    ssh => format!("{}@{}:{} via {ssh}", target.user, target.host, target.port),
+                };
                 div()
+                    .id("db-target")
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_color(t.text.muted)
-                    .child(format!("{}@{}:{}", target.user, target.host, target.port)),
-            )
+                    .tooltip(tip(label.clone()))
+                    .child(label)
+            })
             .child(
                 icon_button("db-refresh", icon::REFRESH, "Refresh databases and tables")
                     .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.refresh(cx))),
@@ -827,8 +847,8 @@ impl TableView {
         let table = table.clone();
         match self.mode {
             Mode::Rows => {
-                let sql = db::page_sql(&self.db, &table, offset);
-                self.fetch(sql, cx, move |c, db, _| c.page(db, &table, offset), offset)
+                let sql = db::page_sql(&self.db, &table, &[], offset);
+                self.fetch(sql, cx, move |c, db, sql| c.page(db, &table, offset, sql), offset)
             }
             Mode::Columns | Mode::Indexes => {
                 let sql = match self.mode {
@@ -847,20 +867,25 @@ impl TableView {
         }
     }
 
-    /// Runs `f` off the UI thread and shows what it returns.
+    /// Runs `f` off the UI thread and shows what it returns (`f` may replace the statement `sql` it ran).
     fn fetch(
         &mut self,
         sql: String,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut db::Client, &str, &str) -> Result<db::Page, String> + Send + 'static,
+        f: impl FnOnce(&mut db::Client, &str, &mut String) -> Result<db::Page, String> + Send + 'static,
         offset: usize,
     ) {
         self.loading = true;
         cx.notify();
         let (client, db) = (self.client.clone(), self.db.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
-            let s = sql.clone();
-            let page = cx.background_executor().spawn(async move { with(&client, |c| f(c, &db, &s)) }).await;
+            let (page, sql) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut sql = sql;
+                    (with(&client, |c| f(c, &db, &mut sql)), sql)
+                })
+                .await;
             let _ = this.update(cx, |v, cx| {
                 v.loading = false;
                 v.ran = sql;
@@ -902,7 +927,7 @@ impl TableView {
                     None => Key::Ignored,
                 }
             } else {
-                area.key(&ks.key, ks.key_char.as_deref(), ctrl, shift)
+                area.key(&ks.key, crate::keys::text(ks).as_deref(), ctrl, shift)
             };
             match result {
                 Key::Ignored => return,
@@ -968,7 +993,7 @@ impl Render for TableView {
         let querying = self.query.is_some();
         let status = match (self.loading, &self.page) {
             (true, _) => "Running…".to_string(),
-            (false, None) => "Ctrl+Enter runs".to_string(),
+            (false, None) => crate::keys::sub("Ctrl+Enter runs").to_string(),
             (false, Some(Err(_))) => "Failed".to_string(),
             (false, Some(Ok(_))) if self.mode == Mode::Columns => match shown {
                 1 => "1 column".to_string(),
@@ -1098,7 +1123,7 @@ impl Render for TableView {
                                 .top(z(space::SM))
                                 .left(z(space::MD))
                                 .text_color(t.text.faint)
-                                .child("SELECT …  (Ctrl+Enter runs; read-only)"),
+                                .child(crate::keys::sub("SELECT …  (Ctrl+Enter runs; read-only)")),
                         )
                     }),
                 )

@@ -566,7 +566,7 @@ pub fn runtime_dir() -> PathBuf {
 
 /// `$XDG_RUNTIME_DIR` (else the temp dir).
 pub fn runtime_parent() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+    hook::attach::runtime_parent()
 }
 
 /// Removes runtime dirs left behind by app instances that are no longer running (crash, kill -9).
@@ -588,7 +588,10 @@ fn remove_stale_dirs(runtime: &Path) {
 
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+    // Signal 0 only checks: EPERM = it exists under another user.
+    // SAFETY: plain FFI call, no signal is sent.
+    let sent = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(windows)]
@@ -1282,6 +1285,8 @@ mod tests {
         let (wrappers, user) = (d.join("wrap"), d.join("user"));
         std::fs::create_dir_all(&wrappers).unwrap();
         std::fs::create_dir_all(&user).unwrap();
+        // macOS: the temp dir is under the /var → /private/var link, and zsh reports the real path.
+        let d = d.canonicalize().unwrap();
         for (name, body) in ZSH_WRAPPERS {
             std::fs::write(wrappers.join(name), body).unwrap();
         }

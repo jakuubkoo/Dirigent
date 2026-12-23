@@ -166,6 +166,8 @@ pub struct Settings {
     /// `terminal.ctrl_t_new_terminal`: Ctrl+T opens another terminal in the session; off, it reaches the shell and
     /// Claude Code (its task list toggle) as before.
     pub ctrl_t_new_terminal: bool,
+    /// `terminal.option_as_meta` (macOS): Option+key sends Meta (ESC + key) instead of the character Option makes.
+    pub option_as_meta: bool,
     /// `terminal.cursor`, `terminal.cursor_blink`: the default cursor; a program can still set its own.
     pub cursor: Cursor,
     pub cursor_blink: bool,
@@ -177,6 +179,9 @@ pub struct Settings {
     /// `terminal.history_on_disk`: history beyond the last few screens goes to a file (deleted with the session),
     /// so a full terminal costs under 1 MB of memory instead of ~30 MB.
     pub history_on_disk: bool,
+    /// `terminal.remote_fit_both`: a session shown on another machine too (remote mode) fits the smaller screen;
+    /// off, it takes the size of the side that typed or clicked last.
+    pub remote_fit_both: bool,
     pub notifications: Notifications,
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
@@ -259,11 +264,13 @@ impl Default for Settings {
             scrollback: 10_000,
             shell: Shell::Auto,
             ctrl_t_new_terminal: true,
+            option_as_meta: false,
             cursor: Cursor::Block,
             cursor_blink: false,
             line_height: 1.2,
             ansi: String::new(),
             history_on_disk: true,
+            remote_fit_both: true,
             notifications: Notifications::default(),
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
@@ -301,11 +308,13 @@ const KEYS: &[(&str, &[&str])] = &[
             "scrollback",
             "shell",
             "ctrl_t_new_terminal",
+            "option_as_meta",
             "cursor",
             "cursor_blink",
             "line_height",
             "ansi",
             "history_on_disk",
+            "remote_fit_both",
         ],
     ),
     ("notifications", &["needs_you", "done", "sound"]),
@@ -349,11 +358,13 @@ impl Settings {
                     "scrollback": s.scrollback,
                     "shell": s.shell,
                     "ctrl_t_new_terminal": s.ctrl_t_new_terminal,
+                    "option_as_meta": s.option_as_meta,
                     "cursor": s.cursor,
                     "cursor_blink": s.cursor_blink,
                     "line_height": s.line_height,
                     "ansi": s.ansi,
                     "history_on_disk": s.history_on_disk,
+                    "remote_fit_both": s.remote_fit_both,
                 },
                 "notifications": {
                     "needs_you": s.notifications.needs_you,
@@ -468,6 +479,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             |_| true,
         ),
         ctrl_t_new_terminal: g.get("terminal", "ctrl_t_new_terminal", d.ctrl_t_new_terminal, "true or false", |_| true),
+        option_as_meta: g.get("terminal", "option_as_meta", d.option_as_meta, "true or false", |_| true),
         cursor: g.get("terminal", "cursor", d.cursor, "\"block\", \"bar\" or \"underline\"", |_| true),
         cursor_blink: g.get("terminal", "cursor_blink", d.cursor_blink, "true or false", |_| true),
         line_height: g.get("terminal", "line_height", d.line_height, "a number 1–2", |n: &f32| {
@@ -481,6 +493,7 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             |a: &String| crate::theme::parse_ansi(a).is_some(),
         ),
         history_on_disk: g.get("terminal", "history_on_disk", d.history_on_disk, "true or false", |_| true),
+        remote_fit_both: g.get("terminal", "remote_fit_both", d.remote_fit_both, "true or false", |_| true),
         notifications: Notifications {
             needs_you: g.get("notifications", "needs_you", d.notifications.needs_you, "true or false", |_| true),
             done: g.get("notifications", "done", d.notifications.done, "true or false", |_| true),
@@ -844,6 +857,7 @@ mod tests {
             scrollback: 500,
             shell: Shell::GitBash,
             ctrl_t_new_terminal: false,
+            option_as_meta: true,
             notifications: Notifications { needs_you: false, done: true, sound: true },
             diff_mode: DiffMode::Split,
             cursor: Cursor::Underline,
@@ -851,6 +865,7 @@ mod tests {
             line_height: 1.5,
             ansi: ["#000000"; 16].join(" "),
             history_on_disk: false,
+            remote_fit_both: false,
             split_style: SplitStyle::Classic,
             diff_engine: DiffEngine::Word,
             comment_style: CommentStyle::Row,

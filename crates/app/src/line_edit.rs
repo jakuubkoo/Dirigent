@@ -108,7 +108,7 @@ impl LineEdit {
             self.paste(&text);
             return Edit::Changed;
         }
-        let (edit, copied) = self.key_with(&ks.key, ks.key_char.as_deref(), ctrl, ks.modifiers.shift);
+        let (edit, copied) = self.key_with(&ks.key, crate::keys::text(ks).as_deref(), ctrl, ks.modifiers.shift);
         if let Some(text) = copied {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }

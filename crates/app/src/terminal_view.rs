@@ -107,11 +107,19 @@ enum Press {
     Report(Button),
 }
 
+/// macOS: `terminal.option_as_meta` (set by the workspace whenever settings apply).
+pub static OPTION_AS_META: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Held over a link to make it clickable: Ctrl, Cmd on macOS (where Ctrl+click is a right click).
+fn link_mod(m: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") { m.platform } else { m.control }
+}
+
 fn mods(m: Modifiers) -> Mods {
     Mods { ctrl: m.control, alt: m.alt, shift: m.shift }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Banner {
     /// The tab had a Claude session before the restart; holds the exact command Enter will type.
     Resume(String),
@@ -276,6 +284,19 @@ impl TerminalView {
         self.blink_from = Instant::now();
         let ks = &ev.keystroke;
         let m = ks.modifiers;
+        // macOS: Cmd+C copies the selection, Cmd+V pastes text (Ctrl+V stays ^V for Claude Code's image paste); with
+        // Shift too, as Ctrl+Shift+C / V elsewhere.
+        #[cfg(target_os = "macos")]
+        if m.platform && !m.control && !m.alt && (ks.key.eq_ignore_ascii_case("c") || ks.key.eq_ignore_ascii_case("v"))
+        {
+            if ks.key.eq_ignore_ascii_case("c") {
+                self.copy(cx);
+            } else {
+                self.paste_clipboard(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if m.platform {
             return;
         }
@@ -286,10 +307,8 @@ impl TerminalView {
             && !m.shift
         {
             self.set_banner(None, cx);
-            if matches!(banner, Banner::Resume(_)) && ks.key == "enter" {
-                let id = cx.entity_id();
-                let _ = self.workspace.update(cx, |w, cx| w.resume(id, cx));
-            }
+            let (id, resume) = (cx.entity_id(), matches!(banner, Banner::Resume(_)) && ks.key == "enter");
+            let _ = self.workspace.update(cx, |w, cx| w.banner_answered(id, resume, cx));
             cx.notify();
             cx.stop_propagation();
             return;
@@ -342,8 +361,19 @@ impl TerminalView {
             return;
         }
         let mode = *self.session.term.lock().mode(); // keys go to the program: its modes
-        let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift };
-        if let Some(mut bytes) = encode(&ks.key, ks.key_char.as_deref(), mods, mode.contains(TermMode::APP_CURSOR)) {
+        // macOS: Option makes characters (Czech `@`, `[`, `{`, `~`; `∫` for Option+B): one it made is typed as it is,
+        // not sent as Alt+key (ESC + it). Option still is Alt where it changes nothing (arrows, Enter, Backspace).
+        // With `terminal.option_as_meta` it is Meta instead: ESC + the key itself.
+        let composed = cfg!(target_os = "macos")
+            && m.alt
+            && ks.key.chars().count() == 1
+            && ks.key_char.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case(&ks.key));
+        let meta = composed && OPTION_AS_META.load(std::sync::atomic::Ordering::Relaxed);
+        let plain_key = if m.shift { ks.key.to_uppercase() } else { ks.key.clone() };
+        let typed = crate::keys::text(ks);
+        let text = if meta { Some(plain_key.as_str()) } else { typed.as_deref() };
+        let mods = Mods { ctrl: m.control, alt: m.alt && (meta || !composed), shift: m.shift };
+        if let Some(mut bytes) = encode(&ks.key, text, mods, mode.contains(TermMode::APP_CURSOR)) {
             if self.unix && bytes == [0x08] && ks.key == "backspace" {
                 bytes = vec![0x17];
             }
@@ -518,6 +548,7 @@ impl TerminalView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.reclaim(); // a click here, like typing, can take the size back from the other machine
         window.focus(&self.focus, cx);
         if self.session.is_exited() {
             return;
@@ -525,7 +556,7 @@ impl TerminalView {
         let (col, row, side, _) = self.cell_at(ev.position);
         let m = ev.modifiers;
         // Ctrl+click on a link is always ours, also while the app takes the mouse.
-        if m.control
+        if link_mod(&m)
             && ev.button == MouseButton::Left
             && let Some(link) = self.link_at(ev.position, true)
         {
@@ -688,7 +719,7 @@ impl TerminalView {
         if self.press.is_some() {
             return; // the element's window listener has it
         }
-        self.pointer = Some((ev.position, ev.modifiers.control));
+        self.pointer = Some((ev.position, link_mod(&ev.modifiers)));
         let mode = *self.session.shown().lock().mode();
         if mode.contains(TermMode::MOUSE_MOTION) && !ev.modifiers.shift {
             let (col, row, side, _) = self.cell_at(ev.position);
@@ -699,16 +730,16 @@ impl TerminalView {
                 }
             }
         }
-        let link = self.link_at(ev.position, ev.modifiers.control);
+        let link = self.link_at(ev.position, link_mod(&ev.modifiers));
         self.set_hover(link, cx);
     }
 
     /// Ctrl pressed / released over the grid: paths start / stop being links.
     fn modifiers_changed(&mut self, ev: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some((pos, ctrl)) = self.pointer else { return };
-        if ctrl != ev.modifiers.control {
-            self.pointer = Some((pos, ev.modifiers.control));
-            let link = self.link_at(pos, ev.modifiers.control);
+        if ctrl != link_mod(&ev.modifiers) {
+            self.pointer = Some((pos, link_mod(&ev.modifiers)));
+            let link = self.link_at(pos, link_mod(&ev.modifiers));
             self.set_hover(link, cx);
         }
     }

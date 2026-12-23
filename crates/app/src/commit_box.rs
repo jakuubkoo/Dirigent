@@ -119,7 +119,7 @@ impl CommitBox {
                 None => Key::Ignored,
             }
         } else {
-            self.area.key(&ks.key, ks.key_char.as_deref(), ctrl, shift)
+            self.area.key(&ks.key, crate::keys::text(ks).as_deref(), ctrl, shift)
         };
         match result {
             Key::Ignored => return,
@@ -141,6 +141,7 @@ impl Render for CommitBox {
         let p = &self.props;
         let idle =
             empty && !focused && !self.amend && !self.generating && p.staged == 0 && p.agent_files.unwrap_or(0) == 0;
+        let placeholder = if self.amend { "Amended message" } else { crate::keys::sub("Message (Ctrl+Enter commits)") };
         let editor = ui::text_area_box(
             "commit-message",
             &self.area,
@@ -157,13 +158,7 @@ impl Render for CommitBox {
         .key_context("CommitBox")
         .on_key_down(cx.listener(Self::key))
         .when(empty && !focused, |d| {
-            d.child(
-                div().absolute().top(z(space::SM)).left(z(space::MD)).text_color(t.text.faint).child(if self.amend {
-                    "Amended message"
-                } else {
-                    "Message (Ctrl+Enter commits)"
-                }),
-            )
+            d.child(div().absolute().top(z(space::SM)).left(z(space::MD)).text_color(t.text.faint).child(placeholder))
         });
         let p = &self.props;
         let ws = self.workspace.clone();
@@ -230,9 +225,11 @@ impl Render for CommitBox {
                     .when(!can, |d| d.cursor_not_allowed())
                     .child(label)
                     .tooltip(tip(if scope_agent {
-                        "Commit only this session's agent files (asks first; Ctrl+Enter). All shows every change."
+                        crate::keys::sub(
+                            "Commit only this session's agent files (asks first; Ctrl+Enter). All shows every change.",
+                        )
                     } else {
-                        "Commit the staged changes (Ctrl+Enter)"
+                        crate::keys::sub("Commit the staged changes (Ctrl+Enter)")
                     }))
                     .on_click(move |_: &ClickEvent, window, cx| {
                         if can {

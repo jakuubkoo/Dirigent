@@ -26,6 +26,8 @@ pub struct SearchPanel {
     pub query: Query,
     edit: LineEdit,
     root: Option<PathBuf>,
+    /// The results came from the host's session (remote mode): open there.
+    remote: bool,
     results: Vec<FileHits>,
     /// Flattened list: (file, None) = its header, (file, Some(hit)).
     rows: Vec<(usize, Option<usize>)>,
@@ -50,6 +52,7 @@ impl SearchPanel {
             query: Query::default(),
             edit: LineEdit::new(""),
             root: None,
+            remote: false,
             results: Vec::new(),
             rows: Vec::new(),
             hits: 0,
@@ -104,6 +107,32 @@ impl SearchPanel {
         let (ws, cancel) = (self.workspace.clone(), self.cancel.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
+            let query = this.update(cx, |p, _| p.query.clone()).ok();
+            let remote = query.and_then(|q| ws.update(cx, |w, _| w.remote_search(&q)).ok().flatten());
+            let _ = this.update(cx, |p, _| p.remote = remote.is_some());
+            if let Some(rx) = remote {
+                let found = rx.recv().await.ok();
+                let _ = this.update(cx, |p, cx| {
+                    p.running = false;
+                    if let Some(f) = found {
+                        (p.capped, p.error) = (f.capped, f.error);
+                        let batch = f
+                            .files
+                            .into_iter()
+                            .map(|(rel, hits)| FileHits {
+                                rel,
+                                hits: hits
+                                    .into_iter()
+                                    .map(|(line, text, a, b)| git::search::Hit { line, text, range: a..b })
+                                    .collect(),
+                            })
+                            .collect();
+                        p.add(batch, cx);
+                    }
+                    cx.notify();
+                });
+                return;
+            }
             let Ok(Some((root, files))) = ws.update(cx, |w, cx| w.project_files(false, cx)) else {
                 let _ = this.update(cx, |p, cx| {
                     (p.running, p.error) = (false, Some("No project: open a session first".into()));
@@ -162,6 +191,15 @@ impl SearchPanel {
 
     /// Opens row `ix` (a header opens the file, a hit the file at its line with the match marked).
     fn open(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote {
+            let Some(&(f, hit)) = self.rows.get(ix) else { return };
+            let line = hit.map(|h| self.results[f].hits[h].line);
+            let (rel, ws) = (self.results[f].rel.clone(), self.workspace.clone());
+            window.defer(cx, move |window, cx| {
+                let _ = ws.update(cx, |w, cx| w.remote_open(Some(rel), line, window, cx));
+            });
+            return;
+        }
         let (Some(root), Some(&(f, hit))) = (&self.root, self.rows.get(ix)) else { return };
         let file = &self.results[f];
         let path = root.join(&file.rel);
@@ -225,7 +263,9 @@ impl Render for SearchPanel {
         };
         let status = match (&self.error, self.running, self.hits) {
             (Some(e), ..) => e.clone(),
-            (None, _, _) if self.query.text.is_empty() => "Type to search the project's files (Ctrl+Shift+F)".into(),
+            (None, _, _) if self.query.text.is_empty() => {
+                crate::keys::sub("Type to search the project's files (Ctrl+Shift+F)").into()
+            }
             (None, true, 0) => "Searching…".into(),
             (None, running, n) => format!(
                 "{n} result{} in {} file{}{}{}",

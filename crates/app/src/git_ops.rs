@@ -189,8 +189,16 @@ impl Job {
     }
 }
 
+/// A new worktree at `path` on the new branch `branch` from `base`.
+pub fn add_worktree(root: &std::path::Path, branch: &str, path: &std::path::Path, base: &str) -> Result<(), String> {
+    if !write::valid_branch(root, branch) {
+        return Err(format!("Not a valid branch name: {branch:?}"));
+    }
+    write::worktree_add(root, branch, path, base).map_err(|e| e.to_string())
+}
+
 /// Push, or publish when the branch has no upstream yet.
-fn push(root: &std::path::Path, cancel: &Cancel) -> Result<Done, GitError> {
+pub fn push(root: &std::path::Path, cancel: &Cancel) -> Result<Done, GitError> {
     // A deleted remote branch is never published again from here (only `Republish`, which asks first).
     if remote::upstream_gone(root) {
         return Err(GitError::Failed(GONE.into()));
