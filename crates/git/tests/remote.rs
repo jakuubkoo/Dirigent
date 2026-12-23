@@ -124,7 +124,9 @@ fn publish_sets_upstream_and_push() {
     assert_eq!(remote::last_commit(&s.mine).0, "y.txt");
     // Windows: git stores `C:/Users/runneradmin/…`, the test's `%TEMP%` is the 8.3 form `C:\Users\RUNNER~1\…`.
     let url = remote::push_url(&s.mine, "origin").unwrap();
-    assert_eq!(git::root_key(&url), git::root_key(&s.bare.to_string_lossy()));
+    // macOS: git resolves the temp dir's /var link to /private/var.
+    let bare = if cfg!(target_os = "macos") { s.bare.canonicalize().unwrap() } else { s.bare.clone() };
+    assert_eq!(git::root_key(&url), git::root_key(&bare.to_string_lossy()));
 }
 
 #[test]

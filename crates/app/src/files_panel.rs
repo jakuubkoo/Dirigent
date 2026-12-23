@@ -1368,7 +1368,7 @@ impl FileView {
             }
         }
         let force = ks.key == "space" && m.control && !m.shift && !m.alt;
-        let ctrl = m.control && crate::keys::ctrl(ks);
+        let ctrl = crate::keys::primary(m) && crate::keys::ctrl(ks);
         match (ks.key.as_str(), ctrl) {
             _ if force => {}
             ("s", true) if !m.shift && !m.alt => {
@@ -1380,7 +1380,7 @@ impl FileView {
                     e.buf.paste(&text);
                 }
             }
-            _ => match e.buf.key(&ks.key, ks.key_char.as_deref(), ctrl, m.shift, page) {
+            _ => match e.buf.key(&ks.key, crate::keys::text(ks).as_deref(), ctrl, m.shift, page) {
                 EditKey::Ignored => return false,
                 EditKey::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                 EditKey::Changed | EditKey::Moved => {}
@@ -1935,8 +1935,8 @@ impl Render for FileView {
         });
         let hint = match &self.editor {
             Some(e) if e.compare.is_some() => "Esc back to the editor",
-            Some(_) => "Ctrl+S save · Ctrl+W close tab · Esc terminal",
-            None => "Ctrl+W close tab · Esc terminal",
+            Some(_) => crate::keys::sub("Ctrl+S save · Ctrl+W close tab · Esc terminal"),
+            None => crate::keys::sub("Ctrl+W close tab · Esc terminal"),
         };
         let header = ui::overlay_header()
             .child(ui::file_glyph(&name, 14., ui::icon(ui::file_icon(&name), 14., icon_color)))
@@ -2025,10 +2025,10 @@ impl Render for FileView {
                         }
                         cx.stop_propagation();
                     } else if ks.key == "w"
-                        && ks.modifiers.control
+                        && crate::keys::primary(&ks.modifiers)
                         && !ks.modifiers.shift
                         && !ks.modifiers.alt
-                        && !ks.modifiers.platform
+                        && !(ks.modifiers.control && ks.modifiers.platform)
                     {
                         // Its file tab (Ctrl+Shift+W stays the session's).
                         let id = me.entity_id();
@@ -2315,21 +2315,24 @@ impl FileView {
                     .flex()
                     .items_center()
                     .gap(z(space::XXS))
-                    .child(tool("zoom-out", icon::ZOOM_OUT, "Zoom out (Ctrl+-)", scale > ZOOM_MIN).on_click(
-                        cx.listener(|v, _: &ClickEvent, _, cx| {
-                            v.zoom_image(Some(-1), cx);
-                        }),
-                    ))
-                    .child(tool("zoom-fit", icon::RESTART, "Fit to view (Ctrl+0)", self.zoom.is_some()).on_click(
-                        cx.listener(|v, _: &ClickEvent, _, cx| {
-                            v.zoom_image(None, cx);
-                        }),
-                    ))
-                    .child(tool("zoom-in", icon::ZOOM_IN, "Zoom in (Ctrl+=)", scale < ZOOM_MAX).on_click(cx.listener(
-                        |v, _: &ClickEvent, _, cx| {
-                            v.zoom_image(Some(1), cx);
-                        },
-                    )))
+                    .child(
+                        tool("zoom-out", icon::ZOOM_OUT, crate::keys::sub("Zoom out (Ctrl+-)"), scale > ZOOM_MIN)
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                                v.zoom_image(Some(-1), cx);
+                            })),
+                    )
+                    .child(
+                        tool("zoom-fit", icon::RESTART, crate::keys::sub("Fit to view (Ctrl+0)"), self.zoom.is_some())
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                                v.zoom_image(None, cx);
+                            })),
+                    )
+                    .child(
+                        tool("zoom-in", icon::ZOOM_IN, crate::keys::sub("Zoom in (Ctrl+=)"), scale < ZOOM_MAX)
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                                v.zoom_image(Some(1), cx);
+                            })),
+                    )
                     .child(
                         div()
                             .id("zoom-actual")

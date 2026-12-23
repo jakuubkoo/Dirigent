@@ -320,9 +320,9 @@ impl Workspace {
             "down" => moved(p, p.sel + 1),
             "pageup" => moved(p, p.sel.saturating_sub(PAGE)),
             "pagedown" => moved(p, p.sel + PAGE),
-            "enter" => return self.picker_open(None, m.shift, m.control, window, cx),
+            "enter" => return self.picker_open(None, m.shift, crate::keys::primary(&m), window, cx),
             "tab" => self.picker_complete(cx),
-            "c" if m.control && m.shift => p.claude = !p.claude,
+            "c" if crate::keys::primary(&m) && m.shift => p.claude = !p.claude,
             _ => {
                 if p.edit.key(ks, cx) == Edit::Changed {
                     self.refilter(cx);
@@ -520,9 +520,9 @@ impl Workspace {
                 let view = self.terminal(id);
                 let mut v = Vec::new();
                 if view.is_some_and(|v| v.read(cx).has_selection()) {
-                    v.push(("copy", "Copy".into(), "Ctrl+Shift+C"));
+                    v.push(("copy", "Copy".into(), crate::keys::sub("Ctrl+Shift+C")));
                 }
-                v.push(("paste", "Paste".into(), "Ctrl+Shift+V"));
+                v.push(("paste", "Paste".into(), crate::keys::sub("Ctrl+Shift+V")));
                 v.push(("select_all", "Select all".into(), ""));
                 v
             }
@@ -843,7 +843,7 @@ impl Workspace {
             .text_color(if p.claude { t.text.primary } else { t.text.muted })
             .child(ui::check_box(p.claude))
             .child("Start claude")
-            .tooltip(ui::tip("Start claude in the new session (Ctrl+Shift+C; Shift+Enter for once)"))
+            .tooltip(ui::tip(crate::keys::sub("Start claude in the new session (Ctrl+Shift+C; Shift+Enter for once)")))
             .on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
                 if let Some(Modal::Picker(p)) = &mut w.modal {
                     p.claude = !p.claude;
@@ -946,7 +946,9 @@ impl Workspace {
                         } else if on_session {
                             "↑↓ select · Enter resume this session · Esc"
                         } else {
-                            "↑↓ select · Enter set up… · Ctrl+Enter open now · Shift+Enter with claude · Tab · Esc"
+                            crate::keys::sub(
+                                "↑↓ select · Enter set up… · Ctrl+Enter open now · Shift+Enter with claude · Tab · Esc",
+                            )
                         },
                     ))
                     .map(|d| {
@@ -1005,7 +1007,7 @@ fn picker_row(p: &Picker, i: usize, now: i64, cx: &mut Context<Workspace>) -> An
             }
         }))
         .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
-            w.picker_open(Some(i), ev.modifiers().shift, ev.modifiers().control, window, cx)
+            w.picker_open(Some(i), ev.modifiers().shift, crate::keys::primary(&ev.modifiers()), window, cx)
         }));
     match &p.rows[i] {
         PickRow::Project { name, hl, path, branch, last_used, pinned, auto, .. } => {

@@ -406,6 +406,16 @@ fn overlay(base: &mut Value, user: &Value, path: &str, file: &str, notes: &mut V
 }
 
 /// A project's color: palette index `ix` (wraps), so it follows the theme.
+/// A color sent as 0xRRGGBB (remote mode's project colors) and back.
+pub fn unpack(c: u32) -> Rgba {
+    gpui::rgb(c)
+}
+
+pub fn pack(c: Rgba) -> u32 {
+    let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
+}
+
 pub fn project_color(ix: usize) -> Rgba {
     let p = &get().project;
     p[ix % p.len()]

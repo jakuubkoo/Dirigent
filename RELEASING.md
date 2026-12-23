@@ -24,6 +24,9 @@ Versions follow [semver](https://semver.org). There is one version for everythin
    `packaging/windows/dirigent.iss`). It adds `dirigent-X.Y.Z-x86_64-windows.zip`,
    `dirigent-X.Y.Z-x86_64-windows-setup.exe` and their `SHA256SUMS` lines to that release. A failed Windows build doesn't hold back the Linux release or apt. Actions → the run → "Re-run
    failed jobs" adds the zip later (it builds the tag again, so a bug in the code needs the next patch release).
+   The macOS arm64 `Dirigent.app` (ad-hoc signed, `scripts/build-macos-app.sh`) goes in as
+   `dirigent-X.Y.Z-arm64-macos.tar.gz` the same way, with its `SHA256SUMS` line; it doesn't hold back the others
+   either.
 
 The same run attaches `dirigent_X.Y.Z_amd64.deb` to the release. It then rebuilds the APT repository on GitHub
 Pages from the `.deb`s of the last 5 releases and signs it with the repository key. Re-running the workflow by hand

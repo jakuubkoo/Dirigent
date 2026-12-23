@@ -7,6 +7,7 @@ pub mod links;
 pub mod mouse;
 pub mod osc7;
 pub mod select;
+pub mod snapshot;
 pub mod spill;
 
 use std::io::{Read, Write};
@@ -144,6 +145,67 @@ pub fn set_reported_colors(fg: [u8; 3], bg: [u8; 3]) {
 
 type Shared = Arc<FairMutex<Term<Listener>>>;
 
+/// What an attached viewer gets after its snapshot, in order: the PTY's output and the grid's size changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Feed {
+    Out(Vec<u8>),
+    Resize(Size),
+    /// The screen as the session has it now (`snapshot::redraw`), drawn over whatever the viewer shows: after a
+    /// resize, and now and then (`Viewer::redraw`), so a viewer that drifted comes back.
+    Redraw(Vec<u8>),
+}
+
+/// Viewers' queues. Locked around parsing a chunk and around a resize, so a snapshot taken under it is exact.
+type Taps = Arc<Mutex<Vec<async_channel::Sender<Feed>>>>;
+
+/// Chunks a viewer may fall behind by before it is dropped (it attaches again for a new snapshot).
+const TAP_QUEUE: usize = 4096;
+
+/// A `Send` handle on a session for an attached viewer's thread.
+#[derive(Clone)]
+pub struct Viewer {
+    term: Shared,
+    taps: Taps,
+    writer: Writer,
+}
+
+impl Viewer {
+    /// The grid's size and contents now (`snapshot::snapshot`), then everything after it. The queue closes when the
+    /// shell exits or the viewer falls `TAP_QUEUE` chunks behind.
+    pub fn subscribe(&self) -> (Size, Vec<u8>, async_channel::Receiver<Feed>) {
+        let mut taps = self.taps.lock().unwrap();
+        let term = self.term.lock();
+        let size =
+            Size { cols: term.columns() as u16, rows: term.screen_lines() as u16, cell_width: 0, cell_height: 0 };
+        let snap = snapshot::snapshot(&term);
+        drop(term);
+        let (tx, rx) = async_channel::bounded(TAP_QUEUE);
+        taps.push(tx);
+        (size, snap, rx)
+    }
+
+    /// Input from the viewer, as if typed here.
+    pub fn write(&self, bytes: &[u8]) {
+        let mut w = self.writer.lock().unwrap();
+        let _ = w.write_all(bytes).and_then(|_| w.flush());
+    }
+
+    /// Sends viewers the screen as it is now, between the output before and after it (`Feed::Redraw`).
+    /// ponytail: every viewer of the session gets it, not only the one that asked.
+    pub fn redraw(&self) {
+        let mut taps = self.taps.lock().unwrap();
+        let screen = snapshot::redraw(&self.term.lock());
+        tap(&mut taps, Feed::Redraw(screen));
+    }
+}
+
+/// Sends `feed` to every viewer; drops the ones that are gone or too far behind.
+fn tap(taps: &mut Vec<async_channel::Sender<Feed>>, feed: Feed) {
+    if !taps.is_empty() {
+        taps.retain(|t| t.try_send(feed.clone()).is_ok());
+    }
+}
+
 pub struct Session {
     /// The live terminal. What the UI draws, selects and searches is `shown()`.
     pub term: Shared,
@@ -168,6 +230,16 @@ pub struct Session {
     /// Taken by whoever ends the process: the reader thread on EOF (reaps), or Drop (kills + reaps).
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     size: Arc<Mutex<Size>>,
+    taps: Taps,
+    /// The size this side's UI last asked for.
+    wanted: Mutex<Option<Size>>,
+    /// An attached viewer's columns and rows (`resize_for_viewer`) and whether the terminal fits both sides (the
+    /// smaller of each), else it has the viewer's size until this side types or clicks. ponytail: one viewer; with
+    /// several the last one's size counts.
+    viewer_size: Mutex<Option<(u16, u16, bool)>>,
+    /// A session mirrored from another machine (`remote`): resizing asks the host, whose answer arrives as
+    /// `Feed::Resize`.
+    ask_resize: Option<Box<dyn Fn(Size) + Send + Sync>>,
 }
 
 /// Extras for `spawn_command_with`; the defaults are `spawn_command`'s behavior.
@@ -234,8 +306,9 @@ impl Session {
 
         let (tx, wakeups) = async_channel::bounded(1);
         let spill: Arc<Mutex<Option<spill::Spill>>> = Arc::default();
-        let (term2, flags2, child2, writer2, spill2) =
-            (term.clone(), flags.clone(), child.clone(), writer.clone(), spill.clone());
+        let taps: Taps = Arc::default();
+        let (term2, flags2, child2, writer2, spill2, taps2) =
+            (term.clone(), flags.clone(), child.clone(), writer.clone(), spill.clone(), taps.clone());
         thread::Builder::new().name("pty-reader".into()).spawn(move || {
             let mut parser: Processor = Processor::new();
             let mut buf = vec![0u8; 64 * 1024];
@@ -267,7 +340,12 @@ impl Session {
                     answer(&flags2, &writer2, &buf[..n]);
                 }
                 // Lock held only while parsing this chunk, never while the UI shapes/paints.
+                let mut taps = taps2.lock().unwrap();
                 spill::feed(&term2, &mut parser, &spill2, &buf[..n]);
+                if !taps.is_empty() {
+                    tap(&mut taps, Feed::Out(buf[..n].to_vec()));
+                }
+                drop(taps);
                 // Hidden sessions wake the UI only on the unread flip, so background floods cost the UI nothing.
                 let wake = flags2.visible.load(Ordering::Acquire) || !flags2.unread.swap(true, Ordering::AcqRel);
                 if wake || moved {
@@ -284,7 +362,8 @@ impl Session {
                 *flags2.exit_code.lock().unwrap() = child.wait().ok().map(|s| s.exit_code());
             }
             flags2.exited.store(true, Ordering::Release);
-            // dropping `tx` closes the channel = exit notification
+            // dropping `tx` closes the channel = exit notification; dropping the taps ends the viewers' queues
+            taps2.lock().unwrap().clear();
         })?;
 
         let master = Arc::new(Mutex::new(Some(pair.master)));
@@ -304,7 +383,125 @@ impl Session {
             master,
             child,
             size: size_shared,
+            taps,
+            wanted: Mutex::new(Some(size)),
+            viewer_size: Mutex::new(None),
+            ask_resize: None,
         })
+    }
+
+    /// A session running on another machine: `feed` brings its output and size changes (the first `Out` its
+    /// snapshot), `input` takes what is typed here, `ask_resize` asks the host for another size. No process here:
+    /// the session ends when `feed` closes. Queries in the output (cursor position, colors) are the host's to answer.
+    pub fn remote(
+        size: Size,
+        feed: async_channel::Receiver<Feed>,
+        input: Box<dyn Write + Send>,
+        ask_resize: Box<dyn Fn(Size) + Send + Sync>,
+    ) -> std::io::Result<Self> {
+        let writer: Writer = Arc::new(Mutex::new(input));
+        let size_shared = Arc::new(Mutex::new(size));
+        let (title, clipboard) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let listener = Listener {
+            writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            size: size_shared.clone(),
+            title: title.clone(),
+            clipboard: clipboard.clone(),
+        };
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener)));
+        let flags = Arc::new(Flags::default());
+        let (tx, wakeups) = async_channel::bounded(1);
+        let (term2, flags2, size2) = (term.clone(), flags.clone(), size_shared.clone());
+        thread::Builder::new().name("remote-reader".into()).spawn(move || {
+            let mut parser: Processor = Processor::new();
+            while let Ok(f) = feed.recv_blocking() {
+                match f {
+                    Feed::Out(bytes) => {
+                        flags2.output.fetch_add(1, Ordering::Relaxed);
+                        parser.advance(&mut *term2.lock(), &bytes);
+                    }
+                    Feed::Resize(s) => {
+                        // The host's grid with this side's cell size.
+                        let mut cur = size2.lock().unwrap();
+                        *cur = Size { cols: s.cols, rows: s.rows, ..*cur };
+                        let s = *cur;
+                        drop(cur);
+                        term2.lock().resize(s);
+                    }
+                    Feed::Redraw(screen) => {
+                        flags2.output.fetch_add(1, Ordering::Relaxed);
+                        // A fresh parser: whatever it held (a sequence cut at a chunk's end, a synchronized update)
+                        // belongs to the screen this one replaces.
+                        parser = Processor::new();
+                        parser.advance(&mut *term2.lock(), &screen);
+                    }
+                }
+                let wake = flags2.visible.load(Ordering::Acquire) || !flags2.unread.swap(true, Ordering::AcqRel);
+                if wake && let Err(TrySendError::Closed(())) = tx.try_send(()) {
+                    break;
+                }
+            }
+            flags2.exited.store(true, Ordering::Release);
+        })?;
+        Ok(Self {
+            term,
+            spill: Arc::default(),
+            view: Mutex::new(None),
+            pinned: AtomicBool::new(false),
+            view_seq: AtomicU64::new(0),
+            wakeups,
+            title,
+            clipboard,
+            flags,
+            writer,
+            master: Arc::new(Mutex::new(None)),
+            child: Arc::new(Mutex::new(None)),
+            size: size_shared,
+            taps: Arc::default(),
+            wanted: Mutex::new(None),
+            viewer_size: Mutex::new(None),
+            ask_resize: Some(ask_resize),
+        })
+    }
+
+    /// A handle for an attached viewer's thread.
+    pub fn viewer(&self) -> Viewer {
+        Viewer { term: self.term.clone(), taps: self.taps.clone(), writer: self.writer.clone() }
+    }
+
+    /// A viewer elsewhere has this many columns and rows (None: it left). `fit_both`: the terminal takes the smaller
+    /// of each side; else the viewer's size, until something is typed or clicked here.
+    pub fn resize_for_viewer(&self, viewer: Option<(u16, u16)>, fit_both: bool) -> bool {
+        *self.viewer_size.lock().unwrap() = viewer.filter(|&(c, r)| c > 0 && r > 0).map(|(c, r)| (c, r, fit_both));
+        let want = self.wanted.lock().unwrap().unwrap_or_else(|| self.size());
+        self.resize_now(self.fit(want))
+    }
+
+    /// `want` with an attached viewer's size applied.
+    fn fit(&self, want: Size) -> Size {
+        match *self.viewer_size.lock().unwrap() {
+            Some((c, r, true)) => Size { cols: want.cols.min(c), rows: want.rows.min(r), ..want },
+            Some((c, r, false)) => Size { cols: c, rows: r, ..want },
+            None => want,
+        }
+    }
+
+    /// Typed or clicked here: a viewer elsewhere that took the size (`resize_for_viewer` without `fit_both`) gives it
+    /// back; a session mirrored from another machine asks its host for this side's size again.
+    pub fn reclaim(&self) {
+        let Some(want) = *self.wanted.lock().unwrap() else { return };
+        match &self.ask_resize {
+            Some(ask) if self.size() != want => ask(want),
+            Some(_) => {}
+            None => {
+                let mut v = self.viewer_size.lock().unwrap();
+                if v.is_some_and(|(_, _, fit)| !fit) {
+                    *v = None;
+                    drop(v);
+                    self.resize_now(want);
+                }
+            }
+        }
     }
 
     /// Answers a prompt once: when `needle` (whitespace ignored, escapes stripped) appears in the output before
@@ -430,13 +627,31 @@ impl Session {
         true
     }
 
+    /// Typed input.
     pub fn write(&self, bytes: &[u8]) {
+        self.reclaim();
         let mut w = self.writer.lock().unwrap();
         let _ = w.write_all(bytes).and_then(|_| w.flush());
     }
 
-    /// Resizes PTY and grid; returns false (no-op) when nothing changed.
+    /// Resizes PTY and grid (a remote session: asks the host); returns false (no-op) when nothing changed.
     pub fn resize(&self, new: Size) -> bool {
+        if new.cols == 0 || new.rows == 0 {
+            return false;
+        }
+        let before = self.wanted.lock().unwrap().replace(new);
+        match &self.ask_resize {
+            // The host answers with the size that fits both sides, maybe smaller than this one: ask once per change.
+            Some(ask) if before != Some(new) => {
+                ask(new);
+                true
+            }
+            Some(_) => false,
+            None => self.resize_now(self.fit(new)),
+        }
+    }
+
+    fn resize_now(&self, new: Size) -> bool {
         let mut cur = self.size.lock().unwrap();
         if *cur == new || new.cols == 0 || new.rows == 0 {
             return false;
@@ -445,7 +660,18 @@ impl Session {
         drop(cur);
         // A history view is replayed again at the new width (the find bar may be searching it), as far up as it was.
         let was = self.view.lock().unwrap().take().map(|v| v.lock().grid().display_offset());
-        self.term.lock().resize(new);
+        // Viewers get the size change between the output before and after it, like the grid.
+        let mut taps = self.taps.lock().unwrap();
+        let mut term = self.term.lock();
+        term.resize(new);
+        if !taps.is_empty() {
+            // The program redraws for the new size relative to the grid it reflowed: the viewer gets that grid too.
+            let screen = snapshot::redraw(&term);
+            tap(&mut taps, Feed::Resize(new));
+            tap(&mut taps, Feed::Redraw(screen));
+        }
+        drop(term); // `open_history` locks it
+        drop(taps);
         if let Some(offset) = was
             && self.open_history()
             && let Some(v) = self.view.lock().unwrap().as_ref()
@@ -540,21 +766,33 @@ impl Session {
     }
 
     /// The name of the program in the terminal's foreground (the shell at its prompt, else what it runs: `vim`,
-    /// `htop`, ...). None once the shell exited, and where it can't be read (off Linux).
+    /// `htop`, ...). None once the shell exited, and where it can't be read (Windows).
     pub fn foreground_name(&self) -> Option<String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if self.is_exited() {
                 return None;
             }
             let pid = self.master.lock().unwrap().as_ref()?.process_group_leader()?;
-            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-            let name = comm.trim();
-            (!name.is_empty()).then(|| name.to_string())
+            let name = process_name(pid)?;
+            (!name.is_empty()).then_some(name)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn process_name(pid: i32) -> Option<String> {
+    Some(std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn process_name(pid: i32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; proc_name returns how many bytes it wrote (0: no such process).
+    let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
 }
 
 impl Drop for Session {
@@ -625,10 +863,85 @@ mod tests {
         }
     }
 
+    /// Collects what a remote session's user types.
+    struct Typed(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Typed {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remote_session_mirrors_its_feed_and_asks_the_host_to_resize() {
+        let (tx, rx) = async_channel::unbounded();
+        let (typed, asked) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let asked2 = asked.clone();
+        let s = Session::remote(
+            SIZE,
+            rx,
+            Box::new(Typed(typed.clone())),
+            Box::new(move |z| asked2.lock().unwrap().push(z)),
+        )
+        .unwrap();
+        s.set_visible(true);
+        tx.send_blocking(Feed::Out(b"hello".to_vec())).unwrap();
+        wait_until("output", || grid_text(&s).contains("hello"));
+        let small = Size { cols: 20, ..SIZE };
+        assert!(s.resize(small));
+        assert_eq!(*asked.lock().unwrap(), [small], "asked the host");
+        assert_eq!(s.term.lock().columns(), 40, "the grid waits for the host");
+        tx.send_blocking(Feed::Resize(Size { cols: 20, rows: 5, cell_width: 0, cell_height: 0 })).unwrap();
+        wait_until("resize", || s.term.lock().columns() == 20);
+        assert_eq!(s.size(), small, "the host's grid, this side's cells");
+        s.write(b"x");
+        assert_eq!(*typed.lock().unwrap(), b"x");
+        // The host is smaller: its size is shown, and the same size isn't asked for again.
+        tx.send_blocking(Feed::Resize(Size { cols: 15, rows: 5, cell_width: 0, cell_height: 0 })).unwrap();
+        wait_until("resize", || s.term.lock().columns() == 15);
+        assert!(!s.resize(small));
+        assert_eq!(asked.lock().unwrap().len(), 1, "asked once per size");
+        s.write(b"y");
+        assert_eq!(asked.lock().unwrap().len(), 2, "typing here asks for this side's size again");
+        drop(tx);
+        wait_until("exit", || s.is_exited());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_viewer_sees_what_the_session_shows_and_follows_it() {
+        let s = Session::spawn_command(
+            sh("printf 'one\\ntwo'; read x; printf '\\033[1A\\rX'; sleep 2"),
+            &std::env::temp_dir(),
+            SIZE,
+        )
+        .unwrap();
+        wait_until("output", || grid_text(&s).contains("two"));
+        let (size, snap, feed) = s.viewer().subscribe();
+        assert_eq!((size.cols, size.rows), (40, 5));
+        let (tx, rx) = async_channel::unbounded();
+        let v = Session::remote(SIZE, rx, Box::new(std::io::sink()), Box::new(|_| {})).unwrap();
+        tx.send_blocking(Feed::Out(snap)).unwrap();
+        s.write(b"\n");
+        assert!(s.resize(Size { cols: 30, ..SIZE }));
+        std::thread::spawn(move || {
+            while let Ok(f) = feed.recv_blocking() {
+                let _ = tx.send_blocking(f);
+            }
+        });
+        wait_until("the viewer to follow", || grid_text(&v) == grid_text(&s) && grid_text(&v).contains('X'));
+        assert_eq!(v.term.lock().columns(), 30);
+    }
+
     #[test]
     #[cfg(unix)]
     fn output_cwd_and_resize() {
-        let dir = std::env::temp_dir();
+        // macOS: $PWD is the real path (/private/var/…), not the temp dir's /var link.
+        let dir = std::env::temp_dir().canonicalize().unwrap();
         let s = Session::spawn_command(sh("printf '%s-%s' \"$COLORTERM\" \"$PWD\"; sleep 2"), &dir, SIZE).unwrap();
         s.set_visible(true);
         let want = format!("truecolor-{}", dir.display().to_string().trim_end_matches('/'));
@@ -638,6 +951,37 @@ mod tests {
         assert!(!s.resize(Size { cols: 20, rows: 3, ..SIZE }), "same size is a no-op");
         let term = s.term.lock();
         assert_eq!((term.columns(), term.screen_lines()), (20, 3));
+        drop(term);
+        // A viewer elsewhere: the smaller of each side, here too after this side resizes; its own again once it left.
+        assert!(s.resize_for_viewer(Some((12, 9)), true));
+        assert_eq!((s.size().cols, s.size().rows), (12, 3));
+        s.resize(Size { cols: 30, rows: 2, ..SIZE });
+        assert_eq!((s.size().cols, s.size().rows), (12, 2));
+        assert!(s.resize_for_viewer(None, true));
+        assert_eq!((s.size().cols, s.size().rows), (30, 2));
+        // Not fitting both: the viewer's size, until something is typed here.
+        assert!(s.resize_for_viewer(Some((12, 9)), false));
+        assert_eq!((s.size().cols, s.size().rows), (12, 9));
+        s.write(b"");
+        assert_eq!((s.size().cols, s.size().rows), (30, 2));
+    }
+
+    /// Scrolled up into history on disk, which is replayed at the new width: once a deadlock on the terminal's lock.
+    #[test]
+    #[cfg(unix)]
+    fn resizing_while_scrolled_into_history() {
+        let disk = std::env::temp_dir().join(format!("dirigent-resize-{}", std::process::id()));
+        let lines = spill::RAM_ROWS * 2;
+        let s =
+            Session::spawn_command(sh(&format!("sleep 0.3; seq 1 {lines}; sleep 5")), Path::new("/"), SIZE).unwrap();
+        s.set_options(lines * 2, Default::default(), Some(&disk));
+        wait_until("output", || grid_text(&s).contains(&lines.to_string()));
+        wait_until("history", || s.show_history());
+        s.scroll(10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || tx.send(s.resize(Size { cols: 20, rows: 3, ..SIZE })));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true), "resize never returned");
+        let _ = std::fs::remove_dir_all(&disk);
     }
 
     #[test]
@@ -691,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn foreground_name_follows_the_running_program() {
         // Job control on: sh puts `sleep` in its own process group, the one in front.
         let s = Session::spawn_command(sh("set -m; sleep 30"), Path::new("/"), SIZE).unwrap();
@@ -716,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // reads /proc
     fn drop_kills_shell_and_foreground_child() {
         let s = Session::spawn_command(sh("sleep 1000; true"), Path::new("/"), SIZE).unwrap();
         let pid = s.pid().unwrap();

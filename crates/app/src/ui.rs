@@ -63,6 +63,7 @@ pub mod icon {
     pub const FILE_SHELL: &str = "icons/file-terminal.svg";
     pub const FILE_ARCHIVE: &str = "icons/file-archive.svg";
     pub const TERMINAL: &str = "icons/terminal.svg";
+    pub const SERVER: &str = "icons/server.svg";
     /// Changes: a file another session changed too / one attributed from a shell command.
     pub const SHARED: &str = "icons/users.svg";
     pub const VIA_COMMAND: &str = "icons/square-terminal.svg";

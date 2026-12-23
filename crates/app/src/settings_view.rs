@@ -66,6 +66,7 @@ enum Key {
     #[cfg(windows)]
     Shell,
     CtrlT,
+    OptionMeta,
     Cursor,
     CursorBlink,
     LineHeight,
@@ -89,6 +90,7 @@ enum Key {
     Density,
     Ansi,
     DiskHistory,
+    RemoteFit,
 }
 
 enum Ctl {
@@ -189,10 +191,24 @@ const ITEMS: &[Item] = &[
         ctl: Ctl::Choice(&["Automatic", "PowerShell 7", "Windows PowerShell", "Command Prompt", "Git Bash"]),
     },
     Item {
+        key: Key::RemoteFit,
+        cat: Cat::Terminal,
+        label: "Remote: fit both screens",
+        desc: "A session open here and on another machine (Remote: Connect…) gets the smaller screen's size, so both show all of it and the larger one has empty space around it. Off: it gets the size of the screen typed or clicked in last, and the other one shows it cut off or with empty space.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
         key: Key::CtrlT,
         cat: Cat::Terminal,
         label: "Ctrl+T opens a new terminal",
         desc: "Another shell in the session, as a tab in its header. Off: Ctrl+T reaches the terminal as before (Claude Code's task list, the shell's transpose); the + in the session header still opens one.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::OptionMeta,
+        cat: Cat::Terminal,
+        label: "Option as Meta",
+        desc: "Option+key sends Meta to the terminal (Alt+B / Alt+F in the shell, Claude Code's Meta shortcuts). Off: Option types the character it makes on your layout (@, [, { on Czech).",
         ctl: Ctl::Toggle,
     },
     Item {
@@ -409,6 +425,7 @@ fn get(s: &Settings, k: Key) -> Val {
         #[cfg(windows)]
         Key::Shell => Val::Choice(SHELLS.iter().position(|&x| x == s.shell).unwrap_or(0)),
         Key::CtrlT => Val::Bool(s.ctrl_t_new_terminal),
+        Key::OptionMeta => Val::Bool(s.option_as_meta),
         Key::Cursor => Val::Choice(s.cursor as usize),
         Key::CursorBlink => Val::Bool(s.cursor_blink),
         Key::LineHeight => Val::Num(s.line_height as f64),
@@ -432,6 +449,7 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::Accent => Val::Text(s.accent.clone().into()),
         Key::Ansi => Val::Text(s.ansi.clone().into()),
         Key::DiskHistory => Val::Bool(s.history_on_disk),
+        Key::RemoteFit => Val::Bool(s.remote_fit_both),
     }
 }
 
@@ -450,6 +468,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         #[cfg(windows)]
         (Key::Shell, Val::Choice(i)) => s.shell = SHELLS[i.min(SHELLS.len() - 1)],
         (Key::CtrlT, Val::Bool(b)) => s.ctrl_t_new_terminal = b,
+        (Key::OptionMeta, Val::Bool(b)) => s.option_as_meta = b,
         (Key::Cursor, Val::Choice(i)) => s.cursor = [Cursor::Block, Cursor::Bar, Cursor::Underline][i.min(2)],
         (Key::CursorBlink, Val::Bool(b)) => s.cursor_blink = b,
         (Key::LineHeight, Val::Num(n)) => s.line_height = n as f32,
@@ -481,6 +500,7 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::Accent, Val::Text(t)) => s.accent = t.into(),
         (Key::Ansi, Val::Text(t)) => s.ansi = t.into(),
         (Key::DiskHistory, Val::Bool(b)) => s.history_on_disk = b,
+        (Key::RemoteFit, Val::Bool(b)) => s.remote_fit_both = b,
         _ => {}
     }
 }
@@ -1234,8 +1254,10 @@ impl Render for SettingsView {
                     let list = self.projects_of(&projects, &q);
                     if list.is_empty() {
                         rows.push(
-                            ui::note("No projects yet: open a session from the picker (Ctrl+Shift+T).")
-                                .into_any_element(),
+                            ui::note(crate::keys::sub(
+                                "No projects yet: open a session from the picker (Ctrl+Shift+T).",
+                            ))
+                            .into_any_element(),
                         );
                     }
                     for p in list {
@@ -1822,8 +1844,8 @@ impl SettingsView {
             .border_b_1()
             .border_color(t.border.subtle)
             .child(Self::row_text(
-                item.label.into(),
-                item.desc,
+                crate::keys::sub(item.label).into(),
+                crate::keys::sub(item.desc),
                 format!(
                     "Default: {}",
                     match (show(item, def.clone()), &item.ctl) {
@@ -2169,7 +2191,11 @@ fn theme_card(
 
 /// Settings that do nothing on this OS stay out of the list: Windows toasts are always silent (gpui), so Sound.
 fn shown(k: Key) -> bool {
-    !(cfg!(windows) && k == Key::Sound)
+    // macOS: Cmd+T always opens a terminal (it never was a terminal key there).
+    // Windows and macOS notifications are silent (gpui).
+    let silent = cfg!(any(windows, target_os = "macos"));
+    let mac = cfg!(target_os = "macos");
+    !(silent && k == Key::Sound) && !(mac && k == Key::CtrlT) && (mac || k != Key::OptionMeta)
 }
 
 /// "3 commands", "1 theme": the non-zero counts.
@@ -2400,8 +2426,12 @@ mod tests {
 
     #[test]
     fn sound_is_hidden_where_toasts_are_silent() {
-        assert_eq!(shown(Key::Sound), !cfg!(windows));
-        assert!(ITEMS.iter().filter(|i| i.key != Key::Sound).all(|i| shown(i.key)));
+        assert_eq!(shown(Key::Sound), !cfg!(any(windows, target_os = "macos")));
+        assert_eq!(shown(Key::CtrlT), !cfg!(target_os = "macos"));
+        assert_eq!(shown(Key::OptionMeta), cfg!(target_os = "macos"));
+        assert!(
+            ITEMS.iter().filter(|i| ![Key::Sound, Key::CtrlT, Key::OptionMeta].contains(&i.key)).all(|i| shown(i.key))
+        );
     }
 
     #[test]
