@@ -216,8 +216,12 @@ enum Modal {
         host: String,
         edit: LineEdit,
     },
-    /// Remote: the commit message for every change in the shown host session's repo.
+    /// Remote: the commit message for the changes in a host session's repo: the picked files, or all
+    /// (None).
     RemoteCommit {
+        tab: u64,
+        root: String,
+        files: Option<Vec<String>>,
         edit: LineEdit,
     },
     /// A review comment on a diff line (new, or editing the one there; empty deletes it).
@@ -2388,7 +2392,7 @@ impl Workspace {
             | Modal::Comment { edit, .. }
             | Modal::Connect { edit }
             | Modal::HostRename { edit, .. }
-            | Modal::RemoteCommit { edit } => edit,
+            | Modal::RemoteCommit { edit, .. } => edit,
             Modal::Confirm { .. } => {
                 match ks.key.as_str() {
                     "enter" => self.confirm_ok(window, cx),

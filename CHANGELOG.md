@@ -63,7 +63,7 @@ All notable changes to Dirigent are recorded here. The format follows
   Sessions leads back there.
   Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
   The panels work on the shown session's repository there: Changes lists its changed files with their diffs, Commit
-  all… commits them, Push pushes the branch, and the branch button switches or creates one (it asks first when there
+  all… commits them (tick some and it commits only those), Push pushes the branch, and the branch button switches or creates one (it asks first when there
   are uncommitted changes); Files browses its directory and opens files with syntax colors; Search searches them and
   a result opens at its line.
   Files there are edited like local ones: Ctrl+S saves on that machine, only over the version you opened (one Claude
@@ -88,6 +88,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Fixed
 
+- Committing an agent's files takes their names literally: `[id].ts` no longer commits a changed `i.ts` along.
+  A renamed file no longer takes along a new file under its old name.
 - Updating no longer throws away unsaved edits in the editor. Once downloaded, the update waits: the status bar
   shows it as ready, and a click installs it, asking first if the edits still aren't saved.
 - Quitting, or closing a session or a file's tab, asks about unsaved edits in a file hidden behind a host's session

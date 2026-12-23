@@ -22,6 +22,7 @@ use gpui::{AsyncWindowContext, WeakEntity};
 use super::{Modal, Overlay, TabRepo, Then, Workspace};
 use crate::editor::ReadOnly;
 use crate::files_panel::FileView;
+use crate::line_edit::LineEdit;
 
 async fn sleep(cx: &mut AsyncWindowContext, ms: u64) {
     cx.background_executor().timer(Duration::from_millis(ms)).await;
@@ -450,5 +451,37 @@ pub(super) async fn host_check(this: WeakEntity<Workspace>, cx: &mut AsyncWindow
     });
     until(this, cx, "Discard changes opens the other file", |s| !s.1 && !s.0.contains('y')).await;
     ok(!disk().contains('z'), "the discarded edit wasn't written");
+
+    // Only the ticked file is committed there.
+    std::fs::write(path.with_file_name("left.txt"), "x").unwrap();
+    std::fs::write(path, format!("commit me {:?}", std::time::SystemTime::now())).unwrap();
+    let changed = |w: &Workspace| -> Vec<String> {
+        let c = w.remote.as_ref().and_then(|r| r.changes.as_ref());
+        c.map_or(Vec::new(), |c| c.files.iter().map(|f| f.path.clone()).collect())
+    };
+    sleep(cx, 5000).await;
+    let r = this.update_in(cx, |w, window, cx| {
+        w.remote_pick(&[rel.to_string()], true, cx);
+        w.ask_remote_commit(window, cx);
+        let Some(Modal::RemoteCommit { files, edit, .. }) = &mut w.modal else { return false };
+        *edit = LineEdit::new("Only the ticked one");
+        files.as_ref().is_some_and(|p| *p == [rel])
+    });
+    ok(r.ok() == Some(true), "a ticked file: the commit dialog is for it alone");
+    sleep(cx, 2000).await; // a screenshot
+    let _ = this.update_in(cx, |w, window, cx| w.remote_commit(window, cx));
+    for _ in 0..100 {
+        if this.update(cx, |w, _| !changed(w).iter().any(|p| p == rel)).unwrap_or(false) {
+            break;
+        }
+        sleep(cx, 100).await;
+    }
+    let r = this.update(cx, |w, _| {
+        let r = w.remote.as_ref()?;
+        let left = changed(w);
+        let said = r.git == Some(Some((true, "Committed".into())));
+        Some(said && r.picked.is_empty() && left.iter().any(|p| p == "left.txt") && !left.iter().any(|p| p == rel))
+    });
+    ok(r.ok().flatten() == Some(true), "committed there, the other file still waits");
     eprintln!("[check] host done");
 }

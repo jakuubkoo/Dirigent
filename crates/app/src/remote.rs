@@ -33,11 +33,47 @@ const V5: &[u8] = &[
 ];
 /// The kinds `read` knows here. A new one makes this its own list.
 const READS: &[u8] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 30, 31, 32, 33, 34,
-    35, 36, 37, SAVE, SAVED,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    SAVE,
+    SAVED,
+    COMMIT_FILES,
 ];
 const SAVE: u8 = 38;
 const SAVED: u8 = 27;
+const COMMIT_FILES: u8 = 39;
 const MAX_FRAME: usize = 64 << 20;
 
 /// In what a host says that doesn't take clients (Settings → Remote).
@@ -116,6 +152,8 @@ pub struct Info {
 #[serde(default)]
 pub struct Changes {
     pub tab: u64,
+    /// The repo there ("" from an older host).
+    pub root: String,
     pub branch: String,
     pub files: Vec<ChangedFile>,
     /// Changed files beyond those listed.
@@ -140,6 +178,18 @@ pub struct FileDiff {
     pub path: String,
     pub lines: Vec<(char, String)>,
     pub truncated: bool,
+}
+
+/// The changed files committed: the picked ones, whole and nothing else, or all (`GitDone` answers).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommitFiles {
+    pub tab: u64,
+    /// `Changes::root` they were picked in: the session may be in another repo by now.
+    pub root: String,
+    pub message: String,
+    /// None: every change, as `Commit`, which older hosts get.
+    pub paths: Option<Vec<String>>,
 }
 
 /// What a git action there did: `Commit` / `Push` answered with what git said.
@@ -357,6 +407,28 @@ fn read_text(tab: u64, root: &Path, rel: String) -> FileText {
     }
 }
 
+/// Exactly the picked files, as git has them now (one without changes by now stops it all), or every change.
+fn commit_files(repo: &git::Repo, q: &CommitFiles) -> Result<(), String> {
+    if repo.root.to_string_lossy() != q.root {
+        return Err("The session is in another repository by now. Nothing was committed.".into());
+    }
+    let Some(paths) = &q.paths else { return commit_all(repo, &q.message) };
+    let status = git::status(repo).map_err(|e| e.to_string())?;
+    let find = |p: &String| {
+        let f = status.files.iter().find(|f| f.path == *p).cloned();
+        f.ok_or_else(|| format!("{p} has no changes any more. Nothing was committed."))
+    };
+    let files = paths.iter().map(find).collect::<Result<Vec<_>, _>>()?;
+    if files.is_empty() {
+        return Err("No files were picked. Nothing was committed.".into());
+    }
+    git::write::commit_only(repo, &q.message, &files, false).map_err(|e| e.to_string())
+}
+
+fn commit_all(repo: &git::Repo, message: &str) -> Result<(), String> {
+    git::write::stage_all(repo).and_then(|_| git::write::commit(repo, message, false)).map_err(|e| e.to_string())
+}
+
 fn save_text(root: Option<&Path>, q: Save) -> Saved {
     let mut out = Saved { id: q.id, tab: q.tab, rel: q.rel, ..Default::default() };
     let path = match root {
@@ -418,6 +490,7 @@ pub enum Msg {
     Save(Save),
     /// Every change in a session's repo committed with this message; its branch pushed (`GitDone` answers).
     Commit(u64, String),
+    CommitFiles(CommitFiles),
     Push(u64),
     /// The repo's branches (`BranchList` answers); switch to one: b'l' local, b'r' a remote one (tracking), b'c' a new
     /// one from the current (`GitDone` answers).
@@ -511,6 +584,10 @@ fn encode(m: &Msg) -> io::Result<Vec<u8>> {
         Msg::Commit(t, m) => {
             tab(&mut b, 30, *t);
             b.extend(m.as_bytes());
+        }
+        Msg::CommitFiles(q) => {
+            b.push(COMMIT_FILES);
+            b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
         }
         Msg::Push(t) => tab(&mut b, 31, *t),
         Msg::Branches(t) => tab(&mut b, 32, *t),
@@ -672,6 +749,7 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         8 => Msg::ListDir(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         9 => Msg::ReadFile(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         SAVE => Msg::Save(serde_json::from_slice(p).map_err(|_| bad("save"))?),
+        COMMIT_FILES => Msg::CommitFiles(serde_json::from_slice(p).map_err(|_| bad("commit"))?),
         SAVED => Msg::Saved(serde_json::from_slice(p).map_err(|_| bad("save result"))?),
         20 => Msg::Dir(serde_json::from_slice(p).map_err(|_| bad("directory"))?),
         21 => Msg::File(serde_json::from_slice(p).map_err(|_| bad("file"))?),
@@ -832,7 +910,7 @@ fn host_client(
                     }
                     // Its changed files, when git's status of them is a new one.
                     if let Some((tab, _)) = now
-                        && let Some(Some((_, status))) = ask(&ui, |tx| HostReq::Changes(tab, tx))
+                        && let Some(Some((repo, status))) = ask(&ui, |tx| HostReq::Changes(tab, tx))
                         && last_status.as_ref().is_none_or(|(t, s)| *t != tab || !Arc::ptr_eq(s, &status))
                     {
                         let files = status
@@ -840,7 +918,8 @@ fn host_client(
                             .iter()
                             .map(|f| ChangedFile { path: f.path.clone(), kind: f.kind, lines: f.lines })
                             .collect();
-                        let c = Changes { tab, branch: status.branch.clone(), files, more: status.more };
+                        let root = repo.root.to_string_lossy().into_owned();
+                        let c = Changes { tab, root, branch: status.branch.clone(), files, more: status.more };
                         if !send(&Msg::Changes(c)) {
                             return;
                         }
@@ -962,9 +1041,9 @@ fn host_client(
                     .name("attach-files".into())
                     .spawn(move || send(&Msg::Saved(save_text(root.as_deref(), q))));
             }
-            Ok(m @ (Msg::Commit(..) | Msg::Push(_))) => {
+            Ok(m @ (Msg::Commit(..) | Msg::CommitFiles(_) | Msg::Push(_))) => {
                 let tab = match &m {
-                    Msg::Commit(t, _) | Msg::Push(t) => *t,
+                    Msg::Commit(t, _) | Msg::Push(t) | Msg::CommitFiles(CommitFiles { tab: t, .. }) => *t,
                     _ => unreachable!(),
                 };
                 let Some(Some((repo, _))) = ask(ui, |tx| HostReq::Changes(tab, tx)) else {
@@ -974,18 +1053,18 @@ fn host_client(
                 let send = send.clone();
                 let _ = std::thread::Builder::new().name("attach-git".into()).spawn(move || {
                     let r = match m {
-                        Msg::Commit(_, message) => git::write::stage_all(&repo)
-                            .and_then(|_| git::write::commit(&repo, &message, false))
-                            .map(|_| "Committed".to_string()),
+                        Msg::Commit(_, message) => commit_all(&repo, &message).map(|_| "Committed".to_string()),
+                        Msg::CommitFiles(q) => commit_files(&repo, &q).map(|_| "Committed".to_string()),
                         // Publishes a branch without an upstream, like the local panel.
                         _ => crate::git_ops::push(&repo.root, &Default::default())
-                            .map(|d| d.note.unwrap_or_default().to_string()),
+                            .map(|d| d.note.unwrap_or_default().to_string())
+                            .map_err(|e| e.to_string()),
                     };
                     let g = match r {
                         Ok(text) => {
                             GitDone { tab, ok: true, text: if text.trim().is_empty() { "Done".into() } else { text } }
                         }
-                        Err(e) => GitDone { tab, ok: false, text: e.to_string() },
+                        Err(text) => GitDone { tab, ok: false, text },
                     };
                     send(&Msg::GitDone(g));
                 });
@@ -1248,6 +1327,11 @@ impl Client {
         self.host.get().is_some_and(|c| c.reads.contains(&SAVE))
     }
 
+    /// Whether the host can commit some of the files (an older one: all of them, whichever repo the session is in).
+    pub fn commits_files(&self) -> bool {
+        self.host.get().is_some_and(|c| c.reads.contains(&COMMIT_FILES))
+    }
+
     /// Typing into `tab` (`Session::remote`'s input).
     pub fn input(&self, tab: u64) -> Box<dyn Write + Send> {
         Box::new(Input { w: self.w.clone(), tab })
@@ -1374,6 +1458,49 @@ mod tests {
     }
 
     #[test]
+    fn only_the_picked_files_are_committed() {
+        let dir = std::env::temp_dir().join(format!("dirigent-remote-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |args: &[&str]| {
+            let out = git::cmd("git").current_dir(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        sh(&["init", "-q"]);
+        for (k, v) in [("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")] {
+            sh(&["config", k, v]);
+        }
+        for f in ["a.txt", "b.txt", "new.txt"] {
+            std::fs::write(dir.join(f), "x\n").unwrap();
+        }
+        sh(&["add", "b.txt"]); // staged there by someone
+        let git::Discovery::Repo(repo) = git::discover(&dir) else { panic!("no repo") };
+        let q = CommitFiles {
+            tab: 7,
+            root: repo.root.to_string_lossy().into_owned(),
+            message: "Two".into(),
+            paths: Some(vec!["a.txt".into(), "new.txt".into()]),
+        };
+        // Another repo, a file without changes, none at all: nothing happens.
+        for bad in [
+            CommitFiles { root: "/elsewhere".into(), ..q.clone() },
+            CommitFiles { root: "/elsewhere".into(), paths: None, ..q.clone() },
+            CommitFiles { paths: Some(vec!["a.txt".into(), "gone.txt".into()]), ..q.clone() },
+            CommitFiles { paths: Some(vec![]), ..q.clone() },
+        ] {
+            assert!(commit_files(&repo, &bad).is_err_and(|e| e.contains("Nothing was committed")));
+        }
+        assert_eq!(sh(&["status", "--porcelain"]), "A  b.txt\n?? a.txt\n?? new.txt\n");
+        commit_files(&repo, &q).unwrap();
+        assert_eq!(sh(&["show", "--name-only", "--format=%s"]), "Two\n\na.txt\nnew.txt\n");
+        assert_eq!(sh(&["status", "--porcelain"]), "A  b.txt\n", "still staged, not committed");
+        commit_files(&repo, &CommitFiles { paths: None, message: "Rest".into(), ..q }).unwrap();
+        assert_eq!(sh(&["show", "--name-only", "--format=%s"]), "Rest\n\nb.txt\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_file_is_saved_only_over_the_version_it_was_edited_from() {
         let dir = std::env::temp_dir().join(format!("dirigent-remote-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1493,8 +1620,15 @@ mod tests {
             }),
             Msg::Save(Save { tab: 7, rel: "src/a.rs".into(), text: "x".into(), base: u64::MAX, ..Default::default() }),
             Msg::Saved(Saved { tab: 7, rel: "src/a.rs".into(), theirs: Some("y".into()), ..Default::default() }),
+            Msg::CommitFiles(CommitFiles {
+                tab: 7,
+                root: "/w".into(),
+                message: "Fix\n\nBody".into(),
+                paths: Some(vec!["a.rs".into()]),
+            }),
             Msg::Changes(Changes {
                 tab: 7,
+                root: "/w".into(),
                 branch: "main".into(),
                 files: vec![ChangedFile { path: "a.rs".into(), kind: 'M', lines: Some((3, 1)) }],
                 more: 0,

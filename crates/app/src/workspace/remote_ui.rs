@@ -32,6 +32,8 @@ pub(super) struct Remote {
     pub limits: crate::remote::Limits,
     /// The attached session's changed files (the Changes panel while this host is shown), and the diff picked there.
     pub changes: Option<crate::remote::Changes>,
+    /// The files ticked in it, by path (none: the button commits all).
+    pub picked: HashSet<String>,
     pub diff: Option<crate::remote::FileDiff>,
     /// The Files panel's tree there: the session it is of, its directories read so far by path, the expanded ones.
     pub tree_of: Option<u64>,
@@ -107,6 +109,10 @@ pub(crate) fn host_status(s: Option<&HostStatus>) -> gpui::Div {
             None => d.border_1().border_color(t.text.dim),
         }))
         .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(status))
+}
+
+fn files_n(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
 
 impl Remote {
@@ -556,6 +562,7 @@ impl Workspace {
             sessions: Vec::new(),
             limits: (None, None),
             changes: None,
+            picked: HashSet::new(),
             diff: None,
             tree_of: None,
             dirs: HashMap::new(),
@@ -680,16 +687,16 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Commit everything in the shown host session's repo with `message`, or push its branch (None).
-    pub(super) fn remote_git(&mut self, message: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// A commit or push in the host session `tab`'s repo, unless another one is shown by now.
+    pub(super) fn remote_git(&mut self, tab: u64, m: Msg, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
-        if let (Some(tab), Some(c)) = (r.attached(), &r.client) {
-            c.send(&match message {
-                Some(m) => Msg::Commit(tab, m),
-                None => Msg::Push(tab),
-            });
-            r.git = Some(None);
-        }
+        r.git = Some(match &r.client {
+            Some(c) if r.attached() == Some(tab) => {
+                c.send(&m);
+                None
+            }
+            _ => Some((false, "Nothing was done: the connection or the shown session changed.".into())),
+        });
         self.focus_main(window, cx);
         cx.notify();
     }
@@ -732,30 +739,74 @@ impl Workspace {
 
     /// The Commit all… dialog's Commit (Enter); without a message it stays open.
     pub(super) fn remote_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Modal::RemoteCommit { edit }) = &self.modal else { return };
-        let message = edit.text.trim().to_string();
+        let Some(Modal::RemoteCommit { tab, root, files, edit }) = &self.modal else { return };
+        let (tab, message) = (*tab, edit.text.trim().to_string());
         if !message.is_empty() {
+            let new = self.remote.as_ref().and_then(|r| r.client.as_ref()).is_some_and(|c| c.commits_files());
+            let m = if files.is_some() || new {
+                let (root, paths) = (root.clone(), files.clone());
+                Msg::CommitFiles(crate::remote::CommitFiles { tab, root, message, paths })
+            } else {
+                Msg::Commit(tab, message)
+            };
             self.modal = None;
-            self.remote_git(Some(message), window, cx);
+            self.remote_git(tab, m, window, cx);
         }
     }
 
-    /// The dialog behind Commit all….
+    /// Opens it for the ticked files, or for every change.
+    pub(super) fn ask_remote_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.remote.as_ref().and_then(|r| r.changes.as_ref()) else { return };
+        let paths = self.remote_picked();
+        let files = (!paths.is_empty()).then_some(paths);
+        self.modal = Some(Modal::RemoteCommit { tab: c.tab, root: c.root.clone(), files, edit: LineEdit::new("") });
+        window.focus(&self.focus, cx); // the dialog's keys, not the terminal's
+        cx.notify();
+    }
+
+    /// The ticked files, in the list's order; none when the host can only commit all.
+    fn remote_picked(&self) -> Vec<String> {
+        let Some(r) = self.remote.as_ref().filter(|r| r.client.as_ref().is_some_and(|c| c.commits_files())) else {
+            return Vec::new();
+        };
+        let listed = r.changes.iter().flat_map(|c| &c.files).map(|f| &f.path);
+        listed.filter(|p| r.picked.contains(*p)).cloned().collect()
+    }
+
+    /// The dialog behind Commit all… / Commit 2 files….
     pub(super) fn remote_commit_view(
         &self,
         card: gpui::Div,
+        picked: Option<&[String]>,
         edit: &LineEdit,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = theme::get();
         let ready = !edit.text.trim().is_empty();
         let dest = self.remote.as_ref().map_or("", |r| r.name.as_str());
-        card.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Commit every change on {dest}")))
-            .child(
-                div().text_size(z(text_size::SM)).text_color(t.text.muted).child(
-                    "All changed and new files in this session's repository there, as git add -A would take them.",
-                ),
-            )
+        let (what, note) = match picked {
+            Some(p) => (
+                files_n(p.len()),
+                "Only these, with all their changes. Anything else staged there stays staged, not committed.",
+            ),
+            None => (
+                "every change".to_string(),
+                "All changed and new files in this session's repository there, as git add -A would take them.",
+            ),
+        };
+        card.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Commit {what} on {dest}")))
+            .child(div().text_size(z(text_size::SM)).text_color(t.text.muted).child(note))
+            .children(picked.map(|p| {
+                div()
+                    .id("remote-commit-files")
+                    .max_h(z(240.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(z(space::XXS))
+                    .text_size(z(text_size::SM))
+                    .children(p.iter().map(|p| div().flex_none().truncate().child(p.clone())))
+            }))
             .child(super::view::text_field(edit))
             .child(
                 div()
@@ -945,6 +996,10 @@ impl Workspace {
         let open = r.diff.as_ref().map(|d| d.path.as_str());
         let n = c.files.len() + c.more;
         let busy = r.git == Some(None);
+        let tab = c.tab;
+        // An older host only commits all.
+        let picks = r.client.as_ref().is_some_and(|c| c.commits_files());
+        let picked = self.remote_picked().len();
         let rows = c.files.iter().enumerate().map(|(i, f)| {
             let (dir, name) = match f.path.rsplit_once('/') {
                 Some((d, n)) => (format!("{d}/"), n.to_string()),
@@ -954,6 +1009,7 @@ impl Workspace {
             let active = open == Some(f.path.as_str());
             div()
                 .id(("remote-change", i))
+                .group("remote-change")
                 .flex()
                 .flex_none()
                 .items_center()
@@ -968,6 +1024,28 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
                     w.remote_diff(Some(path.clone()), window, cx);
                 }))
+                .when(picks, |d| {
+                    let (on, path) = (r.picked.contains(&f.path), f.path.clone());
+                    d.child(
+                        div()
+                            .id(("remote-pick", i))
+                            .flex_none()
+                            .p(z(2.))
+                            .cursor_pointer()
+                            // As in the local panel: an empty box shows on hover (and on the open file).
+                            .when(!on && !active, |d| d.invisible().group_hover("remote-change", |s| s.visible()))
+                            .child(ui::checkbox(if on { ui::Check::On } else { ui::Check::Off }))
+                            .tooltip(ui::tip(if on {
+                                "Click to leave it out"
+                            } else {
+                                "Click to commit only ticked files"
+                            }))
+                            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                w.remote_pick(std::slice::from_ref(&path), !on, cx);
+                            })),
+                    )
+                })
                 .child(ui::file_glyph(&name, 14., ui::icon(ui::file_icon(&name), 14., theme::git_kind(f.kind))))
                 .child(shrink(div().min_w_0().truncate().text_color(t.text.primary), 1.).child(name))
                 .child(
@@ -1020,9 +1098,9 @@ impl Workspace {
                             .tooltip(ui::tip(format!("git push on {}", r.name)))
                             .map(|b| match busy {
                                 true => b.text_color(t.text.faint).cursor_not_allowed(),
-                                false => b.on_click(
-                                    cx.listener(|w, _: &ClickEvent, window, cx| w.remote_git(None, window, cx)),
-                                ),
+                                false => b.on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                                    w.remote_git(tab, Msg::Push(tab), window, cx)
+                                })),
                             }),
                     ),
             )
@@ -1036,11 +1114,29 @@ impl Workspace {
                     .px(z(space::LG))
                     .text_size(z(text_size::XS))
                     .text_color(t.text.muted)
-                    .child(match n {
-                        0 => "No changes".to_string(),
-                        1 => "1 file".to_string(),
-                        n => format!("{n} files"),
+                    .when(picks && n > 0, |d| {
+                        let all = picked == c.files.len();
+                        let state = match picked {
+                            0 => ui::Check::Off,
+                            _ if all => ui::Check::On,
+                            _ => ui::Check::Partial,
+                        };
+                        d.child(
+                            div()
+                                .id("remote-pick-all")
+                                .flex_none()
+                                .p(z(2.))
+                                .cursor_pointer()
+                                .child(ui::checkbox(state))
+                                .tooltip(ui::tip(if all { "Untick all files" } else { "Tick all listed files" }))
+                                .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                                    let listed = w.remote.iter().filter_map(|r| r.changes.as_ref());
+                                    let paths: Vec<_> = listed.flat_map(|c| &c.files).map(|f| f.path.clone()).collect();
+                                    w.remote_pick(&paths, !all, cx);
+                                })),
+                        )
                     })
+                    .child(if n == 0 { "No changes".to_string() } else { files_n(n) })
                     .when(n > 0, |d| d.child(ui::line_counts(Some(sum)))),
             )
             .child(
@@ -1072,16 +1168,33 @@ impl Workspace {
                             .tooltip(ui::tip(text.clone()))
                             .child(text)
                     })))
-                    .child(bar_button("remote-commit", can).child("Commit all…").map(|b| match can {
-                        false => b.text_color(t.text.faint).cursor_not_allowed(),
-                        true => b.on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
-                            w.modal = Some(Modal::RemoteCommit { edit: LineEdit::new("") });
-                            window.focus(&w.focus, cx); // the dialog's keys, not the terminal's
-                            cx.notify();
-                        })),
-                    })),
+                    .child(
+                        bar_button("remote-commit", can)
+                            .child(match picked {
+                                0 => "Commit all…".to_string(),
+                                n => format!("Commit {}…", files_n(n)),
+                            })
+                            .map(|b| match can {
+                                false => b.text_color(t.text.faint).cursor_not_allowed(),
+                                true => b.on_click(
+                                    cx.listener(|w, _: &ClickEvent, window, cx| w.ask_remote_commit(window, cx)),
+                                ),
+                            }),
+                    ),
             )
             .into_any_element()
+    }
+
+    /// Ticks or unticks changed files for the next commit there.
+    pub(super) fn remote_pick(&mut self, paths: &[String], on: bool, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.remote else { return };
+        for p in paths {
+            match on {
+                true => drop(r.picked.insert(p.clone())),
+                false => drop(r.picked.remove(p)),
+            }
+        }
+        cx.notify();
     }
 
     /// A host session's x: closes it there; asks first (a second click) when an agent runs in it.
@@ -1145,6 +1258,10 @@ impl Workspace {
                 {
                     cl.send(&Msg::DiffOf(d.tab, d.path.clone()));
                 }
+                // Ticks stay on files still changed in that repo.
+                let same = r.changes.as_ref().is_some_and(|o| (o.tab, &o.root) == (c.tab, &c.root));
+                let now: HashSet<&str> = c.files.iter().filter(|_| same).map(|f| f.path.as_str()).collect();
+                r.picked.retain(|p| now.contains(p.as_str()));
                 r.changes = Some(c);
                 r.read_tree(); // files may have come or gone
                 r.read_edit();
@@ -1349,6 +1466,9 @@ impl Workspace {
                     v.resize_to(self.applied);
                 });
                 r.view = Some((tab, view));
+                if r.last != Some(tab) {
+                    r.git = None; // the other session's: its answer isn't shown here
+                }
                 r.last = Some(tab);
                 if r.tree_of != Some(tab) {
                     r.tree_of = Some(tab);
