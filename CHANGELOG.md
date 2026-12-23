@@ -29,7 +29,7 @@ All notable changes to Dirigent are recorded here. The format follows
 ### Changed
 
 - The x a session row shows on hover sits in the row's right corner, over its state icon, instead of over the
-  "ago" text.
+  "ago" text. On an exited session it stays left of the icon, which restarts it.
 
 ## [0.7.0] - 2026-12-19
 
