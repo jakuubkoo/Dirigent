@@ -1090,8 +1090,8 @@ impl Workspace {
         div().id("sessions").size_full().overflow_y_scroll().pb(z(space::MD)).children(items)
     }
 
-    /// One dock: its tabs and the panel it shows, the divider on the terminal's side. Collapsed: a 10 px strip that
-    /// reopens it; empty: nothing, except a drop strip while a tab is dragged.
+    /// One dock: its tabs and the panel it shows, the divider on the terminal's side. Collapsed: a 14 px strip with a
+    /// chevron that reopens it; empty: nothing, except a drop strip while a tab is dragged.
     /// `inset`: right padding that keeps the content clear of the window's resize strip.
     fn dock(&mut self, d: Dock, inset: gpui::Pixels, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let t = theme::get();
@@ -1118,6 +1118,20 @@ impl Workspace {
                 .bg(t.bg.panel)
                 .border_color(t.border.subtle)
                 .map(|e| if d == Dock::Left { e.border_r_1() } else { e.border_l_1() })
+                // Collapsed: a chevron in the middle pointing the way the dock opens.
+                .when(strip && !self.panel_drag, |e| {
+                    let (glyph, hint) = match d {
+                        Dock::Left => (icon::CHEVRON_RIGHT, "Show the left sidebar"),
+                        Dock::Right => (icon::CHEVRON_LEFT, "Show the right sidebar"),
+                    };
+                    let group = if d == Dock::Left { "dock-strip-left" } else { "dock-strip-right" };
+                    e.group(group)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ui::icon(glyph, 12., t.text.dim).group_hover(group, |s| s.text_color(t.text.primary)))
+                        .tooltip(tip(hint))
+                })
                 .when(strip, |e| {
                     e.cursor_pointer()
                         .hover(|s| s.bg(t.bg.hover))
@@ -1302,11 +1316,12 @@ impl Workspace {
             None
         };
         let row = SharedString::from(format!("row-{}", tab.id));
-        // Hover: an x left of the state icon (over the "ago" text), on the row's own background. Paint-time only.
+        // Hover: an x in the row's right corner, over the state icon (centered on it: 20 px over 14), on the row's
+        // own background. Exited: left of the icon, which is the restart button then. Paint-time only.
         let close = div()
             .id(("close", tab.id))
             .absolute()
-            .right(z(18.))
+            .right(z(if exited { 18. } else { -3. }))
             .top(z(-3.))
             .size(z(20.))
             .flex()

@@ -17,6 +17,9 @@ All notable changes to Dirigent are recorded here. The format follows
   Keychain, deleted files to the Trash (macOS 15 or newer). Notifications (needs you / done) come from Dirigent.app,
   silent, and a click brings the session forward. Session history marks Claude sessions running outside Dirigent. Characters made with Option (Czech `@`, `[`, `{`) type as
   themselves in the terminal; Settings → Terminal → Option as Meta sends Meta instead.
+- Expand / collapse all folders in the Files panel: the chevron next to the eye in its header opens every folder
+  when none is open (ignored ones like `target/` stay closed; up to 500, listed off the UI thread) and closes them
+  all when any is open, like VS Code's collapse all.
 - Database panel (#99): a new dock tab browses a MySQL or MariaDB database. It fills the connection in from the
   project's `.env` (`DATABASE_URL`, or `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`); edit
   it, then Connect. It lists the databases and their tables; a table opens over the terminal, 200 rows a page. The
@@ -24,6 +27,8 @@ All notable changes to Dirigent are recorded here. The format follows
 - Database queries (#99): Query (in the Database panel, or on an open table) opens a SQL editor over the terminal;
   Ctrl+Enter runs it on the read-only connection and shows up to 1000 rows. Send to Claude pastes the statement and
   up to 50 result rows (or its error) into the session's Claude prompt.
+- A collapsed sidebar shows a chevron in the middle of its strip, pointing the way it opens (the strip is 14 px
+  instead of 10); click it to show the sidebar again.
 - Database TLS (#99): Encrypt (TLS) and Verify certificate in the connection form. On by default for servers that
   aren't local, off for local and Docker ones; `ssl-mode` in `DATABASE_URL` sets them. Unencrypted remote
   connections show a warning.
@@ -73,6 +78,11 @@ All notable changes to Dirigent are recorded here. The format follows
   dialog is open (5 minutes at most), the host opens nothing; every message is signed with the code, which works once.
   The key let in is good for Dirigent only (no shell, no port forwarding over ssh); Settings → Remote lists the machines
   let in, and Remove… takes a key out and ends its connection.
+
+### Changed
+
+- The x a session row shows on hover sits in the row's right corner, over its state icon, instead of over the
+  "ago" text. On an exited session it stays left of the icon, which restarts it.
 
 ## [0.7.0] - 2026-12-19
 
