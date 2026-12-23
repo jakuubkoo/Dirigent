@@ -1935,6 +1935,11 @@ impl Workspace {
                     }
                     Phase::Available => (format!("Dirigent {v} available"), "Open the release page".into(), t.accent),
                     Phase::Downloading => (format!("Downloading {v}…"), "Then Dirigent restarts".into(), t.text.muted),
+                    Phase::Ready(_) => (
+                        format!("Update to {v} ready"),
+                        "Waits for your unsaved edits. Save them, then click to restart.".into(),
+                        t.state.needs_you,
+                    ),
                     Phase::Failed(e) => {
                         (format!("Update to {v} failed"), format!("{e}. Click to try again."), t.state.error)
                     }
@@ -1947,10 +1952,18 @@ impl Workspace {
                     .gap(z(space::XS))
                     .text_color(color)
                     .when(!busy, |d| d.cursor_pointer().hover(|s| s.text_color(t.text.primary)))
-                    .child(ui::icon(if installs || busy { icon::REFRESH } else { icon::EXTERNAL }, 11., color))
+                    .child(ui::icon(
+                        if installs || busy || matches!(phase, Phase::Ready(_)) {
+                            icon::REFRESH
+                        } else {
+                            icon::EXTERNAL
+                        },
+                        11.,
+                        color,
+                    ))
                     .child(label)
                     .tooltip(tip(hint))
-                    .on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.update_clicked(cx)))
+                    .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.update_clicked(window, cx)))
             }))
             .children(self.remote.as_ref().map(|r| {
                 let on = r.client.is_some();

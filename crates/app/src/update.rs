@@ -21,6 +21,8 @@ pub type Version = (u64, u64, u64);
 pub enum Phase {
     Available,
     Downloading,
+    /// Held back by unsaved edits: the checked download to install (None: installed, only the restart is left).
+    Ready(Option<PathBuf>),
     /// Download or check failed (why): a click tries again.
     Failed(String),
 }

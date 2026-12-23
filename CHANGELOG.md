@@ -86,6 +86,14 @@ All notable changes to Dirigent are recorded here. The format follows
 - The x a session row shows on hover sits in the row's right corner, over its state icon, instead of over the
   "ago" text. On an exited session it stays left of the icon, which restarts it.
 
+### Fixed
+
+- Updating no longer throws away unsaved edits in the editor. Once downloaded, the update waits: the status bar
+  shows it as ready, and a click installs it, asking first if the edits still aren't saved.
+- Quitting, or closing a session or a file's tab, asks about unsaved edits in a file hidden behind a host's session
+  too.
+- Closing a worktree's last session with unsaved edits asks about them before it offers to remove the worktree.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added

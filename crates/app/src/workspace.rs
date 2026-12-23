@@ -96,8 +96,8 @@ struct Tab {
     dir_missing: bool,
     /// None until the tab is first viewed (restored tabs spawn lazily).
     view: Option<Entity<TerminalView>>,
-    /// The file tabs above the preview, in order (the shown one is the overlay). Only the shown one may have
-    /// unsaved edits: leaving it asks first, like any other way out of the editor.
+    /// The file tabs above the preview, in order (the shown one is the overlay). Leaving one with unsaved
+    /// edits asks first; only showing a host's session keeps them, behind it.
     files: Vec<Entity<FileView>>,
     /// More shells in the session (Ctrl+T), tabs after the session's own in the header row. Plain shells: no
     /// Claude hooks, their `cd` doesn't move the session. A restart starts as many again, in the session's
@@ -330,6 +330,8 @@ enum Leave {
     /// What drops the connected host's open file (another one opened there, a disconnect).
     Host(Box<HostThen>),
     Quit,
+    /// An update that waited for the unsaved edits (`Phase::Ready`).
+    Update(crate::update::Version, Option<PathBuf>),
 }
 
 type HostThen = dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -885,9 +887,13 @@ impl Workspace {
                 if on {
                     let latest = cx.background_executor().spawn(async { crate::update::latest() }).await;
                     if let Some(v) = latest.filter(|v| *v > crate::update::current()) {
+                        use crate::update::Phase;
                         let _ = this.update(cx, |w, cx| {
-                            if w.update.as_ref().is_none_or(|(had, _)| *had != v) {
-                                w.update = Some((v, crate::update::Phase::Available));
+                            if w.update
+                                .as_ref()
+                                .is_none_or(|(had, p)| *had != v && matches!(p, Phase::Available | Phase::Failed(_)))
+                            {
+                                w.update = Some((v, Phase::Available));
                                 cx.notify();
                             }
                         });
@@ -2155,7 +2161,11 @@ impl Workspace {
 
     /// Closes tab `i`, unless it is the last session in a linked worktree: then asks whether to keep the worktree.
     fn close_now(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.tabs.get(i) else { return };
+        // Before the worktree's dialog: its Remove must not run while this one is still open.
+        if i >= self.tabs.len() || self.unsaved(Leave::CloseTab(self.tabs[i].id), window, cx) {
+            return;
+        }
+        let t = &self.tabs[i];
         // The last session in a linked worktree: ask whether to keep or remove the worktree.
         if let (Some(main), TabRepo::Repo(root)) = (t.main_root.clone(), t.repo.clone())
             && !self.tabs.iter().any(|o| o.id != t.id && o.repo == t.repo)
@@ -3718,13 +3728,20 @@ impl Workspace {
 
     /// Shows `text` in the status bar for a moment; a new one replaces it (and its timer).
     /// The status bar's update item: installed by the installer, ask, then download and install; else the release.
-    pub(crate) fn update_clicked(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn update_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::update::{self, Phase};
         let Some((v, phase)) = &self.update else { return };
         if *phase == Phase::Downloading {
             return;
         }
         let v = *v;
+        if let Phase::Ready(file) = phase {
+            let file = file.clone();
+            if !self.unsaved(Leave::Update(v, file.clone()), window, cx) {
+                self.finish_update(v, file, cx);
+            }
+            return;
+        }
         if !update::self_updates() {
             cx.open_url(&update::release_page(v));
             return;
@@ -3741,24 +3758,52 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Downloads and checks `v`'s installer off the UI thread, starts it and quits (it starts the new version).
+    /// Downloads and checks `v`'s installer off the UI thread, then installs it.
     pub(super) fn install_update(&mut self, v: crate::update::Version, cx: &mut Context<Self>) {
-        use crate::update::{self, Phase};
-        self.update = Some((v, Phase::Downloading));
+        self.update = Some((v, crate::update::Phase::Downloading));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let ran = cx
-                .background_executor()
-                .spawn(async move { update::download(v).and_then(|file| update::install(&file)) })
-                .await;
-            let _ = this.update(cx, |w, cx| match ran {
+            let ran = cx.background_executor().spawn(async move { crate::update::download(v) }).await;
+            let _ = this.update(cx, |w, cx| w.update_step(v, ran.map(Some), cx));
+        })
+        .detach();
+    }
+
+    /// Downloaded (the file) or installed (None): goes on, unless that would lose unsaved edits. Then the status
+    /// bar's item waits for a click: a dialog popping up while typing would take an Enter as "discard".
+    pub(super) fn update_step(
+        &mut self,
+        v: crate::update::Version,
+        ran: Result<Option<PathBuf>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::update::Phase;
+        match ran {
+            Ok(file) if self.unsaved_files(&Leave::Quit, cx).is_empty() => return self.finish_update(v, file, cx),
+            Ok(file) => self.update = Some((v, Phase::Ready(file))),
+            Err(e) => {
+                eprintln!("dirigent: update: {e}");
+                self.update = Some((v, Phase::Failed(e)));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Installs the download (it starts the new version once this one is gone) and quits; None: only quits.
+    fn finish_update(&mut self, v: crate::update::Version, file: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(file) = file else { return cx.quit() };
+        // Only starts the installer, which then closes this app whatever is typed meanwhile: no key in between.
+        if cfg!(windows) {
+            return match crate::update::install(&file) {
                 Ok(()) => cx.quit(),
-                Err(e) => {
-                    eprintln!("dirigent: update: {e}");
-                    w.update = Some((v, Phase::Failed(e)));
-                    cx.notify();
-                }
-            });
+                Err(e) => self.update_step(v, Err(e), cx),
+            };
+        }
+        self.update = Some((v, crate::update::Phase::Downloading));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ran = cx.background_executor().spawn(async move { crate::update::install(&file) }).await;
+            let _ = this.update(cx, |w, cx| w.update_step(v, ran.map(|()| None), cx));
         })
         .detach();
     }
@@ -4318,7 +4363,7 @@ impl Workspace {
             return;
         };
         let shown = matches!(&self.overlay, Some(Overlay::File(f)) if f.entity_id() == id);
-        if shown && self.unsaved(Leave::CloseFile(id), window, cx) {
+        if self.unsaved(Leave::CloseFile(id), window, cx) {
             return;
         }
         let files = &mut self.tabs[self.active].files;
@@ -4417,12 +4462,27 @@ impl Workspace {
     /// The editors whose unsaved edits `leave` would lose. A host's file stays open behind the local ones.
     fn unsaved_files(&self, leave: &Leave, cx: &gpui::App) -> Vec<Entity<FileView>> {
         let here = match &self.overlay {
-            Some(Overlay::File(f)) if !matches!(leave, Leave::Host(_)) => Some(f),
+            Some(Overlay::File(f)) => match leave {
+                Leave::Host(_) => None,
+                Leave::CloseFile(id) if *id != f.entity_id() => None,
+                _ => Some(f),
+            },
             _ => None,
         };
         let there = self.remote.as_ref().and_then(|r| r.edit.as_ref());
-        let there = there.filter(|_| matches!(leave, Leave::Host(_) | Leave::Quit));
-        here.into_iter().chain(there).filter(|f| f.read(cx).dirty()).cloned().collect()
+        let there = there.filter(|_| matches!(leave, Leave::Host(_) | Leave::Quit | Leave::Update(..)));
+        // File tabs behind a host's session keep their edits, with no overlay.
+        let hidden = self.tabs.iter().flat_map(|t| t.files.iter().map(move |f| (t.id, f))).filter(|(tab, f)| {
+            Some(*f) != here
+                && match leave {
+                    Leave::Quit | Leave::Update(..) => true,
+                    Leave::CloseTab(id) => id == tab,
+                    Leave::CloseFile(id) => *id == f.entity_id(),
+                    _ => false,
+                }
+        });
+        let all = here.into_iter().chain(hidden.map(|(_, f)| f)).chain(there);
+        all.filter(|f| f.read(cx).dirty()).cloned().collect()
     }
 
     /// The open editor has unsaved edits: asks whether to discard them (then does `leave`) and returns true.
@@ -4455,7 +4515,7 @@ impl Workspace {
         for f in &discarded {
             f.update(cx, |f, _| f.forget_edits());
         }
-        if matches!(leave, Leave::Host(_))
+        if matches!(leave, Leave::Host(_) | Leave::Update(..))
             && let Some(r) = &mut self.remote
         {
             r.close_file(); // its buffer holds the discarded text
@@ -4470,13 +4530,19 @@ impl Workspace {
             }
             Leave::CloseTab(id) => {
                 if let Some(i) = self.tab_idx(id) {
-                    self.close_tab(i, window, cx);
+                    self.close_overlay(window, cx); // the worktree's dialog can still be cancelled
+                    self.close_now(i, window, cx);
                 }
             }
             Leave::CloseFile(id) => self.close_file(id, window, cx),
             Leave::FindInTerminal(q) => self.find_in_terminal(q, window, cx),
             Leave::Host(then) => then(self, window, cx),
             Leave::Quit => cx.quit(),
+            Leave::Update(v, file) => {
+                self.close_overlay(window, cx); // still here if installing fails
+                self.focus_main(window, cx);
+                self.finish_update(v, file, cx);
+            }
         }
         // Its buffer still holds the discarded text: a tab still open gets a fresh view, read again when shown.
         for f in discarded.iter().filter(|f| f.read(cx).host.is_none()).collect::<Vec<_>>() {

@@ -197,7 +197,7 @@ At start and every 3 hours Dirigent asks github.com for the newest release (its 
 internet, besides a database you connect to; Settings → General → Check for updates turns it off). A newer version
 shows in the status bar. Installed with the Windows installer or into `~/.local` (a release tarball's
 `install.sh --prebuilt`, or `scripts/install.sh`), a click installs it: Dirigent downloads the installer or tarball, checks it against the release's `SHA256SUMS`,
-installs it, closes and starts the new version. Otherwise the click opens the release page; apt updates as usual.
+installs it, closes and starts the new version (with unsaved edits in the editor it waits for another click). Otherwise the click opens the release page; apt updates as usual.
 
 ```sh
 git pull && scripts/install.sh      # from source
