@@ -1314,11 +1314,12 @@ impl Workspace {
             None
         };
         let row = SharedString::from(format!("row-{}", tab.id));
-        // Hover: an x left of the state icon (over the "ago" text), on the row's own background. Paint-time only.
+        // Hover: an x in the row's right corner, over the state icon (centered on it: 20 px over 14), on the row's
+        // own background. Exited: left of the icon, which is the restart button then. Paint-time only.
         let close = div()
             .id(("close", tab.id))
             .absolute()
-            .right(z(18.))
+            .right(z(if exited { 18. } else { -3. }))
             .top(z(-3.))
             .size(z(20.))
             .flex()
