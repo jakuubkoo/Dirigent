@@ -33,13 +33,14 @@ enum Cat {
     Performance,
     Layout,
     Notifications,
+    Remote,
     Diff,
     Git,
     Projects,
     Keyboard,
 }
 
-const CATS: [(Cat, &str); 11] = [
+const CATS: [(Cat, &str); 12] = [
     (Cat::General, "General"),
     (Cat::Appearance, "Appearance"),
     (Cat::Plugins, "Plugins"),
@@ -47,6 +48,7 @@ const CATS: [(Cat, &str); 11] = [
     (Cat::Performance, "Performance"),
     (Cat::Layout, "Layout"),
     (Cat::Notifications, "Notifications"),
+    (Cat::Remote, "Remote"),
     (Cat::Diff, "Diff"),
     (Cat::Git, "Git"),
     (Cat::Projects, "Projects"),
@@ -91,6 +93,9 @@ enum Key {
     Ansi,
     DiskHistory,
     RemoteFit,
+    RemoteStart,
+    RemoteNotify,
+    RemoteAccept,
 }
 
 enum Ctl {
@@ -191,13 +196,6 @@ const ITEMS: &[Item] = &[
         ctl: Ctl::Choice(&["Automatic", "PowerShell 7", "Windows PowerShell", "Command Prompt", "Git Bash"]),
     },
     Item {
-        key: Key::RemoteFit,
-        cat: Cat::Terminal,
-        label: "Remote: fit both screens",
-        desc: "A session open here and on another machine (Remote: Connect…) gets the smaller screen's size, so both show all of it and the larger one has empty space around it. Off: it gets the size of the screen typed or clicked in last, and the other one shows it cut off or with empty space.",
-        ctl: Ctl::Toggle,
-    },
-    Item {
         key: Key::CtrlT,
         cat: Cat::Terminal,
         label: "Ctrl+T opens a new terminal",
@@ -258,6 +256,34 @@ const ITEMS: &[Item] = &[
         cat: Cat::Notifications,
         label: "Sound",
         desc: "Play the desktop's message sound with them.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::RemoteStart,
+        cat: Cat::Remote,
+        label: "Connect at start",
+        desc: "The host that was connected when Dirigent was closed, or none. For always the same one, tick At start on it above.",
+        ctl: Ctl::Choice(&["Last one", "Never"]),
+    },
+    Item {
+        key: Key::RemoteNotify,
+        cat: Cat::Remote,
+        label: "Notifications from the host",
+        desc: "Its sessions notify here when they need you or finish, as chosen under Notifications.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::RemoteAccept,
+        cat: Cat::Remote,
+        label: "Other machines can connect here",
+        desc: "Your Dirigent on another machine may show and drive the sessions here, over ssh. Off: none gets in, and one that is connected is disconnected; the sessions keep running.",
+        ctl: Ctl::Toggle,
+    },
+    Item {
+        key: Key::RemoteFit,
+        cat: Cat::Remote,
+        label: "Fit both screens",
+        desc: "A session open here and on another machine (Remote: Connect…) gets the smaller screen's size, so both show all of it and the larger one has empty space around it. Off: it gets the size of the screen typed or clicked in last, and the other one shows it cut off or with empty space.",
         ctl: Ctl::Toggle,
     },
     Item {
@@ -450,6 +476,10 @@ fn get(s: &Settings, k: Key) -> Val {
         Key::Ansi => Val::Text(s.ansi.clone().into()),
         Key::DiskHistory => Val::Bool(s.history_on_disk),
         Key::RemoteFit => Val::Bool(s.remote_fit_both),
+        // A host picked in the list: neither.
+        Key::RemoteStart => Val::Choice(["last", "never"].iter().position(|v| *v == s.remote_start).unwrap_or(2)),
+        Key::RemoteNotify => Val::Bool(s.remote_notify),
+        Key::RemoteAccept => Val::Bool(s.remote_accept),
     }
 }
 
@@ -501,6 +531,9 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::Ansi, Val::Text(t)) => s.ansi = t.into(),
         (Key::DiskHistory, Val::Bool(b)) => s.history_on_disk = b,
         (Key::RemoteFit, Val::Bool(b)) => s.remote_fit_both = b,
+        (Key::RemoteStart, Val::Choice(i)) => s.remote_start = ["last", "never"][i.min(1)].into(),
+        (Key::RemoteNotify, Val::Bool(b)) => s.remote_notify = b,
+        (Key::RemoteAccept, Val::Bool(b)) => s.remote_accept = b,
         _ => {}
     }
 }
@@ -638,6 +671,22 @@ enum Apply {
     /// Trust the plugin in this folder (a dialog first).
     TrustPlugin(PathBuf),
     ReloadPlugins,
+    Host(HostAct),
+}
+
+/// Settings → Remote's buttons.
+enum HostAct {
+    Connect(String),
+    /// Connect to it at every start, or no longer.
+    AtStart(String),
+    Rename(String),
+    Forget(String),
+    /// The Connect… dialog.
+    Add,
+    Check,
+    LetIn,
+    /// The paired machine with this `authorized_keys` line.
+    ShutOut(String),
 }
 
 /// A project's defaults as text (what `Project::apply_defaults` takes).
@@ -812,6 +861,10 @@ impl SettingsView {
         match c {
             Cat::Plugins => Self::hit(q, &["plugins extensions install themes file icons commands prompts scripts"]),
             Cat::Projects => !self.projects_of(projects, q).is_empty(),
+            Cat::Remote => {
+                Self::hit(q, &["remote hosts machines ssh pair pairing code connect"])
+                    || !self.items_of(c, q).is_empty()
+            }
             Cat::Keyboard => !Self::keys_of(q).is_empty(),
             Cat::Appearance => {
                 Self::hit(q, &["appearance theme themes colors dark light contrast"])
@@ -1089,6 +1142,29 @@ fn act(
                 cx,
             )
         }),
+        Some(Apply::Host(a)) => w.update(cx, |w, cx| match a {
+            HostAct::Connect(h) => w.connect_remote(h, window, cx),
+            HostAct::AtStart(h) => {
+                w.change_settings(|s| s.remote_start = if s.remote_start == h { "last".into() } else { h }, cx)
+            }
+            HostAct::Rename(h) => w.open_host_rename(h, window, cx),
+            HostAct::Forget(h) => w.forget_host(&h, cx),
+            HostAct::Add => {
+                w.open_connect(cx);
+                w.focus_dialog(window, cx);
+            }
+            HostAct::Check => {
+                w.probe_hosts(cx);
+                w.read_paired(cx);
+            }
+            HostAct::LetIn => w.open_let_in(window, cx),
+            HostAct::ShutOut(line) => {
+                let m = w.paired.iter().flatten().flatten().find(|m| m.line == line).cloned();
+                if let Some(m) = m {
+                    w.ask_shut_out(m, window, cx);
+                }
+            }
+        }),
         Some(Apply::Close) => w.update(cx, |w, cx| w.close_overlay(window, cx)),
         Some(Apply::Settings(k, v)) => w.update(cx, |w, cx| w.change_settings(|s| set(s, k, v), cx)),
         Some(Apply::Theme(id)) => w.update(cx, |w, cx| w.change_settings(|s| s.theme = id, cx)),
@@ -1332,6 +1408,9 @@ impl Render for SettingsView {
                     }
                 }
                 c => {
+                    if c == Cat::Remote {
+                        rows.extend(Self::hosts_section(&w, &s, &view, &ws, cx));
+                    }
                     for item in self.items_of(c, &q) {
                         rows.push(self.item_row(item, &s, &view, &ws));
                     }
@@ -1645,6 +1724,194 @@ impl SettingsView {
                 action,
                 (pics, icons),
             ));
+        }
+        rows
+    }
+
+    /// Settings → Remote: the saved hosts, and letting a machine in.
+    fn hosts_section(
+        w: &gpui::Entity<Workspace>,
+        s: &Settings,
+        view: &WeakEntity<SettingsView>,
+        ws: &WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let t = theme::get();
+        let run = |a: fn(String) -> HostAct, h: &str| {
+            let (view, ws, h) = (view.clone(), ws.clone(), h.to_string());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                act(&view, &ws, window, cx, |_, _, _, _| Some(Apply::Host(a(h.clone()))))
+            }
+        };
+        let hosts: Vec<_> = {
+            let w = w.read(cx);
+            w.remote_hosts.iter().map(|h| (h.clone(), w.host_name(h), w.host_status.get(h).copied())).collect()
+        };
+        // Asked once; after that Check again.
+        if hosts.iter().any(|(.., s)| s.is_none()) {
+            let ws = ws.clone();
+            cx.defer(move |cx| drop(ws.update(cx, |w, cx| w.probe_hosts(cx))));
+        }
+        let mut rows = vec![
+            div()
+                .text_size(z(text_size::XS))
+                .text_color(t.text.dim)
+                .child(
+                    "Machines whose Dirigent you connected to from here. A new one: connect to it once, by its ssh \
+                     address or with a pairing code.",
+                )
+                .into_any_element(),
+            div()
+                .flex()
+                .gap(z(space::SM))
+                .py(z(space::MD))
+                .child(ui::button("hosts-add", "Connect…", true, true).on_click(run(|_| HostAct::Add, "")))
+                .child(ui::button("hosts-check", "Check again", false, true).on_click(run(|_| HostAct::Check, "")))
+                .into_any_element(),
+        ];
+        for (host, name, status) in hosts {
+            let at_start = s.remote_start == host;
+            let named = name != host;
+            let top = div()
+                .flex()
+                .items_center()
+                .gap(z(space::MD))
+                .child(ui::icon(icon::SERVER, 15., t.text.muted))
+                .child(
+                    div().min_w_0().truncate().text_size(z(text_size::SM)).font_weight(FontWeight::MEDIUM).child(name),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(z(text_size::XS))
+                        .text_color(t.text.dim)
+                        .when(named, |d| d.child(host.clone())),
+                )
+                .child(crate::workspace::host_status(status.as_ref()));
+            let bottom = div()
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .child(
+                    div()
+                        .id("at-start")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(z(space::SM))
+                        .cursor_pointer()
+                        .text_size(z(text_size::SM))
+                        .text_color(if at_start { t.text.primary } else { t.text.muted })
+                        .child(ui::check_box(at_start))
+                        .child("At start")
+                        .tooltip(tip("Connect to it every time Dirigent starts"))
+                        .on_click(run(HostAct::AtStart, &host)),
+                )
+                .child(div().flex_1())
+                .child(
+                    ui::button("forget", "Forget", false, true)
+                        .tooltip(tip("Take it off this list; its ssh key stays as it is"))
+                        .on_click(run(HostAct::Forget, &host)),
+                )
+                .child(ui::button("rename", "Rename…", false, true).on_click(run(HostAct::Rename, &host)))
+                .child(ui::button("connect", "Connect", false, true).on_click(run(HostAct::Connect, &host)));
+            rows.push(
+                div()
+                    // Its own id scope for the buttons.
+                    .id(gpui::ElementId::Name(format!("host-{host}").into()))
+                    .flex()
+                    .flex_col()
+                    .gap(z(space::MD))
+                    .mb(z(space::SM))
+                    .p(z(space::LG))
+                    .rounded(z(radius::LG))
+                    .border_1()
+                    .border_color(t.border.subtle)
+                    .bg(t.bg.elevated)
+                    .child(top)
+                    .child(bottom)
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(z(space::LG))
+                .py(z(space::MD))
+                .border_b_1()
+                .border_color(t.border.subtle)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(z(space::XXS))
+                        .child(
+                            div()
+                                .text_size(z(text_size::SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Let a machine connect here"),
+                        )
+                        .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                            "Type the pairing code it shows; it can then drive the sessions here, but gets no \
+                             shell of its own over ssh.",
+                        )),
+                )
+                .child(ui::button("let-in", "Let a machine in…", false, s.remote_accept).map(
+                    |b| match s.remote_accept {
+                        true => b.on_click(run(|_| HostAct::LetIn, "")),
+                        false => b.tooltip(tip("Turn on \"Other machines can connect here\" first")),
+                    },
+                ))
+                .into_any_element(),
+        );
+        match w.read(cx).paired.clone() {
+            None => {
+                let ws = ws.clone();
+                cx.defer(move |cx| drop(ws.update(cx, |w, cx| w.read_paired(cx))));
+            }
+            Some(Err(e)) => rows.push(
+                div()
+                    .py(z(space::SM))
+                    .text_size(z(text_size::XS))
+                    .text_color(t.state.error)
+                    .child(format!("Machines let in here: {e}"))
+                    .into_any_element(),
+            ),
+            Some(Ok(machines)) => {
+                if !machines.is_empty() {
+                    rows.push(
+                        div()
+                            .pt(z(space::MD))
+                            .text_size(z(text_size::XS))
+                            .text_color(t.text.dim)
+                            .child("Let in with a code:")
+                            .into_any_element(),
+                    );
+                }
+                rows.extend(machines.into_iter().map(|m| {
+                    div()
+                        .id(gpui::ElementId::Name(format!("paired-{}", m.line).into()))
+                        .flex()
+                        .items_center()
+                        .gap(z(space::MD))
+                        .mt(z(space::SM))
+                        .px(z(space::LG))
+                        .py(z(space::MD))
+                        .rounded(z(radius::LG))
+                        .border_1()
+                        .border_color(t.border.subtle)
+                        .bg(t.bg.elevated)
+                        .child(ui::icon(icon::SERVER, 15., t.text.muted))
+                        .child(div().flex_1().min_w_0().truncate().text_size(z(text_size::SM)).child(m.name))
+                        .child(ui::button("shut-out", "Remove…", false, true).on_click(run(HostAct::ShutOut, &m.line)))
+                        .into_any_element()
+                }))
+            }
         }
         rows
     }

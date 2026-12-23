@@ -749,6 +749,7 @@ impl Workspace {
             }
             Then::Resume { dir, id, project } => self.resume_new(dir, id, project, window, cx),
             Then::Review(root, scope) => self.start_review(root, scope, window, cx),
+            Then::ShutOut(m) => self.shut_out(m, cx),
             Then::Update(v) => self.install_update(v, cx),
             Then::TrustPlugin(t) => self.plugin_trusted(t, window, cx),
         }

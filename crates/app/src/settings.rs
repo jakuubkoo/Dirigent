@@ -182,6 +182,12 @@ pub struct Settings {
     /// `terminal.remote_fit_both`: a session shown on another machine too (remote mode) fits the smaller screen;
     /// off, it takes the size of the side that typed or clicked last.
     pub remote_fit_both: bool,
+    /// `remote.connect_at_start`: "last" (the host connected when it was closed), "never", or a host.
+    pub remote_start: String,
+    /// `remote.notifications`: sessions on the connected host notify here (which ones: `notifications`).
+    pub remote_notify: bool,
+    /// `remote.accept`: other machines may show and drive the sessions here.
+    pub remote_accept: bool,
     pub notifications: Notifications,
     pub diff_mode: DiffMode,
     pub split_style: SplitStyle,
@@ -271,6 +277,9 @@ impl Default for Settings {
             ansi: String::new(),
             history_on_disk: true,
             remote_fit_both: true,
+            remote_start: "last".into(),
+            remote_notify: true,
+            remote_accept: true,
             notifications: Notifications::default(),
             diff_mode: DiffMode::Unified,
             split_style: SplitStyle::Clean,
@@ -317,6 +326,7 @@ const KEYS: &[(&str, &[&str])] = &[
             "remote_fit_both",
         ],
     ),
+    ("remote", &["connect_at_start", "notifications", "accept"]),
     ("notifications", &["needs_you", "done", "sound"]),
     ("diff", &["mode", "split_style", "engine", "comments"]),
     ("layout", &["sessions", "files", "changes", "search", "database", "left_width", "right_width"]),
@@ -365,6 +375,11 @@ impl Settings {
                     "ansi": s.ansi,
                     "history_on_disk": s.history_on_disk,
                     "remote_fit_both": s.remote_fit_both,
+                },
+                "remote": {
+                    "connect_at_start": s.remote_start,
+                    "notifications": s.remote_notify,
+                    "accept": s.remote_accept,
                 },
                 "notifications": {
                     "needs_you": s.notifications.needs_you,
@@ -494,6 +509,15 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
         ),
         history_on_disk: g.get("terminal", "history_on_disk", d.history_on_disk, "true or false", |_| true),
         remote_fit_both: g.get("terminal", "remote_fit_both", d.remote_fit_both, "true or false", |_| true),
+        remote_start: g.get(
+            "remote",
+            "connect_at_start",
+            d.remote_start.clone(),
+            "\"last\", \"never\" or a host",
+            |h: &String| !h.trim().is_empty(),
+        ),
+        remote_notify: g.get("remote", "notifications", d.remote_notify, "true or false", |_| true),
+        remote_accept: g.get("remote", "accept", d.remote_accept, "true or false", |_| true),
         notifications: Notifications {
             needs_you: g.get("notifications", "needs_you", d.notifications.needs_you, "true or false", |_| true),
             done: g.get("notifications", "done", d.notifications.done, "true or false", |_| true),
@@ -866,6 +890,9 @@ mod tests {
             ansi: ["#000000"; 16].join(" "),
             history_on_disk: false,
             remote_fit_both: false,
+            remote_start: "me@pc".into(),
+            remote_notify: false,
+            remote_accept: false,
             split_style: SplitStyle::Classic,
             diff_engine: DiffEngine::Word,
             comment_style: CommentStyle::Row,

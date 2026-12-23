@@ -24,6 +24,7 @@ mod line_edit;
 mod lsp;
 mod markdown;
 mod notify;
+mod pair;
 mod perf;
 mod persist;
 mod plugins;

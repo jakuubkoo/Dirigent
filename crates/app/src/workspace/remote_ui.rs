@@ -11,8 +11,20 @@ use crate::remote::{AgentState, Client, Event, HostStatus, Info, Msg};
 use crate::theme::{height, radius, space, text_size, z};
 use crate::ui::{self, icon};
 
+/// The dialog where another machine's pairing code is typed.
+pub(super) struct LetIn {
+    pub addr: LineEdit,
+    pub code: LineEdit,
+    pub on_code: bool,
+    busy: bool,
+    /// The machine let in, or why not.
+    result: Option<Result<String, String>>,
+}
+
 pub(super) struct Remote {
     pub dest: String,
+    /// The host as shown: the name the user gave it, else `dest`.
+    pub name: String,
     /// None once the connection ended (`status` says why).
     pub client: Option<Arc<Client>>,
     pub sessions: Vec<Info>,
@@ -68,6 +80,28 @@ fn remember(hosts: &mut Vec<String>, dest: String) {
     hosts.retain(|h| *h != dest);
     hosts.insert(0, dest);
     hosts.truncate(10);
+}
+
+/// Whether a saved host answers: a dot and a word.
+pub(crate) fn host_status(s: Option<&HostStatus>) -> gpui::Div {
+    let t = theme::get();
+    let (dot, status) = match s {
+        Some(HostStatus::Running) => (Some(t.state.done), "active"),
+        Some(HostStatus::NoDirigent) => (Some(t.state.needs_you), "on, Dirigent isn't running"),
+        Some(HostStatus::Refused) => (Some(t.state.error), "on, ssh refused the key"),
+        Some(HostStatus::Offline) => (None, "offline"),
+        Some(HostStatus::Checking) | None => (None, "checking…"),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(z(space::SM))
+        .child(div().flex_none().size(z(7.)).rounded_full().map(|d| match dot {
+            Some(c) => d.bg(c),
+            None => d.border_1().border_color(t.text.dim),
+        }))
+        .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(status))
 }
 
 impl Remote {
@@ -131,10 +165,16 @@ impl Workspace {
     }
 
     /// Remote: Connect… (Command Center): asks for the host.
-    pub(super) fn open_connect(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_connect(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         let last = self.remote.as_ref().map(|r| &r.dest).or(self.remote_hosts.first()).cloned().unwrap_or_default();
         self.modal = Some(Modal::Connect { edit: LineEdit::new(&last) });
+        self.probe_hosts(cx);
+        cx.notify();
+    }
+
+    /// Asks every saved host whether it answers (`host_status`).
+    pub(crate) fn probe_hosts(&mut self, cx: &mut Context<Self>) {
         for host in self.remote_hosts.clone() {
             if self.host_status.get(&host) == Some(&HostStatus::Checking) {
                 continue; // still being asked
@@ -148,12 +188,305 @@ impl Workspace {
                 let status = rx.recv().await.unwrap_or(HostStatus::Offline);
                 let _ = this.update(cx, |w, cx| {
                     w.host_status.insert(host, status);
+                    w.sync_settings_view(cx);
                     cx.notify();
                 });
             })
             .detach();
         }
+        self.sync_settings_view(cx);
         cx.notify();
+    }
+
+    /// The name the user gave `host`, else `host`.
+    pub(crate) fn host_name(&self, host: &str) -> String {
+        self.remote_names.get(host).cloned().unwrap_or_else(|| host.to_string())
+    }
+
+    /// The keys to the open dialog (Settings keeps its own focus).
+    pub(crate) fn focus_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+    }
+
+    pub(crate) fn open_host_rename(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        let edit = LineEdit::new(self.host_name(&host));
+        self.modal = Some(Modal::HostRename { host, edit });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Empty, or the address itself: no name of its own.
+    pub(super) fn name_host(&mut self, host: String, name: &str, cx: &mut Context<Self>) {
+        if name.is_empty() || name == host {
+            self.remote_names.remove(&host);
+        } else {
+            self.remote_names.insert(host.clone(), name.to_string());
+        }
+        let shown = self.host_name(&host);
+        if let Some(r) = self.remote.as_mut().filter(|r| r.dest == host) {
+            r.name = shown;
+        }
+        self.mark_dirty(cx);
+        self.sync_settings_view(cx);
+    }
+
+    /// Remote: Show a pairing code…: connects to the host it is typed on.
+    pub(crate) fn open_pair_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = Some(Modal::PairCode(match crate::pair::offer() {
+            Ok((offer, done)) => {
+                let code = offer.code.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(result) = done.recv().await else { return };
+                    let _ = this.update_in(cx, |w, window, cx| {
+                        // Closed meanwhile (or another code is shown): not wanted any more.
+                        if !matches!(&w.modal, Some(Modal::PairCode(Ok(o))) if o.code == code) {
+                            return;
+                        }
+                        match result {
+                            Ok(dest) => {
+                                w.modal = None;
+                                w.connect_remote(dest, window, cx);
+                            }
+                            Err(e) => w.modal = Some(Modal::PairCode(Err(e))),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                Ok(offer)
+            }
+            Err(e) => Err(e),
+        }));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn pair_code_view(
+        &self,
+        card: gpui::Div,
+        offer: &Result<crate::pair::Offer, String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = theme::get();
+        let small = |s: String| div().text_size(z(text_size::SM)).text_color(t.text.muted).child(s);
+        let field = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(z(space::MD))
+                .child(div().w(z(64.)).flex_none().text_size(z(text_size::SM)).text_color(t.text.muted).child(label))
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(z(text_size::MD))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+        };
+        let card = card.child(div().font_weight(FontWeight::SEMIBOLD).child("Pair with another machine"));
+        match offer {
+            Ok(o) => card
+                .child(small(
+                    "On the machine you want to connect to, open Settings → Remote → Let a machine in… and type:"
+                        .into(),
+                ))
+                .child(field("Address", o.addr.clone()))
+                .child(field("Code", o.code.clone()))
+                .child(small("Waiting for it…".into()))
+                .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(format!(
+                    "While this is open (5 minutes at most) this machine listens on port {}; a firewall here has to \
+                     allow it. Only a machine that knows the code gets an answer, and the code works once. It adds \
+                     your ssh key there; an address reachable from there works too (Tailscale, a host name).",
+                    crate::pair::PORT
+                )))
+                .child(
+                    div().flex().justify_end().child(
+                        ui::button("pair-cancel", "Cancel", false, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                    ),
+                ),
+            Err(e) => card.child(div().text_size(z(text_size::SM)).text_color(t.state.error).child(e.clone())).child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(z(space::SM))
+                    .child(
+                        ui::button("pair-close", "Close", false, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                    )
+                    .child(
+                        ui::button("pair-again", "New code", true, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_pair_code(window, cx))),
+                    ),
+            ),
+        }
+        .into_any_element()
+    }
+
+    /// Remote: Let another machine in…
+    pub(crate) fn open_let_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let (addr, code) = (LineEdit::new(""), LineEdit::new(""));
+        self.modal = Some(Modal::LetIn(LetIn { addr, code, on_code: false, busy: false, result: None }));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The dialog's Let in (Enter).
+    pub(super) fn let_in(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::LetIn(l)) = &mut self.modal else { return };
+        if l.busy || l.addr.text.trim().is_empty() || l.code.text.trim().is_empty() {
+            return;
+        }
+        (l.busy, l.result) = (true, None);
+        let (addr, code) = (l.addr.text.clone(), l.code.text.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || tx.send_blocking(crate::pair::let_in(&addr, &code)));
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else { return };
+            let _ = this.update(cx, |w, cx| {
+                w.read_paired(cx);
+                match &mut w.modal {
+                    Some(Modal::LetIn(l)) if l.busy => (l.busy, l.result) = (false, Some(result)),
+                    // Closed meanwhile: a machine let in is still said.
+                    _ => {
+                        if let Ok(name) = result {
+                            w.flash(format!("Let {name} in: it can connect now"), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Reads which machines were let in here (WSL may take a second to start).
+    pub(crate) fn read_paired(&mut self, cx: &mut Context<Self>) {
+        self.change_paired(|| Ok(()), cx);
+    }
+
+    /// Settings → Remote → Remove…: asks first.
+    pub(crate) fn ask_shut_out(&mut self, m: crate::pair::Machine, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Some(Modal::Confirm {
+            title: format!("Remove {}?", m.name),
+            body:
+                "Its ssh key is taken out here, so it can't connect until it is paired again. Machines connected now \
+                   are disconnected; the others reconnect by themselves. The sessions keep running."
+                    .into(),
+            files: Vec::new(),
+            ok: "Remove",
+            danger: true,
+            then: Then::ShutOut(m),
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn shut_out(&mut self, m: crate::pair::Machine, cx: &mut Context<Self>) {
+        let gate = self.remote_gate.clone();
+        self.paired_reading = false;
+        self.change_paired(
+            move || {
+                crate::pair::shut_out(&m)?;
+                gate.end_all(); // after the key is gone: it can't come back
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    /// Runs `change` on the paired machines, then reads them.
+    fn change_paired(&mut self, change: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.paired_reading, true) {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || tx.send_blocking(change().and_then(|()| crate::pair::machines())));
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else { return };
+            let _ = this.update(cx, |w, cx| {
+                (w.paired, w.paired_reading) = (Some(result), false);
+                w.sync_settings_view(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn let_in_view(&self, card: gpui::Div, l: &LetIn, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let card = card.child(div().font_weight(FontWeight::SEMIBOLD).child("Let another machine in"));
+        if let Some(Ok(name)) = &l.result {
+            return card
+                .child(
+                    div()
+                        .text_size(z(text_size::SM))
+                        .text_color(t.text.muted)
+                        .child(format!("{name} can connect to this machine now; it does so by itself.")),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        ui::button("let-in-done", "Done", true, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                    ),
+                )
+                .into_any_element();
+        }
+        let field = |id: &'static str, label: &'static str, edit: &LineEdit, code: bool, hint: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(z(space::MD))
+                .child(div().w(z(64.)).flex_none().text_size(z(text_size::SM)).text_color(t.text.muted).child(label))
+                .child(
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_text()
+                        .child(ui::text_input(edit, l.on_code == code, hint))
+                        .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                            if let Some(Modal::LetIn(l)) = &mut w.modal {
+                                l.on_code = code;
+                                cx.notify();
+                            }
+                        })),
+                )
+        };
+        let ready = !l.busy && !l.addr.text.trim().is_empty() && !l.code.text.trim().is_empty();
+        let key_in = if cfg!(windows) { "~/.ssh/authorized_keys in WSL" } else { "~/.ssh/authorized_keys" };
+        card.child(div().text_size(z(text_size::SM)).text_color(t.text.muted).child(
+            "On the other machine: Remote: Connect… → Pair with a code…, then type here what it shows. It can show and \
+             drive the sessions here, typing into them as you do.",
+        ))
+        .child(field("let-in-addr", "Address", &l.addr, false, "192.168.0.5"))
+        .child(field("let-in-code", "Code", &l.code, true, "XXXX-XXXX-XXXX-XXXX"))
+        .children(match &l.result {
+            Some(Err(e)) => Some(div().text_size(z(text_size::SM)).text_color(t.state.error).child(e.clone())),
+            _ => None,
+        })
+        .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(format!(
+            "Adds its ssh key to {key_in}, for Dirigent only: no shell or port forwarding, and nothing at all while \
+             Dirigent is closed. Take it out again in Settings → Remote. No port is opened here."
+        )))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(z(space::SM))
+                .child(
+                    ui::button("let-in-cancel", "Cancel", false, true)
+                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx))),
+                )
+                .child(
+                    ui::button("let-in-ok", if l.busy { "Pairing…" } else { "Let in" }, true, ready)
+                        .when(ready, |b| b.on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.let_in(cx)))),
+                ),
+        )
+        .into_any_element()
     }
 
     /// ssh to `dest` running the attach helper, its events coming to `remote_event`.
@@ -177,10 +510,11 @@ impl Workspace {
         }
     }
 
-    pub(super) fn connect_remote(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn connect_remote(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
         self.remote = None;
         let (client, status, task) = Self::start_client(&dest, window, cx);
         self.remote = Some(Remote {
+            name: self.host_name(&dest),
             dest,
             client,
             sessions: Vec::new(),
@@ -259,8 +593,13 @@ impl Workspace {
     }
 
     /// A saved host removed from the Connect… dialog.
-    fn forget_host(&mut self, host: &str, cx: &mut Context<Self>) {
+    pub(crate) fn forget_host(&mut self, host: &str, cx: &mut Context<Self>) {
         self.remote_hosts.retain(|h| h != host);
+        self.remote_names.remove(host);
+        if self.settings.remote_start == host {
+            self.change_settings(|s| s.remote_start = "last".into(), cx);
+        }
+        self.sync_settings_view(cx);
         self.mark_dirty(cx);
         cx.notify();
     }
@@ -362,7 +701,7 @@ impl Workspace {
     ) -> gpui::AnyElement {
         let t = theme::get();
         let ready = !edit.text.trim().is_empty();
-        let dest = self.remote.as_ref().map_or("", |r| r.dest.as_str());
+        let dest = self.remote.as_ref().map_or("", |r| r.name.as_str());
         card.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Commit every change on {dest}")))
             .child(
                 div().text_size(z(text_size::SM)).text_color(t.text.muted).child(
@@ -603,7 +942,7 @@ impl Workspace {
                     .child(
                         bar_button("remote-push", false)
                             .child("Push")
-                            .tooltip(ui::tip(format!("git push on {}", r.dest)))
+                            .tooltip(ui::tip(format!("git push on {}", r.name)))
                             .map(|b| match busy {
                                 true => b.text_color(t.text.faint).cursor_not_allowed(),
                                 false => b.on_click(
@@ -820,14 +1159,16 @@ impl Workspace {
                         AgentState::Done => crate::agent::State::Done,
                         _ => continue,
                     };
+                    let on = self.settings.remote_notify;
                     let looking = r.shown && r.attached() == Some(s.id);
-                    if was.is_some_and(|w| w != s.state)
+                    if on
+                        && was.is_some_and(|w| w != s.state)
                         && crate::notify::should_notify(state, self.window_active, looking, self.settings.notifications)
                     {
                         let urgent = s.state == AgentState::NeedsYou;
                         notices.push(crate::notify::Notice {
                             tab: REMOTE_NOTICE | (s.id as u32 & !REMOTE_NOTICE),
-                            title: format!("{} · {}", s.title.chars().take(60).collect::<String>(), r.dest),
+                            title: format!("{} · {}", s.title.chars().take(60).collect::<String>(), r.name),
                             body: if urgent { "Needs your input" } else { "Finished" }.into(),
                             urgent,
                             sound: self.settings.notifications.sound,
@@ -901,6 +1242,10 @@ impl Workspace {
                     }
                 }
             }
+            Event::HostLacks => {
+                let text = format!("The Dirigent on {} is too old for this: update it there", r.name);
+                self.flash(text, cx);
+            }
             Event::Closed(why) => {
                 r.client = None;
                 r.want = None;
@@ -915,8 +1260,8 @@ impl Workspace {
                 }
                 let why = if why.is_empty() { "Disconnected".to_string() } else { why };
                 // Tried again on its own (a laptop asleep, Wi-Fi gone), waiting longer each time; not when the two
-                // Dirigents can't talk (versions) or ssh can't run.
-                if why.contains("update both") || why.starts_with("can't run ssh") {
+                // Dirigents can't talk (versions), the host lets nobody in, or ssh can't run.
+                if crate::remote::is_final(&why) {
                     r.status = Some(why);
                 } else {
                     let wait = [2, 5, 10, 30][r.retries.min(3) as usize];
@@ -948,7 +1293,7 @@ impl Workspace {
             .text_size(z(text_size::XS))
             .text_color(color)
             .child(ui::icon(icon::SERVER, 12., color))
-            .child(div().max_w(z(200.)).truncate().child(r.dest.clone()))
+            .child(div().max_w(z(200.)).truncate().child(r.name.clone()))
     }
 
     /// The top of the Sessions panel showing a host: the host, New session, Reconnect and Disconnect; what the
@@ -991,7 +1336,7 @@ impl Workspace {
                         .pl(z(space::XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if on { t.text.primary } else { t.text.muted })
-                        .child(r.dest.clone()),
+                        .child(r.name.clone()),
                 )
                 .child(match on {
                     true => action("remote-new", icon::PLUS, "New session there (where its last one opened)")
@@ -1183,13 +1528,6 @@ impl Workspace {
         let hosts = self.remote_hosts.iter().enumerate().map(|(i, h)| {
             let (to, gone) = (h.clone(), h.clone());
             let gname = SharedString::from(format!("saved-host-{i}"));
-            let (dot, status) = match self.host_status.get(h) {
-                Some(HostStatus::Running) => (Some(t.state.done), "active"),
-                Some(HostStatus::NoDirigent) => (Some(t.state.needs_you), "on, Dirigent isn't running"),
-                Some(HostStatus::Refused) => (Some(t.state.error), "on, ssh refused the key"),
-                Some(HostStatus::Offline) => (None, "offline"),
-                Some(HostStatus::Checking) | None => (None, "checking…"),
-            };
             div()
                 .id(("saved-host", i))
                 .group(gname.clone())
@@ -1204,12 +1542,11 @@ impl Workspace {
                 .hover(|s| s.bg(t.bg.hover))
                 .text_size(z(text_size::SM))
                 .child(ui::icon(icon::SERVER, 13., t.text.muted))
-                .child(div().flex_1().min_w_0().truncate().child(h.clone()))
-                .child(div().flex_none().size(z(7.)).rounded_full().map(|d| match dot {
-                    Some(c) => d.bg(c),
-                    None => d.border_1().border_color(t.text.dim),
+                .child(div().flex_1().min_w_0().truncate().child(match self.remote_names.get(h) {
+                    Some(name) => format!("{name} · {h}"),
+                    None => h.clone(),
                 }))
-                .child(div().flex_none().text_size(z(text_size::XS)).text_color(t.text.muted).child(status))
+                .child(host_status(self.host_status.get(h)))
                 .child(
                     div()
                         .id(("forget-host", i))
@@ -1253,6 +1590,24 @@ impl Workspace {
             )
             .child(super::view::text_field(edit))
             .children(saved)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(z(space::MD))
+                    .child(
+                        ui::button("connect-pair", "Pair with a code…", false, true)
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.open_pair_code(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(z(text_size::XS))
+                            .text_color(t.text.dim)
+                            .child("The first time: sets up the ssh key for you, with a code typed on that machine."),
+                    ),
+            )
             .child(
                 div()
                     .text_size(z(text_size::XS))

@@ -79,6 +79,8 @@ fn command_only() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)> {
         ("", "Claude: Session history of this project…", Box::new(SessionHistory)),
         ("", "Remote: Connect to another machine's Dirigent…", Box::new(ConnectRemote)),
         ("", "Remote: Disconnect", Box::new(DisconnectRemote)),
+        ("", "Remote: Show a pairing code (to connect from here)…", Box::new(PairShowCode)),
+        ("", "Remote: Let another machine in (type its pairing code)…", Box::new(PairLetIn)),
     ]
 }
 

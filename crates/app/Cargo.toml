@@ -20,6 +20,8 @@ base64 = "0.22"
 # Transcript prefilter in history.rs; already in the graph (git, regex).
 memchr = "2"
 serde = { version = "1", features = ["derive"] }
+# Pairing codes and their HMAC (pair.rs); already in the graph (mysql's TLS).
+ring = "0.17"
 async-channel = "2.5"
 # The editor's text buffer (MIT). LF-only line breaks: CRLF is normalized on load, lone CR makes a file read-only.
 ropey = { version = "=1.6.1", default-features = false, features = ["simd"] }

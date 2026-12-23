@@ -68,6 +68,16 @@ All notable changes to Dirigent are recorded here. The format follows
   a result opens at its line.
   A dropped connection (a laptop asleep, Wi-Fi gone) reconnects on its own and shows the same session again, and
   Dirigent connects again at start when it was connected on quit.
+  The two machines may run different versions: each says what it can do when connecting, and what the host is too old
+  for says to update it there. "Update both" is left for changes that can't work across versions.
+  Settings → Remote: the hosts you connected to with their status (rename, forget, connect to one at every start),
+  notifications from the host on or off, whether other machines may connect here (off disconnects them), and "Fit both
+  screens" (moved from Terminal).
+  Pairing with a code instead of copying ssh keys: Connect… → Pair with a code… shows an address and a code, typed on
+  the host in Settings → Remote → Let a machine in…. The machine showing the code listens on port 27113 while that
+  dialog is open (5 minutes at most), the host opens nothing; every message is signed with the code, which works once.
+  The key let in is good for Dirigent only (no shell, no port forwarding over ssh); Settings → Remote lists the machines
+  let in, and Remove… takes a key out and ends its connection.
 
 ### Changed
 
