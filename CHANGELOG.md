@@ -64,8 +64,10 @@ All notable changes to Dirigent are recorded here. The format follows
   Its sessions notify here when they need you or finish, like local ones; the notification shows that session.
   The panels work on the shown session's repository there: Changes lists its changed files with their diffs, Commit
   all… commits them, Push pushes the branch, and the branch button switches or creates one (it asks first when there
-  are uncommitted changes); Files browses its directory and shows files with syntax colors; Search searches them and
+  are uncommitted changes); Files browses its directory and opens files with syntax colors; Search searches them and
   a result opens at its line.
+  Files there are edited like local ones: Ctrl+S saves on that machine, only over the version you opened (one Claude
+  changed meanwhile asks first: Show diff, Overwrite), and unsaved edits survive a dropped connection.
   A dropped connection (a laptop asleep, Wi-Fi gone) reconnects on its own and shows the same session again, and
   Dirigent connects again at start when it was connected on quit.
   The two machines may run different versions: each says what it can do when connecting, and what the host is too old

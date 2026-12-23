@@ -8,6 +8,10 @@
 //!   `crlf.txt` (CRLF), `bin.dat` (binary), `huge.rs` (over the limit)): read-only files, a CRLF edit + save keeping
 //!   CRLF, and the unsaved-edits dialog on Ctrl+Tab, closing another session and the window's x (Cancel keeps the
 //!   edits, Discard goes on).
+//!
+//! Remote mode, on its own (with `--connect` to a second instance whose shown session is in a scratch repo):
+//! - `DIRIGENT_PERF_HOST_CHECK=<rel>;<file>;<other rel>`: the same for a host's file (`<file>`: where `<rel>` is on
+//!   disk), then the unsaved-edits dialog and a dropped connection.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,12 +31,13 @@ fn with_file<R>(
     cx: &mut AsyncWindowContext,
     f: impl FnOnce(&mut FileView, &mut gpui::Context<FileView>) -> R,
 ) -> Option<R> {
-    this.update(cx, |w, cx| match &w.overlay {
-        Some(Overlay::File(v)) => Some(v.update(cx, f)),
+    let view = this.update(cx, |w, _| match &w.overlay {
+        Some(Overlay::File(v)) => Some(v.clone()),
+        None => w.remote.as_ref()?.shown_edit().cloned(),
         _ => None,
-    })
-    .ok()
-    .flatten()
+    });
+    // Not inside the workspace's update: a key isn't either, and saving a host's file updates the workspace.
+    Some(view.ok()??.update(cx, f))
 }
 
 /// Opens `path` in the editor (dropping the open one's edits) and waits for it.
@@ -241,4 +246,144 @@ async fn check(this: &WeakEntity<Workspace>, cx: &mut AsyncWindowContext, path: 
     let s = state(cx).unwrap_or_default();
     ok(!s.1 && s.0 == disk() && s.2 == "none", "Overwrite writes my text");
     eprintln!("[check] done");
+}
+
+/// Waits until the open file's (text, dirty, banner) are as `want` has them; what they are after 8 s otherwise.
+async fn until(
+    this: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+    what: &str,
+    want: impl Fn(&(String, bool, &'static str)) -> bool,
+) {
+    let mut last = None;
+    for _ in 0..80 {
+        last = with_file(this, cx, |f, _| f.perf_state()).flatten();
+        if last.as_ref().is_some_and(&want) {
+            return ok(true, what);
+        }
+        sleep(cx, 100).await;
+    }
+    ok(false, &format!("{what}: {last:?}"));
+}
+
+pub(super) async fn host_check(this: WeakEntity<Workspace>, cx: &mut AsyncWindowContext, spec: &str) {
+    let this = &this;
+    let mut parts = spec.split(';');
+    let (Some(rel), Some(path), Some(other)) = (parts.next(), parts.next().map(Path::new), parts.next()) else {
+        return eprintln!("[check] ✗ DIRIGENT_PERF_HOST_CHECK=<rel>;<file>;<other rel>");
+    };
+    let disk = || std::fs::read_to_string(path).unwrap_or_default();
+    let key = |cx: &mut AsyncWindowContext, k: &str, ctrl: bool| with_file(this, cx, |f, cx| f.perf_key(k, ctrl, cx));
+    let attached = |w: &Workspace| w.remote.as_ref().is_some_and(|r| r.view.is_some() && r.changes.is_some());
+    for _ in 0..200 {
+        if this.update(cx, |w, _| attached(w)).unwrap_or(false) {
+            break;
+        }
+        sleep(cx, 100).await;
+    }
+    let open = |cx: &mut AsyncWindowContext, rel: &str| {
+        let _ = this.update_in(cx, |w, window, cx| w.remote_open(Some(rel.into()), None, window, cx));
+    };
+    let first = disk();
+    open(cx, rel);
+    until(this, cx, "a host's file opens in the editor", |s| s.0.replace('\n', "\r\n") == first && !s.1).await;
+
+    key(cx, "end", true);
+    key(cx, "m", false);
+    until(this, cx, "typing makes it dirty", |s| s.1).await;
+    key(cx, "s", true);
+    until(this, cx, "Ctrl+S: clean again", |s| !s.1 && s.2 == "none").await;
+    ok(disk() == format!("{first}m"), "written on the host, CRLF kept");
+    sleep(cx, 3000).await; // git's status of it arrives, the file is read again
+    ok(with_file(this, cx, |f, _| f.perf_state()).flatten().is_some_and(|s| s.2 == "none"), "my own save isn't news");
+
+    std::fs::write(path, "agent\r\n").unwrap();
+    until(this, cx, "changed there, no unsaved edits: reloaded", |s| s.0 == "agent\n" && !s.1).await;
+    key(cx, "x", false);
+    std::fs::write(path, "agent again\r\n").unwrap();
+    key(cx, "s", true);
+    until(this, cx, "changed there under my edits, Ctrl+S: conflict", |s| s.1 && s.2 == "conflict").await;
+    ok(disk() == "agent again\r\n", "nothing written");
+    if let Some(dir) = path.parent() {
+        std::fs::write(dir.join("noise.txt"), "x").unwrap(); // another change in the repo: the file is read again
+    }
+    sleep(cx, 4000).await;
+    let s = with_file(this, cx, |f, _| f.perf_state()).flatten().unwrap_or_default();
+    ok(s.2 == "conflict", "another file changing there leaves the conflict banner as it is");
+    with_file(this, cx, |f, cx| f.perf_overwrite(cx));
+    until(this, cx, "Overwrite", |s| !s.1 && s.2 == "none").await;
+    ok(disk().contains('x'), "Overwrite writes my text");
+
+    key(cx, "y", false);
+    let kept = |w: &Workspace, cx: &gpui::App| {
+        w.remote.as_ref().and_then(|r| r.shown_edit()).is_some_and(|e| e.read(cx).dirty())
+    };
+    let asks = |cx: &mut AsyncWindowContext,
+                what: &str,
+                go: &dyn Fn(&mut Workspace, &mut gpui::Window, &mut gpui::Context<Workspace>)| {
+        let r = this.update_in(cx, |w, window, cx| {
+            go(w, window, cx);
+            let asked = matches!(w.modal, Some(Modal::Confirm { then: Then::Leave(_), .. }));
+            w.close_modal(window, cx);
+            asked && kept(w, cx)
+        });
+        ok(r.ok() == Some(true), &format!("{what} with unsaved edits asks; Cancel keeps them"));
+    };
+    asks(cx, "another file", &|w, window, cx| w.remote_open(Some(other.into()), None, window, cx));
+    asks(cx, "a diff", &|w, window, cx| w.remote_diff(Some(rel.into()), window, cx));
+    asks(cx, "Esc", &|w, window, cx| w.remote_open(None, None, window, cx));
+    asks(cx, "Disconnect", &|w, window, cx| w.disconnect_remote(window, cx));
+    asks(cx, "the window's x", &|w, window, cx| {
+        w.ask_before_quit(window, cx);
+    });
+
+    let r = this.update_in(cx, |w, window, cx| {
+        w.on_remote_event(crate::remote::Event::Closed("test".into()), window, cx);
+        kept(w, cx)
+    });
+    ok(r.ok() == Some(true), "the connection drops: the editor stays with my edits");
+    key(cx, "s", true);
+    until(this, cx, "Ctrl+S without a connection says so", |s| s.1 && s.2 == "failed").await;
+    // Connecting again, the host hasn't answered yet: refused too, not left waiting for an answer.
+    for _ in 0..100 {
+        if this.update(cx, |w, _| w.remote.as_ref().is_some_and(|r| r.client.is_some())).unwrap_or(false) {
+            break;
+        }
+        sleep(cx, 20).await;
+    }
+    key(cx, "s", true);
+    for _ in 0..150 {
+        if this.update(cx, |w, _| w.remote.as_ref().is_some_and(|r| r.view.is_some())).unwrap_or(false) {
+            break;
+        }
+        sleep(cx, 100).await;
+    }
+    key(cx, "s", true);
+    until(this, cx, "connected again: Ctrl+S saves", |s| !s.1 && s.2 == "none").await;
+    ok(disk().contains('y'), "written on the host");
+
+    // Its session goes away there while edited.
+    key(cx, "z", false);
+    let r = this.update_in(cx, |w, window, cx| {
+        let list = w.remote.as_ref().map(|r| r.sessions.clone()).unwrap_or_default();
+        let mut others = list.clone();
+        for s in &mut others {
+            s.id += 1000;
+        }
+        w.on_remote_event(crate::remote::Event::Sessions(others), window, cx);
+        let seen = kept(w, cx);
+        let tab = w.remote.as_ref().and_then(|r| r.file.as_ref()).map_or(0, |f| f.tab);
+        w.on_remote_event(crate::remote::Event::Sessions(list), window, cx);
+        w.remote_attach(tab, cx);
+        seen
+    });
+    ok(r.ok() == Some(true), "its session closed there: the edits stay on screen");
+    sleep(cx, 1500).await;
+    let _ = this.update_in(cx, |w, window, cx| {
+        w.remote_open(Some(other.into()), None, window, cx);
+        w.confirm_ok(window, cx); // Discard changes
+    });
+    until(this, cx, "Discard changes opens the other file", |s| !s.1 && !s.0.contains('y')).await;
+    ok(!disk().contains('z'), "the discarded edit wasn't written");
+    eprintln!("[check] host done");
 }

@@ -40,6 +40,11 @@ pub(super) struct Remote {
     tree_scroll: UniformListScrollHandle,
     /// The file opened there (shown over the terminal like a diff), and the line to show first.
     pub file: Option<crate::remote::FileText>,
+    /// `file` in the editor, when it can be edited and the host can save it.
+    pub edit: Option<Entity<FileView>>,
+    /// Reads of `edit`'s file not answered yet, and how many of them are from before its last save.
+    reads: u32,
+    stale: u32,
     goto: Option<u32>,
     /// `file`'s or `diff`'s lines once they are here.
     code: Option<Arc<Code>>,
@@ -112,9 +117,36 @@ impl Remote {
 
     /// What is open over the terminal: a file or a diff of the shown session (its path, whether a diff).
     fn open(&self) -> Option<(&str, bool)> {
-        let on = self.attached();
+        // Disconnected, or its session is gone there: an open editor stays (its edits).
+        let on = match (&self.edit, &self.file) {
+            (Some(_), Some(f))
+                if self.client.is_none()
+                    || self.attached().is_none()
+                    || !self.sessions.iter().any(|s| s.id == f.tab) =>
+            {
+                Some(f.tab)
+            }
+            _ => self.attached(),
+        };
         let diff = self.diff.as_ref().filter(|d| Some(d.tab) == on).map(|d| (d.path.as_str(), true));
         diff.or(self.file.as_ref().filter(|f| Some(f.tab) == on).map(|f| (f.rel.as_str(), false)))
+    }
+
+    /// The editor, when it is what the main area shows.
+    pub fn shown_edit(&self) -> Option<&Entity<FileView>> {
+        self.edit.as_ref().filter(|_| matches!(self.open(), Some((_, false))))
+    }
+
+    /// Reads the edited file again (it may have changed there).
+    fn read_edit(&mut self) {
+        if let (Some(_), Some(f), Some(c)) = (&self.edit, &self.file, &self.client) {
+            c.send(&Msg::ReadFile(f.tab, f.rel.clone()));
+            self.reads += 1;
+        }
+    }
+
+    pub fn close_file(&mut self) {
+        (self.file, self.edit, self.reads, self.stale) = (None, None, 0, 0);
     }
 
     fn set_code(&mut self, code: Option<Code>) {
@@ -499,7 +531,7 @@ impl Workspace {
             Ok((client, events)) => {
                 let task = cx.spawn_in(window, async move |this, cx| {
                     while let Ok(ev) = events.recv().await {
-                        if this.update_in(cx, |w, window, cx| w.remote_event(ev, window, cx)).is_err() {
+                        if this.update_in(cx, |w, window, cx| w.on_remote_event(ev, window, cx)).is_err() {
                             return;
                         }
                     }
@@ -511,6 +543,10 @@ impl Workspace {
     }
 
     pub(crate) fn connect_remote(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
+        let to = dest.clone();
+        if self.unsaved(Leave::Host(Box::new(move |w, window, cx| w.connect_remote(to, window, cx))), window, cx) {
+            return;
+        }
         self.remote = None;
         let (client, status, task) = Self::start_client(&dest, window, cx);
         self.remote = Some(Remote {
@@ -526,6 +562,9 @@ impl Workspace {
             expanded: HashSet::new(),
             tree_scroll: UniformListScrollHandle::new(),
             file: None,
+            edit: None,
+            reads: 0,
+            stale: 0,
             goto: None,
             code: None,
             code_scroll: UniformListScrollHandle::new(),
@@ -559,6 +598,9 @@ impl Workspace {
     }
 
     pub(super) fn disconnect_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unsaved(Leave::Host(Box::new(Self::disconnect_remote)), window, cx) {
+            return;
+        }
         self.remote = None;
         self.mark_dirty(cx);
         self.focus_main(window, cx);
@@ -616,13 +658,19 @@ impl Workspace {
 
     /// A changed file's diff from the host, over the terminal; `None` closes it.
     pub(super) fn remote_diff(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let to = path.clone();
+        if path.is_some()
+            && self.unsaved(Leave::Host(Box::new(move |w, window, cx| w.remote_diff(to, window, cx))), window, cx)
+        {
+            return;
+        }
         let Some(r) = &mut self.remote else { return };
         match (path, r.changes.as_ref().map(|c| c.tab), &r.client) {
             (Some(path), Some(tab), Some(c)) => {
                 c.send(&Msg::DiffOf(tab, path.clone()));
                 // Shown with its lines once they arrive.
                 r.diff = Some(crate::remote::FileDiff { tab, path, ..Default::default() });
-                r.file = None;
+                r.close_file();
                 r.set_code(None);
                 r.shown = true;
             }
@@ -739,20 +787,47 @@ impl Workspace {
 
     /// A file there over the terminal (at a line, 1-based); `None` closes it.
     pub fn remote_open(&mut self, rel: Option<String>, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        // Open already: only the line.
+        if let Some(r) = &mut self.remote
+            && let (Some(e), Some(f)) = (r.edit.clone(), &r.file)
+            && rel.as_ref() == Some(&f.rel)
+            && r.attached() == Some(f.tab)
+            && !e.read(cx).host.as_ref().is_some_and(|h| h.moved)
+        {
+            r.shown = true;
+            if let Some(l) = line {
+                e.update(cx, |v, cx| v.go_to_line(l as usize, cx));
+            }
+            self.focus_main(window, cx);
+            return cx.notify();
+        }
+        let to = rel.clone();
+        if self.unsaved(Leave::Host(Box::new(move |w, window, cx| w.remote_open(to, line, window, cx))), window, cx) {
+            return;
+        }
         let Some(r) = &mut self.remote else { return };
         match (rel, r.attached(), &r.client) {
             (Some(rel), Some(tab), Some(c)) => {
                 c.send(&Msg::ReadFile(tab, rel.clone()));
+                r.close_file();
                 r.file = Some(crate::remote::FileText { tab, rel, ..Default::default() });
                 r.diff = None;
                 r.goto = line;
                 r.set_code(None);
                 r.shown = true;
             }
-            _ => r.file = None,
+            _ => r.close_file(),
         }
         self.focus_main(window, cx);
         cx.notify();
+    }
+
+    /// Ctrl+S in a host's file: sent to the host (`Event::Saved` answers); false when there is no connection.
+    pub fn remote_save(&mut self, q: crate::remote::Save) -> bool {
+        // Not while still connecting: the host hasn't said that it saves.
+        let Some(c) = self.remote.as_ref().and_then(|r| r.client.as_ref()).filter(|c| c.saves()) else { return false };
+        c.send(&Msg::Save(q));
+        true
     }
 
     /// The Files panel while the host is shown: the attached session's directory there, as the local tree looks.
@@ -1048,6 +1123,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// `remote_event`, and the keys to the editor when that brought it on screen (or took it away).
+    pub(super) fn on_remote_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let edit = |w: &Self| w.remote.as_ref().filter(|r| r.shown).and_then(|r| r.shown_edit()).map(|e| e.entity_id());
+        let before = edit(self);
+        // Not while something else has the keys (a panel's field).
+        let held = window.focused(cx).is_none_or(|f| self.main_focus(cx) == Some(f));
+        self.remote_event(ev, window, cx);
+        if held && edit(self) != before && self.overlay.is_none() && self.modal.is_none() {
+            self.focus_main(window, cx);
+        }
+    }
+
     fn remote_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = &mut self.remote else { return };
         match ev {
@@ -1060,6 +1147,7 @@ impl Workspace {
                 }
                 r.changes = Some(c);
                 r.read_tree(); // files may have come or gone
+                r.read_edit();
                 cx.notify();
             }
             Event::BranchList(l) => {
@@ -1103,7 +1191,44 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            Event::File(f)
+                if let Some(e) = r.edit.clone()
+                    && r.file.as_ref().is_some_and(|w| w.tab == f.tab && w.rel == f.rel) =>
+            {
+                r.reads = r.reads.saturating_sub(1);
+                if r.stale == 0 {
+                    e.update(cx, |v, cx| v.host_read(f, cx));
+                } else {
+                    // Read before the last save, maybe the old text.
+                    r.stale -= 1;
+                    if r.stale == 0 {
+                        r.read_edit();
+                    }
+                }
+            }
+            Event::Saved(s) => {
+                if let Some(e) = r.edit.clone()
+                    && r.file.as_ref().is_some_and(|w| w.tab == s.tab && w.rel == s.rel)
+                {
+                    if s.version.is_some() {
+                        r.stale = r.reads;
+                    }
+                    e.update(cx, |v, cx| v.host_saved(s, cx));
+                }
+            }
             Event::File(f) => {
+                if r.client.as_ref().is_some_and(|c| c.saves())
+                    && r.file.as_ref().is_some_and(|w| w.tab == f.tab && w.rel == f.rel)
+                    && let Some(text) = crate::files_panel::HostFile::new(&f)
+                {
+                    let (ws, m, line) = (cx.entity().downgrade(), &self.metrics, r.goto.take());
+                    let edit = cx.new(|cx| FileView::of_host(&f, text, m, ws, cx));
+                    if let Some(l) = line {
+                        edit.update(cx, |v, cx| v.go_to_line(l as usize, cx));
+                    }
+                    (r.edit, r.file) = (Some(edit), Some(f));
+                    return cx.notify();
+                }
                 if r.file.as_ref().is_some_and(|w| w.tab == f.tab && w.rel == f.rel) {
                     if let Some(text) = f.text.clone() {
                         // Coloring a big file takes a while: off the UI thread.
@@ -1176,6 +1301,13 @@ impl Workspace {
                     }
                 }
                 r.sessions = list;
+                // Its session is gone: unsaved edits stay on screen, else back to the terminal.
+                if let (Some(e), Some(f)) = (&r.edit, &r.file)
+                    && !r.sessions.iter().any(|s| s.id == f.tab)
+                    && !e.read(cx).dirty()
+                {
+                    r.close_file();
+                }
                 // It answered: remembered for Connect… (a mistyped one never gets here).
                 let dest = r.dest.clone();
                 if self.remote_hosts.first() != Some(&dest) {
@@ -1225,6 +1357,9 @@ impl Workspace {
                     r.tree_scroll = UniformListScrollHandle::new();
                 }
                 r.read_tree();
+                if r.file.as_ref().is_some_and(|f| f.tab == tab) {
+                    r.read_edit(); // it may have changed while the connection was gone
+                }
                 let shown = r.shown;
                 self.remote_banner(cx);
                 if shown {
@@ -1252,6 +1387,10 @@ impl Workspace {
                 r.search = None; // its panel stops waiting
                 r.git = None;
                 r.view = None; // its terminal would offer a restart
+                (r.reads, r.stale) = (0, 0);
+                if let Some(e) = r.edit.clone() {
+                    e.update(cx, |v, cx| v.host_lost(cx));
+                }
                 if let Some(Modal::Setup(s)) = &mut self.modal
                     && s.host.is_some()
                 {
@@ -1392,10 +1531,9 @@ impl Workspace {
                 true => super::view::tab_pill(row.px(z(space::MD)), false).on_click(cx.listener(
                     |w, _: &ClickEvent, window, cx| {
                         if let Some(r) = &mut w.remote {
-                            (r.diff, r.file) = (None, None);
+                            r.diff = None;
                         }
-                        w.focus_main(window, cx);
-                        cx.notify();
+                        w.remote_open(None, None, window, cx);
                     },
                 )),
                 false => {
@@ -1467,7 +1605,11 @@ impl Workspace {
 
     /// The file or diff open over the terminal.
     fn remote_open_view(&self, r: &Remote) -> gpui::AnyElement {
+        if let Some(e) = r.shown_edit() {
+            return e.clone().cached(StyleRefinement::default().size_full()).into_any_element();
+        }
         let failed = r.file.as_ref().and_then(|f| f.error.clone());
+        let old = r.diff.is_none() && r.client.as_ref().is_some_and(|c| !c.saves());
         match (&r.code, failed) {
             (_, Some(e)) => ui::note(e).into_any_element(),
             (None, _) => ui::note("Loading…").into_any_element(),
@@ -1481,6 +1623,9 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(remote_code::view(c.clone(), &r.code_scroll, &self.metrics)))
+                    .when(old, |d| {
+                        d.child(ui::note(format!("Read-only: update Dirigent on {} to edit its files here", r.name)))
+                    })
                     .when(cut, |d| d.child(ui::note("The diff is cut short: too large to show whole")))
                     .into_any_element()
             }

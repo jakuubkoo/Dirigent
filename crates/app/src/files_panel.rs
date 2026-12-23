@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use git::text::FileText;
@@ -775,17 +775,45 @@ struct Editor {
     compare: Option<Arc<Vec<(char, SharedString)>>>,
     /// Horizontal scroll of the text (the gutter stays).
     hscroll: Pixels,
-    saving: bool,
+    /// The buffer version being saved, and the id of a save on the host.
+    saving: Option<(u64, u64)>,
     notice_gen: u64,
     _notice: Task<()>,
     _watch: Option<git::FileWatcher>,
     _wake: Task<()>,
 }
 
+/// Where a host's file is (`remote::Save`), and its text there as last heard, for "Show diff".
+pub struct HostFile {
+    pub tab: u64,
+    root: String,
+    /// None since my last save: whatever is read next is news.
+    theirs: Option<String>,
+    /// The session is in another directory by now: its files there are others.
+    pub moved: bool,
+}
+
+impl HostFile {
+    /// None when the file can't be edited (`FileText::version`).
+    pub fn new(f: &crate::remote::FileText) -> Option<(Self, Rope, Format, u64)> {
+        let (version, text) = (f.version?, f.text.as_ref()?);
+        let (rope, format) = editor::load(text.as_bytes()).ok()?;
+        Some((
+            Self { tab: f.tab, root: f.root.clone(), theirs: Some(text.clone()), moved: false },
+            rope,
+            format,
+            version,
+        ))
+    }
+}
+
 /// The file preview over the terminal, one per file tab; text files up to `editor::MAX_BYTES` are edited right
 /// here. Esc goes back to the terminal, Ctrl+W closes the tab (each asking first while there are unsaved edits).
 pub struct FileView {
+    /// A host's file (`host`): its path there, under the session's directory.
     pub path: PathBuf,
+    /// Remote mode: the file is on the connected host, read and saved over the connection.
+    pub host: Option<HostFile>,
     /// The repo it's in: its status entry enables "Show diff" (and re-reads a read-only file on refreshes).
     pub repo: Option<PathBuf>,
     /// The tree root the header shows the path relative to.
@@ -865,6 +893,7 @@ impl FileView {
     ) -> Self {
         Self {
             path,
+            host: None,
             repo,
             base,
             change: None,
@@ -890,6 +919,76 @@ impl FileView {
             table_x: Pixels::ZERO,
             pdf_gen: 0,
             _pdf: Task::ready(()),
+        }
+    }
+
+    /// Edits a host's file (`HostFile::new` says whether it can be).
+    pub fn of_host(
+        f: &crate::remote::FileText,
+        (host, rope, format, version): (HostFile, Rope, Format, u64),
+        m: &crate::terminal_element::Metrics,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut v = Self::new(PathBuf::from(&f.rel), None, None, m, workspace, cx);
+        v.host = Some(host);
+        v.source = true; // no rendered views: the text is all there is here
+        v.open_editor(rope, format, version, None, cx);
+        v
+    }
+
+    /// The host's file read again: as the watcher's news of a local one.
+    pub fn host_read(&mut self, f: crate::remote::FileText, cx: &mut Context<Self>) {
+        let Some(h) = &mut self.host else { return };
+        h.moved = f.root != h.root;
+        if h.moved {
+            return; // another file
+        }
+        // Gone there: my text stays, Ctrl+S writes it again.
+        let Some(text) = f.text else { return };
+        let heard = h.theirs.replace(text.clone()).as_ref() == Some(&text);
+        let loaded = editor::load(text.as_bytes());
+        let (hash, loaded) = match f.version {
+            Some(v) => (v, loaded),
+            None => (editor::hash(text.as_bytes()), Err(loaded.err().unwrap_or(ReadOnly::NotUtf8))),
+        };
+        if self.editor.is_none() {
+            // It couldn't be edited the last time.
+            return match loaded {
+                Ok((rope, format)) => self.open_editor(rope, format, hash, None, cx),
+                Err(why) => {
+                    let content = Content::prepare(git::text::file_text(text.into_bytes())).0;
+                    self.set_content(Some(content), Some(why), None, cx)
+                }
+            };
+        }
+        // Read on every change in the repo: a version my edits were told of already isn't news (its banner stays as
+        // it is, or away).
+        if !(heard && self.dirty()) {
+            self.on_disk(text.into_bytes(), hash, loaded, cx);
+        }
+    }
+
+    /// The host's answer to a save.
+    pub fn host_saved(&mut self, s: crate::remote::Saved, cx: &mut Context<Self>) {
+        let Some((version, _)) = self.editor.as_ref().and_then(|e| e.saving).filter(|(_, id)| *id == s.id) else {
+            return; // to one given up meanwhile
+        };
+        let res = match (s.version, &s.theirs) {
+            (Some(v), _) => Ok(Some(v)),
+            (None, Some(_)) => Ok(None),
+            _ => Err(s.error.unwrap_or_default()),
+        };
+        if let Some(h) = self.host.as_mut().filter(|_| res.is_ok()) {
+            h.theirs = s.theirs;
+        }
+        self.saved(res, version, cx);
+    }
+
+    /// The connection broke: a save on its way gets no answer.
+    pub fn host_lost(&mut self, cx: &mut Context<Self>) {
+        if let Some((version, _)) = self.editor.as_ref().and_then(|e| e.saving) {
+            self.saved(Err("the connection was lost. Save again once it's back.".into()), version, cx);
         }
     }
 
@@ -1076,11 +1175,13 @@ impl FileView {
         cx: &mut Context<Self>,
     ) {
         let (tx, rx) = async_channel::bounded::<()>(1);
-        let watch = git::FileWatcher::start(&self.path, move || {
-            let _ = tx.try_send(()); // a pending wakeup already covers this one
-        })
-        .inspect_err(|e| eprintln!("dirigent: watching {} failed: {e}", self.path.display()))
-        .ok();
+        let watch = self.host.is_none().then(|| {
+            git::FileWatcher::start(&self.path, move || {
+                let _ = tx.try_send(()); // a pending wakeup already covers this one
+            })
+            .inspect_err(|e| eprintln!("dirigent: watching {} failed: {e}", self.path.display()))
+            .ok()
+        });
         let wake = cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
                 if this.update(cx, |v, cx| v.disk_touched(cx)).is_err() {
@@ -1099,10 +1200,10 @@ impl FileView {
             banner: None,
             compare: None,
             hscroll: Pixels::ZERO,
-            saving: false,
+            saving: None,
             notice_gen: 0,
             _notice: Task::ready(()),
-            _watch: watch,
+            _watch: watch.flatten(),
             _wake: wake,
         });
         self.content = None;
@@ -1165,14 +1266,14 @@ impl FileView {
             let bytes = cx.background_executor().spawn(async move { git::text::read_capped(&path).ok() }).await;
             // Gone (deleted, mid-rename): keep my text; Ctrl+S writes it again.
             let Some(bytes) = bytes else { return };
-            let _ = this.update(cx, |v, cx| v.on_disk(bytes, cx));
+            let (hash, loaded) = (editor::hash(&bytes), editor::load(&bytes));
+            let _ = this.update(cx, |v, cx| v.on_disk(bytes, hash, loaded, cx));
         })
         .detach();
     }
 
-    fn on_disk(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    fn on_disk(&mut self, bytes: Vec<u8>, hash: u64, loaded: Result<(Rope, Format), ReadOnly>, cx: &mut Context<Self>) {
         let Some(e) = &mut self.editor else { return };
-        let hash = editor::hash(&bytes);
         if hash != e.base && editor::save_bytes(&e.buf.rope, e.format) == bytes {
             // Someone wrote exactly my text: it's saved now.
             e.base = hash;
@@ -1182,7 +1283,7 @@ impl FileView {
         }
         match editor::on_disk_change(e.buf.dirty(), hash, e.base) {
             DiskChange::Ignore => {}
-            DiskChange::Reload => match editor::load(&bytes) {
+            DiskChange::Reload => match loaded {
                 Ok((rope, format)) => {
                     e.buf.reload(rope);
                     (e.format, e.base, e.compare) = (format, hash, None);
@@ -1204,7 +1305,7 @@ impl FileView {
                 }
             },
             DiskChange::Banner => {
-                e.banner = Some(match editor::load(&bytes) {
+                e.banner = Some(match loaded {
                     Ok((rope, format)) => Banner::Changed { rope, format, hash },
                     Err(why) => Banner::Failed(
                         format!("Changed on disk, and the new version can't be edited ({}).", why.label()).into(),
@@ -1249,44 +1350,70 @@ impl FileView {
     /// Ctrl+S (`force`: the banner's Overwrite). Off the UI thread: re-check the disk, then write in place.
     fn save(&mut self, force: bool, cx: &mut Context<Self>) {
         let Some(e) = &mut self.editor else { return };
-        if e.saving {
+        if e.saving.is_some() {
             return;
         }
-        e.saving = true;
         let bytes = editor::save_bytes(&e.buf.rope, e.format);
         let (path, base, version) = (self.path.clone(), e.base, e.buf.version());
+        static SAVES: AtomicU64 = AtomicU64::new(1);
+        let id = SAVES.fetch_add(1, Ordering::Relaxed);
+        e.saving = Some((version, id));
+        if let Some(h) = &self.host {
+            let q = crate::remote::Save {
+                id,
+                tab: h.tab,
+                rel: path.to_string_lossy().into_owned(),
+                root: h.root.clone(),
+                text: String::from_utf8(bytes).expect("a rope is UTF-8"),
+                base,
+                force,
+            };
+            // `host_saved` has the answer.
+            if !self.workspace.update(cx, |w, _| w.remote_save(q)).unwrap_or(false) {
+                self.saved(Err("not connected to the host".into()), version, cx);
+            }
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let res =
                 cx.background_executor().spawn(async move { editor::write_checked(&path, &bytes, base, force) }).await;
-            let _ = this.update(cx, |v, cx| {
-                let Some(e) = &mut v.editor else { return };
-                e.saving = false;
-                match res {
-                    Ok(Some(hash)) => {
-                        e.base = hash;
-                        e.buf.mark_saved_at(version);
-                        e.banner = None;
-                        e.compare = None;
-                        crate::perf::event("editor saved");
-                    }
-                    Ok(None) => e.banner = Some(Banner::SaveConflict),
-                    Err(err) => e.banner = Some(Banner::Failed(format!("Couldn't save: {err}").into())),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |v, cx| v.saved(res, version, cx));
         })
         .detach();
+    }
+
+    /// A save of buffer `version` is over: the hash written, None (a conflict), or why it failed.
+    fn saved(&mut self, res: Result<Option<u64>, String>, version: u64, cx: &mut Context<Self>) {
+        let Some(e) = &mut self.editor else { return };
+        e.saving = None;
+        match res {
+            Ok(Some(hash)) => {
+                e.base = hash;
+                e.buf.mark_saved_at(version);
+                e.banner = None;
+                e.compare = None;
+                crate::perf::event("editor saved");
+            }
+            Ok(None) => e.banner = Some(Banner::SaveConflict),
+            Err(err) => e.banner = Some(Banner::Failed(format!("Couldn't save: {err}").into())),
+        }
+        cx.notify();
     }
 
     /// "Show diff": the file on disk vs my text, computed off the UI thread.
     fn show_compare(&mut self, cx: &mut Context<Self>) {
         let Some(e) = &self.editor else { return };
         let (path, mine) = (self.path.clone(), e.buf.rope.clone());
+        let theirs = self.host.as_ref().map(|h| h.theirs.clone().unwrap_or_default());
         cx.spawn(async move |this, cx| {
             let rows = cx
                 .background_executor()
                 .spawn(async move {
-                    let disk = git::text::read_capped(&path).ok().and_then(|b| editor::load(&b).ok());
+                    let disk = match theirs {
+                        Some(t) => Some(t.into_bytes()),
+                        None => git::text::read_capped(&path).ok(),
+                    };
+                    let disk = disk.and_then(|b| editor::load(&b).ok());
                     let disk = disk.map(|(r, _)| r.to_string()).unwrap_or_default();
                     git::text::line_diff(&disk, &mine.to_string())
                         .into_iter()
@@ -1409,7 +1536,7 @@ impl FileView {
         };
         let cursor = e.buf.cursor();
         let (start, prefix) = crate::complete::prefix(&e.buf.rope, cursor);
-        if crate::lsp::godot_root(&self.path).is_some() {
+        if self.host.is_none() && crate::lsp::godot_root(&self.path).is_some() {
             // Same word as the server's list: filter it, no new request.
             if let Some(all) = self.completion.as_ref().filter(|c| c.start == start && !dot).and_then(|c| c.all.clone())
             {
@@ -2001,7 +2128,7 @@ impl Render for FileView {
             .track_focus(&self.focus)
             // A plain closure, not `cx.listener`: Esc calls into the workspace, which reads this view.
             .on_key_down({
-                let (ws, me) = (self.workspace.clone(), cx.entity().downgrade());
+                let (ws, me, host) = (self.workspace.clone(), cx.entity().downgrade(), self.host.is_some());
                 move |ev: &KeyDownEvent, window, cx| {
                     let ks = &ev.keystroke;
                     let popup = ks.key == "escape"
@@ -2021,7 +2148,10 @@ impl Render for FileView {
                             Some(())
                         });
                         if !matches!(compare, Ok(Some(()))) {
-                            let _ = ws.update(cx, |w, cx| w.close_overlay(window, cx));
+                            let _ = ws.update(cx, |w, cx| match host {
+                                true => w.remote_open(None, None, window, cx),
+                                false => w.close_overlay(window, cx),
+                            });
                         }
                         cx.stop_propagation();
                     } else if ks.key == "w"
@@ -2032,7 +2162,10 @@ impl Render for FileView {
                     {
                         // Its file tab (Ctrl+Shift+W stays the session's).
                         let id = me.entity_id();
-                        let _ = ws.update(cx, |w, cx| w.close_file(id, window, cx));
+                        let _ = ws.update(cx, |w, cx| match host {
+                            true => w.remote_open(None, None, window, cx),
+                            false => w.close_file(id, window, cx),
+                        });
                         cx.stop_propagation();
                     } else if matches!(ks.key.as_str(), "pageup" | "pagedown")
                         && !ks.modifiers.modified()
@@ -2181,7 +2314,7 @@ impl FileView {
 
     /// The header button of a file with a rendered view (SVG, CSV): its text instead, and back.
     fn source_toggle(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        let alt = Alt::of(&self.path)?;
+        let alt = Alt::of(&self.path).filter(|_| self.host.is_none())?;
         let t = theme::get();
         let dirty = self.dirty();
         Some(
