@@ -111,6 +111,7 @@ pub fn save_bytes(rope: &Rope, f: Format) -> Vec<u8> {
 pub fn write_checked(path: &std::path::Path, bytes: &[u8], base: u64, force: bool) -> Result<Option<u64>, String> {
     if !force {
         let disk = match std::fs::read(path) {
+            Ok(b) if b == bytes => return Ok(Some(hash(bytes))), // there already (a save whose answer got lost)
             Ok(b) => Some(hash(&b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
@@ -125,7 +126,8 @@ pub fn write_checked(path: &std::path::Path, bytes: &[u8], base: u64, force: boo
     Ok(Some(hash(bytes)))
 }
 
-/// Content hash of file bytes (in-process only: what we loaded or saved vs what is on disk now).
+/// Content hash of file bytes: what we loaded or saved vs what is on disk now. Only compared with hashes made by the
+/// same process (a remote client hands the host's own back to it).
 pub fn hash(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();

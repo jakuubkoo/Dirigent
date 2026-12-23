@@ -327,8 +327,12 @@ enum Leave {
     /// A file tab (its view's entity id).
     CloseFile(EntityId),
     FindInTerminal(Option<String>),
+    /// What drops the connected host's open file (another one opened there, a disconnect).
+    Host(Box<HostThen>),
     Quit,
 }
+
+type HostThen = dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>);
 
 /// A session row being dragged: its tab id, sidebar group and vector index when the drag began.
 #[derive(Clone)]
@@ -1061,6 +1065,9 @@ impl Workspace {
             let _ = this.open_request(launch_req, window, cx);
         }
 
+        if let Ok(spec) = std::env::var("DIRIGENT_PERF_HOST_CHECK") {
+            cx.spawn_in(window, async move |this, cx| perf_editor::host_check(this, cx, &spec).await).detach();
+        }
         // Connected when it was closed: again, or as Settings → Remote says (`--connect` already did).
         if this.remote.is_none()
             && let Some(dest) = start_remote
@@ -4193,6 +4200,9 @@ impl Workspace {
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Terminal(..)) | None => {} // terminals: above
         }
+        if let Some(e) = self.remote.as_ref().and_then(|r| r.edit.clone()) {
+            e.update(cx, |v, cx| v.set_metrics(&m, cx));
+        }
         // Cached views replay their last frame until notified: every one of them lays out again, once.
         self.git_panel.update(cx, |_, cx| cx.notify());
         self.files_panel.update(cx, |_, cx| cx.notify());
@@ -4214,6 +4224,9 @@ impl Workspace {
             Some(Overlay::Table(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Terminal(..)) | None => {}
+        }
+        if let Some(e) = self.remote.as_ref().and_then(|r| r.edit.clone()) {
+            e.update(cx, |_, cx| cx.notify());
         }
         self.git_panel.update(cx, |_, cx| cx.notify());
         self.files_panel.update(cx, |_, cx| cx.notify());
@@ -4401,14 +4414,27 @@ impl Workspace {
         self.unsaved(Leave::Quit, window, cx)
     }
 
+    /// The editors whose unsaved edits `leave` would lose. A host's file stays open behind the local ones.
+    fn unsaved_files(&self, leave: &Leave, cx: &gpui::App) -> Vec<Entity<FileView>> {
+        let here = match &self.overlay {
+            Some(Overlay::File(f)) if !matches!(leave, Leave::Host(_)) => Some(f),
+            _ => None,
+        };
+        let there = self.remote.as_ref().and_then(|r| r.edit.as_ref());
+        let there = there.filter(|_| matches!(leave, Leave::Host(_) | Leave::Quit));
+        here.into_iter().chain(there).filter(|f| f.read(cx).dirty()).cloned().collect()
+    }
+
     /// The open editor has unsaved edits: asks whether to discard them (then does `leave`) and returns true.
     fn unsaved(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(Overlay::File(f)) = &self.overlay else { return false };
-        let f = f.read(cx);
-        if !f.dirty() {
+        let files = self.unsaved_files(&leave, cx);
+        if files.is_empty() {
             return false;
         }
-        let name = f.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let name = |f: &Entity<FileView>| {
+            f.read(cx).path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
+        };
+        let name = files.iter().map(name).collect::<Vec<_>>().join(" and ");
         self.modal = Some(Modal::Confirm {
             title: format!("Discard unsaved changes to {name}?"),
             body: crate::keys::sub("Your edits aren't saved. Cancel, then Ctrl+S in the editor keeps them.").into(),
@@ -4425,12 +4451,14 @@ impl Workspace {
 
     /// The confirm dialog said discard: drop the editor's edits and do what was asked.
     fn leave(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
-        let discarded = match &self.overlay {
-            Some(Overlay::File(f)) => Some(f.clone()),
-            _ => None,
-        };
-        if let Some(f) = &discarded {
+        let discarded = self.unsaved_files(&leave, cx);
+        for f in &discarded {
             f.update(cx, |f, _| f.forget_edits());
+        }
+        if matches!(leave, Leave::Host(_))
+            && let Some(r) = &mut self.remote
+        {
+            r.close_file(); // its buffer holds the discarded text
         }
         match leave {
             Leave::CloseOverlay => self.close_overlay(window, cx),
@@ -4447,11 +4475,12 @@ impl Workspace {
             }
             Leave::CloseFile(id) => self.close_file(id, window, cx),
             Leave::FindInTerminal(q) => self.find_in_terminal(q, window, cx),
+            Leave::Host(then) => then(self, window, cx),
             Leave::Quit => cx.quit(),
         }
         // Its buffer still holds the discarded text: a tab still open gets a fresh view, read again when shown.
-        if let Some(f) = discarded {
-            self.renew_file_tab(&f, cx);
+        for f in discarded.iter().filter(|f| f.read(cx).host.is_none()).collect::<Vec<_>>() {
+            self.renew_file_tab(f, cx);
         }
     }
 
@@ -4966,19 +4995,26 @@ impl Workspace {
 
     /// Esc in the tree: back to whatever the main area shows.
     pub fn focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = match &self.overlay {
+        if let Some(f) = self.main_focus(cx) {
+            window.focus(&f, cx);
+        }
+    }
+
+    /// The focus of what the main area shows.
+    fn main_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        match &self.overlay {
             Some(Overlay::Diff(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::File(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::Settings(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::Table(v)) => Some(v.focus_handle(cx)),
             Some(Overlay::Terminal(v, _)) => Some(v.focus_handle(cx)),
             None => match self.remote.as_ref().filter(|r| r.shown) {
-                Some(r) => r.view.as_ref().map(|(_, v)| v.focus_handle(cx)),
+                Some(r) => match r.shown_edit() {
+                    Some(e) => Some(e.focus_handle(cx)),
+                    None => r.view.as_ref().map(|(_, v)| v.focus_handle(cx)),
+                },
                 None => self.tabs.get(self.active).and_then(|t| t.view.as_ref()).map(|v| v.focus_handle(cx)),
             },
-        };
-        if let Some(f) = focus {
-            window.focus(&f, cx);
         }
     }
 

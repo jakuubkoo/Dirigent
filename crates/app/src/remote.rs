@@ -32,7 +32,12 @@ const V5: &[u8] = &[
     35, 36, 37,
 ];
 /// The kinds `read` knows here. A new one makes this its own list.
-const READS: &[u8] = V5;
+const READS: &[u8] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 30, 31, 32, 33, 34,
+    35, 36, 37, SAVE, SAVED,
+];
+const SAVE: u8 = 38;
+const SAVED: u8 = 27;
 const MAX_FRAME: usize = 64 << 20;
 
 /// In what a host says that doesn't take clients (Settings → Remote).
@@ -223,6 +228,38 @@ pub struct FileText {
     pub rel: String,
     pub text: Option<String>,
     pub error: Option<String>,
+    /// The version of the bytes `text` is, for `Save::base`. None: can't be edited (or the host can't save).
+    pub version: Option<u64>,
+    /// The directory `rel` is under there, for `Save::root`.
+    pub root: String,
+}
+
+/// An edited file to write there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Save {
+    /// Pairs it with its `Saved`: one for a save given up meanwhile (the file closed and opened again) isn't taken.
+    pub id: u64,
+    pub tab: u64,
+    pub rel: String,
+    /// `FileText::root`: a session that is somewhere else by now (the host restarted) must not get the file.
+    pub root: String,
+    pub text: String,
+    /// The version it was edited from: another one there now is a conflict, unless `force`.
+    pub base: u64,
+    pub force: bool,
+}
+
+/// What became of a `Save`: the new version, a conflict (then with the text there now), or an error.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub id: u64,
+    pub tab: u64,
+    pub rel: String,
+    pub version: Option<u64>,
+    pub theirs: Option<String>,
+    pub error: Option<String>,
 }
 
 /// What the New session dialog needs to know about a project there (`Msg::Project`).
@@ -298,7 +335,8 @@ fn list(tab: u64, root: &Path, rel: String) -> DirList {
 }
 
 fn read_text(tab: u64, root: &Path, rel: String) -> FileText {
-    let err = |rel: String, e: String| FileText { tab, rel, text: None, error: Some(e) };
+    let dir = root.to_string_lossy().into_owned();
+    let err = |rel: String, e: String| FileText { tab, rel, root: dir.clone(), error: Some(e), ..Default::default() };
     let Some(path) = under(root, &rel) else { return err(rel, "not under the session's directory".into()) };
     match std::fs::metadata(&path) {
         Ok(m) if m.len() > MAX_FILE => return err(rel, format!("too big to show here ({} KB)", m.len() / 1024)),
@@ -307,9 +345,39 @@ fn read_text(tab: u64, root: &Path, rel: String) -> FileText {
     }
     match std::fs::read(&path) {
         Ok(b) if b.contains(&0) => err(rel, "binary file".into()),
-        Ok(b) => FileText { tab, rel, text: Some(String::from_utf8_lossy(&b).into_owned()), error: None },
+        Ok(b) => FileText {
+            tab,
+            rel,
+            version: crate::editor::load(&b).is_ok().then(|| crate::editor::hash(&b)),
+            root: dir,
+            text: Some(String::from_utf8_lossy(&b).into_owned()),
+            error: None,
+        },
         Err(e) => err(rel, e.to_string()),
     }
+}
+
+fn save_text(root: Option<&Path>, q: Save) -> Saved {
+    let mut out = Saved { id: q.id, tab: q.tab, rel: q.rel, ..Default::default() };
+    let path = match root {
+        Some(r) if r.to_string_lossy() == q.root => under(r, &out.rel).filter(|p| p != r),
+        _ => {
+            out.error = Some("that session isn't there any more".into());
+            return out;
+        }
+    };
+    let Some(path) = path else {
+        out.error = Some("not under the session's directory".into());
+        return out;
+    };
+    match crate::editor::write_checked(&path, q.text.as_bytes(), q.base, q.force) {
+        Ok(Some(v)) => out.version = Some(v),
+        Ok(None) => {
+            out.theirs = Some(std::fs::read(&path).map_or(String::new(), |b| String::from_utf8_lossy(&b).into()))
+        }
+        Err(e) => out.error = Some(e),
+    }
+    out
 }
 
 /// Claude's 5-hour and weekly usage limits as the host's status bar has them.
@@ -346,6 +414,8 @@ pub enum Msg {
     /// A directory's entries / a file's text under a session's directory (`DirList`, `FileText`).
     ListDir(u64, String),
     ReadFile(u64, String),
+    /// `Saved` answers.
+    Save(Save),
     /// Every change in a session's repo committed with this message; its branch pushed (`GitDone` answers).
     Commit(u64, String),
     Push(u64),
@@ -367,6 +437,7 @@ pub enum Msg {
     Diff(FileDiff),
     Dir(DirList),
     File(FileText),
+    Saved(Saved),
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
@@ -472,6 +543,14 @@ fn encode(m: &Msg) -> io::Result<Vec<u8>> {
             tab(&mut b, 9, *t);
             b.extend(rel.as_bytes());
         }
+        Msg::Save(q) => {
+            b.push(SAVE);
+            b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
+        }
+        Msg::Saved(s) => {
+            b.push(SAVED);
+            b.extend(serde_json::to_vec(s).map_err(io::Error::other)?);
+        }
         Msg::Dir(d) => {
             b.push(20);
             b.extend(serde_json::to_vec(d).map_err(io::Error::other)?);
@@ -535,12 +614,14 @@ pub fn write(w: &mut dyn Write, m: &Msg) -> io::Result<()> {
     w.flush()
 }
 
+/// `m`'s frame for a side with `caps`; None when it doesn't read this kind.
+fn frame_for(caps: &Caps, m: &Msg) -> io::Result<Option<Vec<u8>>> {
+    Ok(Some(encode(m)?).filter(|b| caps.reads.contains(&b[KIND])))
+}
+
 /// `write` to a side with `caps`; false when it doesn't read this kind (nothing is sent).
 fn write_to(w: &mut dyn Write, caps: &Caps, m: &Msg) -> io::Result<bool> {
-    let b = encode(m)?;
-    if !caps.reads.contains(&b[KIND]) {
-        return Ok(false);
-    }
+    let Some(b) = frame_for(caps, m)? else { return Ok(false) };
     w.write_all(&b)?;
     w.flush()?;
     Ok(true)
@@ -590,6 +671,8 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         22 => Msg::GitDone(serde_json::from_slice(p).map_err(|_| bad("git result"))?),
         8 => Msg::ListDir(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         9 => Msg::ReadFile(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
+        SAVE => Msg::Save(serde_json::from_slice(p).map_err(|_| bad("save"))?),
+        SAVED => Msg::Saved(serde_json::from_slice(p).map_err(|_| bad("save result"))?),
         20 => Msg::Dir(serde_json::from_slice(p).map_err(|_| bad("directory"))?),
         21 => Msg::File(serde_json::from_slice(p).map_err(|_| bad("file"))?),
         6 => Msg::DiffOf(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
@@ -872,6 +955,13 @@ fn host_client(
                     .name("attach-files".into())
                     .spawn(move || send(&Msg::File(read_text(tab, &root, rel))));
             }
+            Ok(Msg::Save(q)) => {
+                let Some(root) = ask(ui, |tx| HostReq::Root(q.tab, tx)) else { continue };
+                let send = send.clone();
+                let _ = std::thread::Builder::new()
+                    .name("attach-files".into())
+                    .spawn(move || send(&Msg::Saved(save_text(root.as_deref(), q))));
+            }
             Ok(m @ (Msg::Commit(..) | Msg::Push(_))) => {
                 let tab = match &m {
                     Msg::Commit(t, _) | Msg::Push(t) => *t,
@@ -1008,6 +1098,7 @@ pub enum Event {
     Diff(FileDiff),
     Dir(DirList),
     File(FileText),
+    Saved(Saved),
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
@@ -1081,7 +1172,8 @@ fn host_status(said: &str) -> HostStatus {
 /// The connection to a host: `ssh` running `ATTACH` there.
 pub struct Client {
     child: Mutex<std::process::Child>,
-    w: Arc<Mutex<std::process::ChildStdin>>,
+    /// Frames for the thread that writes them: a big save on a slow line must not hold up the UI thread.
+    w: async_channel::Sender<Vec<u8>>,
     /// What the host can do, once its Hello is here.
     host: Arc<OnceLock<Caps>>,
     tx: async_channel::Sender<Event>,
@@ -1126,16 +1218,34 @@ impl Client {
                 let _ = tx.send_blocking(Event::Closed(if said.is_empty() { why } else { said }));
             })
             .map_err(|e| e.to_string())?;
-        Ok((Self { child: Mutex::new(child), w: Arc::new(Mutex::new(stdin)), host, tx: tx2 }, rx))
+        let (w, frames) = async_channel::unbounded::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name("remote-write".into())
+            .spawn(move || {
+                while let Ok(b) = frames.recv_blocking() {
+                    if stdin.write_all(&b).and_then(|()| stdin.flush()).is_err() {
+                        return; // ssh is gone: the reader says why
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok((Self { child: Mutex::new(child), w, host, tx: tx2 }, rx))
     }
 
     /// To the host, or `Event::HostLacks` when it can't do this. Until its Hello is here it gets what every host reads.
     /// ponytail: a caller's "Running…" / "Loading…" isn't undone then; return whether it went once a kind needs that.
     pub fn send(&self, m: &Msg) {
         let v5 = Caps::default();
-        if let Ok(false) = write_to(&mut *self.w.lock().unwrap(), self.host.get().unwrap_or(&v5), m) {
-            let _ = self.tx.try_send(Event::HostLacks);
+        match frame_for(self.host.get().unwrap_or(&v5), m) {
+            Ok(Some(b)) => drop(self.w.try_send(b)), // refused once the connection broke
+            Ok(None) => drop(self.tx.try_send(Event::HostLacks)),
+            Err(_) => {}
         }
+    }
+
+    /// Whether the host can save files (an older one only shows them).
+    pub fn saves(&self) -> bool {
+        self.host.get().is_some_and(|c| c.reads.contains(&SAVE))
     }
 
     /// Typing into `tab` (`Session::remote`'s input).
@@ -1147,7 +1257,9 @@ impl Client {
     pub fn resizer(&self, tab: u64) -> Box<dyn Fn(session::Size) + Send + Sync> {
         let w = self.w.clone();
         Box::new(move |s| {
-            let _ = write(&mut *w.lock().unwrap(), &Msg::Resize(tab, s.cols, s.rows));
+            if let Ok(b) = encode(&Msg::Resize(tab, s.cols, s.rows)) {
+                let _ = w.try_send(b);
+            }
         })
     }
 }
@@ -1161,13 +1273,14 @@ impl Drop for Client {
 }
 
 struct Input {
-    w: Arc<Mutex<std::process::ChildStdin>>,
+    /// Frames for the thread that writes them: a big save on a slow line must not hold up the UI thread.
+    w: async_channel::Sender<Vec<u8>>,
     tab: u64,
 }
 
 impl Write for Input {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        write(&mut *self.w.lock().unwrap(), &Msg::Input(self.tab, b.to_vec()))?;
+        self.w.try_send(encode(&Msg::Input(self.tab, b.to_vec()))?).map_err(|_| io::ErrorKind::BrokenPipe)?;
         Ok(b.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -1211,6 +1324,7 @@ fn client_loop(r: &mut dyn Read, host: &OnceLock<Caps>, tx: &async_channel::Send
             Msg::ProjectInfo(p) => Event::ProjectInfo(p),
             Msg::Created(r) => Event::Created(r),
             Msg::File(f) => Event::File(f),
+            Msg::Saved(s) => Event::Saved(s),
             Msg::Diff(d) => Event::Diff(d),
             Msg::Snapshot(tab, cols, rows, bytes) => {
                 let (s, r) = async_channel::unbounded();
@@ -1257,6 +1371,53 @@ mod tests {
         for bad in ["..", "src/../../etc", "./x", "a\\..\\b", "C:x"] {
             assert_eq!(under(root, bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_file_is_saved_only_over_the_version_it_was_edited_from() {
+        let dir = std::env::temp_dir().join(format!("dirigent-remote-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one\r\n").unwrap();
+        let f = read_text(7, &dir, "a.txt".into());
+        assert_eq!(f.text.as_deref(), Some("one\r\n"));
+        let q = Save {
+            id: 1,
+            tab: 7,
+            rel: "a.txt".into(),
+            root: f.root,
+            text: "two\r\n".into(),
+            base: f.version.unwrap(),
+            force: false,
+        };
+        let now = || std::fs::read_to_string(&file).unwrap();
+        let saved = save_text(Some(&dir), q.clone());
+        assert!(saved.version.is_some() && saved.error.is_none(), "{saved:?}");
+        assert_eq!(now(), "two\r\n");
+        // The same again (its answer got lost with the connection): saved, not a conflict.
+        assert_eq!(save_text(Some(&dir), q.clone()).version, saved.version);
+        // Someone else wrote it since: nothing is written until forced.
+        std::fs::write(&file, "theirs").unwrap();
+        let clash = save_text(Some(&dir), q.clone());
+        assert_eq!((clash.version, clash.theirs.as_deref()), (None, Some("theirs")));
+        assert_eq!(now(), "theirs");
+        assert!(save_text(Some(&dir), Save { force: true, ..q.clone() }).version.is_some());
+        assert_eq!(now(), "two\r\n");
+        // Another session's directory, a path out of it, no such session: refused even when forced.
+        for (root, q) in [
+            (Some(dir.as_path()), Save { root: "/elsewhere".into(), force: true, ..q.clone() }),
+            (Some(dir.as_path()), Save { rel: "../b.txt".into(), force: true, ..q.clone() }),
+            (Some(dir.as_path()), Save { rel: String::new(), force: true, ..q.clone() }),
+            (None, Save { force: true, ..q.clone() }),
+        ] {
+            let s = save_text(root, q);
+            assert!(s.error.is_some() && s.version.is_none(), "{s:?}");
+        }
+        // Not UTF-8: shown, never edited (its bytes would be lost).
+        std::fs::write(&file, b"caf\xe9").unwrap();
+        let f = read_text(7, &dir, "a.txt".into());
+        assert!(f.text.is_some() && f.version.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1322,7 +1483,16 @@ mod tests {
             Msg::ListDir(7, "src".into()),
             Msg::ReadFile(7, "src/a.rs".into()),
             Msg::Dir(DirList { tab: 7, rel: "src".into(), entries: vec![("a.rs".into(), false, false)], error: None }),
-            Msg::File(FileText { tab: 7, rel: "src/a.rs".into(), text: Some("fn main() {}".into()), error: None }),
+            Msg::File(FileText {
+                tab: 7,
+                rel: "src/a.rs".into(),
+                text: Some("fn main() {}".into()),
+                version: Some(u64::MAX),
+                root: "/w".into(),
+                error: None,
+            }),
+            Msg::Save(Save { tab: 7, rel: "src/a.rs".into(), text: "x".into(), base: u64::MAX, ..Default::default() }),
+            Msg::Saved(Saved { tab: 7, rel: "src/a.rs".into(), theirs: Some("y".into()), ..Default::default() }),
             Msg::Changes(Changes {
                 tab: 7,
                 branch: "main".into(),
