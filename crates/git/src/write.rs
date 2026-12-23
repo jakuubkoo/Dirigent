@@ -403,14 +403,29 @@ pub fn commit(repo: &Repo, message: &str, amend: bool) -> Result<()> {
     run(&repo.root, &args, Some(message.as_bytes())).map(drop)
 }
 
+/// The paths a commit of just this file covers, as pathspecs: a rename's old one too, unless something new is there by
+/// now (that is a file of its own). `:(literal)`: `[id].ts` isn't `i.ts` too (not `--literal-pathspecs`, which the
+/// user's hooks would inherit).
+fn commit_paths(repo: &Repo, f: &FileChange) -> Vec<String> {
+    let gone = |o: &&str| repo.root.join(o).symlink_metadata().is_err();
+    let old = f.orig.as_deref().filter(|_| f.kind == 'R').filter(gone);
+    std::iter::once(f.path.as_str()).chain(old).map(|p| format!(":(literal){p}")).collect()
+}
+
 /// Commits exactly these files' worktree content (`--only`); everything else staged stays staged and out of the
 /// commit. Untracked ones are added first (`--only` needs tracked paths).
+/// ponytail: the paths are arguments, so hundreds of files are too long a command line on Windows (an error, nothing
+/// is committed); `--pathspec-from-file` if anyone needs it.
 pub fn commit_only(repo: &Repo, message: &str, files: &[FileChange], amend: bool) -> Result<()> {
-    let untracked: Vec<&str> = files.iter().filter(|f| f.kind == '?').map(|f| f.path.as_str()).collect();
+    let specs = |new: bool| -> Vec<String> {
+        files.iter().filter(|f| !new || f.kind == '?').flat_map(|f| commit_paths(repo, f)).collect()
+    };
+    let (untracked, all) = (specs(true), specs(false));
     if !untracked.is_empty() {
-        run(&repo.root, &with_paths(&["add"], &untracked), None)?;
+        let p: Vec<&str> = untracked.iter().map(String::as_str).collect();
+        run(&repo.root, &with_paths(&["add"], &p), None)?;
     }
-    let p: Vec<&str> = files.iter().flat_map(paths).collect();
+    let p: Vec<&str> = all.iter().map(String::as_str).collect();
     let mut args = vec!["commit", "-F", "-", "--only"];
     if amend {
         args.push("--amend");
@@ -436,7 +451,8 @@ pub fn files_diff(repo: &Repo, files: &[FileChange], max: usize) -> Result<(Stri
     let (tracked, new): (Vec<&FileChange>, Vec<&FileChange>) = files.iter().partition(|f| head && f.kind != '?');
     let mut d = String::new();
     if !tracked.is_empty() {
-        let p: Vec<&str> = tracked.iter().flat_map(|f| paths(f)).collect();
+        let specs: Vec<String> = tracked.iter().flat_map(|f| commit_paths(repo, f)).collect();
+        let p: Vec<&str> = specs.iter().map(String::as_str).collect();
         let args = with_paths(&["diff", "HEAD", "--no-color", "--no-ext-diff", "--stat", "-p"], &p);
         d = run(&repo.root, &args, None)?;
     }

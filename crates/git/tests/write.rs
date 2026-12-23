@@ -177,6 +177,44 @@ fn commit_only_leaves_the_rest() {
 }
 
 #[test]
+fn commit_only_takes_names_literally() {
+    let (r, d) = repo("literal");
+    // Hooks see git as the user has it: globs work in theirs.
+    let hook = d.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\ntest -z \"$GIT_LITERAL_PATHSPECS\"\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    for f in ["[id].txt", "i.txt"] {
+        std::fs::write(d.join(f), "x\n").unwrap();
+    }
+    write::commit_only(&r, "One", &[file(&r, "[id].txt")], false).unwrap();
+    std::fs::write(d.join("[id].txt"), "y\n").unwrap();
+    sh(&d, &["add", "i.txt"]);
+    let (diff, _) = write::files_diff(&r, &[file(&r, "[id].txt")], 60_000).unwrap();
+    assert!(diff.contains("+y") && !diff.contains(" i.txt"), "{diff}");
+    write::commit_only(&r, "Two", &[file(&r, "[id].txt")], false).unwrap();
+    assert_eq!(sh(&d, &["status", "--porcelain"]), "A  i.txt\n", "never committed along");
+}
+
+#[test]
+fn commit_only_of_a_rename() {
+    let (r, d) = repo("rename");
+    sh(&d, &["mv", "f.txt", "g.txt"]);
+    std::fs::write(d.join("f.txt"), "something new\n").unwrap();
+    let g = file(&r, "g.txt");
+    assert_eq!((g.kind, g.orig.as_deref()), ('R', Some("f.txt")));
+    write::commit_only(&r, "New name", &[g], false).unwrap();
+    let shown = |r: &str| sh(&d, &["show", "--no-renames", "--name-status", "--format=", r]);
+    assert_eq!(shown("HEAD"), "A\tg.txt\n", "the new f.txt wasn't picked");
+    // Nothing at the old name: it goes with the rename.
+    sh(&d, &["add", "f.txt"]);
+    sh(&d, &["commit", "-qm", "The new f.txt"]);
+    sh(&d, &["mv", "g.txt", "h.txt"]);
+    write::commit_only(&r, "Again", &[file(&r, "h.txt")], false).unwrap();
+    assert_eq!(shown("HEAD"), "D\tg.txt\nA\th.txt\n");
+}
+
+#[test]
 fn held_index_lock_fails_cleanly_and_retries() {
     let (r, d) = repo("lock");
     edit(&d, "9", "nine");
