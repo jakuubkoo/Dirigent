@@ -6,19 +6,20 @@
 //!   it), an external write over unsaved edits (banner), Ctrl+S (conflict), Overwrite. Logs `[check] ✓/✗ …`.
 //! - `DIRIGENT_PERF_GUARD=<dir>` (needs 2+ sessions, e.g. `DIRIGENT_RUN=$':\n:'`; the dir holds `plain.txt`,
 //!   `crlf.txt` (CRLF), `bin.dat` (binary), `huge.rs` (over the limit)): read-only files, a CRLF edit + save keeping
-//!   CRLF, and the unsaved-edits dialog on Ctrl+Tab, closing another session and the window's x (Cancel keeps the
-//!   edits, Discard goes on).
+//!   CRLF, and the unsaved-edits dialog on Ctrl+Tab, closing another session, the window's x and an update (Cancel
+//!   keeps the edits, Discard goes on).
 //!
 //! Remote mode, on its own (with `--connect` to a second instance whose shown session is in a scratch repo):
 //! - `DIRIGENT_PERF_HOST_CHECK=<rel>;<file>;<other rel>`: the same for a host's file (`<file>`: where `<rel>` is on
 //!   disk), then the unsaved-edits dialog and a dropped connection.
 
+use crate::update::Phase;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{AsyncWindowContext, WeakEntity};
 
-use super::{Modal, Overlay, Then, Workspace};
+use super::{Modal, Overlay, TabRepo, Then, Workspace};
 use crate::editor::ReadOnly;
 use crate::files_panel::FileView;
 
@@ -182,6 +183,18 @@ async fn guard(this: &WeakEntity<Workspace>, cx: &mut AsyncWindowContext, dir: &
         (a, cancel(w, window, cx))
     });
     ok(r.ok() == Some((true, true)), "the window's x with unsaved edits asks; Cancel keeps the window");
+    // An update downloaded meanwhile (no such file: a run that went on would fail, not install).
+    let v = (99, 0, 0);
+    let file = Some(dir.join("no-such-installer"));
+    let ready = Some((v, Phase::Ready(file.clone())));
+    let r = this.update_in(cx, |w, window, cx| {
+        w.update_step(v, Ok(file), cx);
+        let waits = w.update == ready && w.modal.is_none();
+        w.update_clicked(window, cx);
+        let a = asked(w, cx, active, tabs);
+        (waits, a, cancel(w, window, cx) && w.update == ready)
+    });
+    ok(r.ok() == Some((true, true, true)), "an update waits for unsaved edits; a click asks, Cancel keeps them");
     let r = this.update_in(cx, |w, window, cx| {
         w.cycle(1, window, cx);
         w.confirm_ok(window, cx); // Discard changes
@@ -190,6 +203,58 @@ async fn guard(this: &WeakEntity<Workspace>, cx: &mut AsyncWindowContext, dir: &
     ok(r.ok() == Some(true), "Discard changes: the session switch goes on, the editor closes");
     let r = this.update_in(cx, |w, window, cx| !w.ask_before_quit(window, cx) && w.modal.is_none());
     ok(r.ok() == Some(true), "nothing unsaved: the window's x closes without asking");
+    let _ = this.update_in(cx, |w, window, cx| w.update_clicked(window, cx));
+    sleep(cx, 1000).await;
+    let r = this.update(cx, |w, _| w.modal.is_none() && matches!(w.update.take(), Some((_, Phase::Failed(_)))));
+    ok(r.ok() == Some(true), "nothing unsaved: the waiting update goes on");
+    if !open(this, cx, &dir.join("plain.txt")).await {
+        return;
+    }
+    with_file(this, cx, |f, cx| f.perf_type('z', cx));
+    // Behind a host's session: the tab keeps the edits without an overlay.
+    let r = this.update_in(cx, |w, window, cx| {
+        let hidden = w.overlay.take();
+        let quit = w.ask_before_quit(window, cx) && w.modal.take().is_some();
+        w.close_session(w.active, false, window, cx);
+        let close = w.modal.take().is_some() && w.tabs.len() == tabs;
+        let file = match &hidden {
+            Some(Overlay::File(f)) => f.entity_id(),
+            _ => return (quit, close, false),
+        };
+        w.close_file(file, window, cx);
+        let tab = w.modal.take().is_some() && w.tabs[w.active].files.iter().any(|f| f.entity_id() == file);
+        w.overlay = hidden;
+        (quit, close, tab)
+    });
+    ok(r.ok() == Some((true, true, true)), "edits behind a host's session: quitting, closing their session or tab ask");
+    let _ = this.update_in(cx, |w, window, cx| {
+        w.update_step(v, Ok(Some(dir.join("no-such-installer"))), cx);
+        w.update_clicked(window, cx);
+        w.confirm_ok(window, cx); // Discard changes
+    });
+    sleep(cx, 1000).await;
+    let r = this.update(cx, |w, _| w.overlay.is_none() && matches!(w.update.take(), Some((_, Phase::Failed(_)))));
+    ok(r.ok() == Some(true), "Discard changes: the update goes on, the editor closes");
+    ok(!std::fs::read_to_string(dir.join("plain.txt")).unwrap_or_default().contains('z'), "nothing was saved");
+    // The last session of a linked worktree (as if): the edits first, then keep or remove.
+    if !open(this, cx, &dir.join("plain.txt")).await {
+        return;
+    }
+    with_file(this, cx, |f, cx| f.perf_type('z', cx));
+    let r = this.update_in(cx, |w, window, cx| {
+        let i = w.active;
+        let gone = dir.join("no-such-worktree");
+        let had =
+            (w.tabs[i].main_root.replace(gone.clone()), std::mem::replace(&mut w.tabs[i].repo, TabRepo::Repo(gone)));
+        w.close_session(i, false, window, cx);
+        let first = matches!(w.modal, Some(Modal::Confirm { then: Then::Leave(_), .. }));
+        w.confirm_ok(window, cx); // Discard changes
+        let then = matches!(w.modal, Some(Modal::CloseWorktree(_))) && w.tabs.len() == tabs && w.overlay.is_none();
+        w.close_modal(window, cx);
+        (w.tabs[i].main_root, w.tabs[i].repo) = had;
+        (first, then)
+    });
+    ok(r.ok() == Some((true, true)), "a worktree's last session: asks about the edits, then about the worktree");
     eprintln!("[check] guard done");
 }
 
