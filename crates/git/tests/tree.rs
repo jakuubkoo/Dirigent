@@ -222,8 +222,14 @@ fn dir_watcher_watch_all_covers_below_and_allows_renames() {
     w.watch_all(&d.join("node_modules"));
     std::thread::sleep(Duration::from_millis(200));
     std::fs::write(lib.join("new.js"), "").unwrap();
-    let dirs = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    assert!(dirs.contains(&lib) && dirs.contains(&d.join("node_modules")), "{dirs:?}");
+    // macOS can report directories made just before the watch, in a batch of their own.
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    let mut dirs = Vec::new();
+    while !dirs.contains(&lib) {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        dirs = rx.recv_timeout(left).unwrap_or_else(|_| panic!("no change below reported, last: {dirs:?}"));
+    }
+    assert!(dirs.contains(&d.join("node_modules")), "{dirs:?}");
     // Windows refuses this while anything below `foo` is held open.
     std::fs::rename(d.join("node_modules/foo"), d.join("node_modules/.foo-1")).unwrap();
     assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().contains(&d.join("node_modules")));
