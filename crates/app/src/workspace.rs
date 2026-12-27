@@ -2233,6 +2233,14 @@ impl Workspace {
         }
     }
 
+    /// "Close session" on an exited terminal: its session closes (an extra shell's tab only, if it is one).
+    pub fn close_exited(&mut self, view_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tab_of_view(view_id) {
+            Some(i) => self.close_session(i, false, window, cx),
+            None => self.close_term(view_id, window, cx),
+        }
+    }
+
     /// A new shell in tab `i` (the old one, and whatever runs in it, is killed off-thread).
     fn restart_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hub) = &self.agents {

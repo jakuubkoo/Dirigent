@@ -300,6 +300,16 @@ impl TerminalView {
         if m.platform {
             return;
         }
+        // Exited: Enter opens a new terminal; nothing goes to the dead shell, other shortcuts still work.
+        // Before the banner: the screen covers it.
+        if self.session.is_exited() {
+            if ks.key == "enter" && !m.control && !m.alt && !m.shift {
+                let id = cx.entity_id();
+                let _ = self.workspace.update(cx, |w, cx| w.restart(id, window, cx));
+                cx.stop_propagation();
+            }
+            return;
+        }
         if let Some(banner) = self.banner.clone()
             && matches!(ks.key.as_str(), "enter" | "escape")
             && !m.control
@@ -310,14 +320,6 @@ impl TerminalView {
             let (id, resume) = (cx.entity_id(), matches!(banner, Banner::Resume(_)) && ks.key == "enter");
             let _ = self.workspace.update(cx, |w, cx| w.banner_answered(id, resume, cx));
             cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-        if self.session.is_exited() {
-            if ks.key == "enter" {
-                let id = cx.entity_id();
-                let _ = self.workspace.update(cx, |w, cx| w.restart(id, window, cx));
-            }
             cx.stop_propagation();
             return;
         }
@@ -1120,27 +1122,70 @@ impl Render for TerminalView {
                 .text_color(t.text.primary)
                 .text_size(z(text_size::SM))
         });
+        // The shell exited (Ctrl+D, `exit`): its terminal is gone. A screen over it offers a new one (Enter) or
+        // closing the session.
         let exited = self.session.is_exited().then(|| {
-            let code = self.session.exit_code().map_or(String::new(), |c| format!(" (code {c})"));
+            let id = cx.entity_id();
+            let ws = self.workspace.clone();
+            let detail: gpui::SharedString = match self.session.exit_code() {
+                Some(0) | None => "The shell exited.".into(),
+                Some(c) => format!("The shell exited with code {c}.").into(),
+            };
+            let failed = self.session.exit_code().is_some_and(|c| c != 0);
             div()
                 .absolute()
-                .bottom(z(space::LG))
-                .left(z(space::LG))
-                .right(z(space::LG))
-                .px(z(space::LG))
-                .py(z(space::MD))
+                .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
-                .gap(z(space::MD))
-                .rounded(z(radius::LG))
-                .bg(t.bg.elevated)
-                .border_1()
-                .border_color(t.border.strong)
-                .text_color(t.text.primary)
-                .text_size(z(text_size::SM))
-                .child(ui::icon(icon::RESTART, 14., t.state.error))
-                .child(format!("Process exited{code}"))
-                .child(ui::hint("Enter to restart"))
+                .justify_center()
+                .gap(z(space::LG))
+                .bg(t.terminal.bg)
+                .cursor_default()
+                .child(
+                    div()
+                        .size(z(48.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(z(radius::LG))
+                        .bg(t.bg.elevated)
+                        .border_1()
+                        .border_color(t.border.subtle)
+                        .child(ui::icon(icon::TERMINAL, 22., if failed { t.state.error } else { t.text.dim })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(z(space::XS))
+                        .child(
+                            div()
+                                .text_size(z(15.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.text.primary)
+                                .child("Terminal closed"),
+                        )
+                        .child(div().text_size(z(text_size::SM)).text_color(t.text.muted).child(detail)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(z(space::MD))
+                        .child(ui::button("exited-new", "Open new terminal", true, true).on_click(cx.listener(
+                            move |v, _: &gpui::ClickEvent, window, cx| {
+                                let _ = v.workspace.update(cx, |w, cx| w.restart(id, window, cx));
+                            },
+                        )))
+                        .child(ui::button("exited-close", "Close session", false, true).on_click(
+                            // Not `cx.listener`: closing reads this view, which a listener holds (gpui panics).
+                            move |_, window, cx| {
+                                let _ = ws.update(cx, |w, cx| w.close_exited(id, window, cx));
+                            },
+                        )),
+                )
+                .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child("Enter opens a new terminal"))
         });
         div()
             .relative()
@@ -1165,7 +1210,8 @@ impl Render for TerminalView {
             })
             .on_scroll(cx.listener(Self::scroll))
             .children(banner)
-            .child(
+            // Not under the exited screen: a click there must reach this div (focus) and the pane around it.
+            .children((!self.session.is_exited()).then(|| {
                 div()
                     .id("grid")
                     .flex_1()
@@ -1190,8 +1236,8 @@ impl Render for TerminalView {
                         self.press.is_some().then(|| cx.entity().downgrade()),
                         self.find.as_ref().and_then(|f| Some((f.re.clone()?, f.current_match()))),
                         cursor_off,
-                    )),
-            )
+                    ))
+            }))
             .children(exited)
             .children(self.find.as_ref().map(|f| self.find_bar(f, window, cx)))
     }

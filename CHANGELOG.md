@@ -83,6 +83,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Changed
 
+- A terminal whose shell exited (Ctrl+D, `exit`) closes: in its place a screen says so (with the exit code when it
+  failed) and offers **Open new terminal** (also Enter) and **Close session**, instead of the dead terminal with
+  "Enter to restart" under it.
 - The x a session row shows on hover sits in the row's right corner, over its state icon, instead of over the
   "ago" text. On an exited session it stays left of the icon, which restarts it.
 
