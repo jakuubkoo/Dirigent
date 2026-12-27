@@ -163,6 +163,8 @@ pub struct Target {
     pub pass: String,
     /// The database the project uses (expanded first); empty: none named. SQLite: the file, relative to the project.
     pub db: String,
+    /// PostgreSQL: the schema the project's tables are in (Prisma's `?schema=`). Empty: the role's own.
+    pub schema: String,
     pub tls: Tls,
     /// An SSH destination (`user@bastion`, a `~/.ssh/config` host) to tunnel through; `host` / `port` are then as
     /// that server sees them. Empty: direct.
@@ -309,6 +311,9 @@ pub struct Saved {
     pub user: String,
     #[serde(default)]
     pub db: String,
+    /// `Target::schema`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema: String,
     #[serde(default)]
     pub tls: Tls,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -326,6 +331,7 @@ impl Saved {
             port: t.port,
             user: t.user.clone(),
             db: t.db.clone(),
+            schema: t.schema.clone(),
             tls: t.tls,
             ssh: t.ssh.clone(),
             on: t.on.clone(),
@@ -503,9 +509,11 @@ pub fn parse_url(url: &str) -> Option<Target> {
         Some(_) => Tls::Verified,
         None => default_tls(host),
     };
+    let schema = query.split(['&', '#']).find_map(|kv| kv.strip_prefix("schema=")).filter(|_| kind == Kind::Postgres);
     Some(Target {
         kind,
         host: host.into(),
+        schema: decode(schema.unwrap_or("")),
         tls,
         port,
         user: decode(user),
@@ -1073,6 +1081,10 @@ impl Client {
                 .map_err(|e| failed(e, &self.pass, &self.lost))?,
         };
         *sql = page_sql(Kind::MySql, db, table, &key, view, &searched, offset);
+        // A table has a key or not, a view never.
+        if key.is_empty() && self.hides(db, &quote(Kind::MySql, table))? {
+            return Err(RISKY_VIEW.into());
+        }
         self.run(sql, PAGE)
     }
 
@@ -1082,13 +1094,43 @@ impl Client {
     /// Only what reads runs (`only_reads`: the server lets FLUSH or SET GLOBAL through), and writes in it fail: it has
     /// its own read-only transaction, rolled back after it. The session's own setting isn't enough, a typed `SET SESSION
     /// TRANSACTION READ WRITE` turns it off: it can't change the transaction it runs in, and is undone before the next
-    /// statement. What's left: a function in it that does more than read (only a user without the rights stops that).
+    /// statement. What's left: a function in it that does more than read (`hides`).
     pub fn query(&mut self, db: &str, sql: &str) -> Result<Page, String> {
         let sql = self.prepare(db, sql, true)?;
-        let page = if only_reads(sql) { self.run(sql, QUERY_ROWS) } else { Err(WRITES.into()) };
+        let reads = match only_reads(sql) {
+            true => {
+                self.ansi_quotes(sql).and_then(|a| self.hides(db, &code(Kind::MySql, sql, a))).map(|hidden| !hidden)
+            }
+            false => Ok(false),
+        };
+        let page = match reads {
+            Ok(true) => self.run(sql, QUERY_ROWS),
+            Ok(false) => Err(WRITES.into()),
+            Err(e) => Err(e),
+        };
         let _ = self.send(ROLLBACK);
         let _ = self.send("SET SESSION sql_select_limit = DEFAULT");
         page
+    }
+
+    /// Whether `"…"` in `sql` is a name.
+    fn ansi_quotes(&mut self, sql: &str) -> Result<bool, String> {
+        if !sql.contains('"') {
+            return Ok(false);
+        }
+        let mode: Result<Option<String>, _> = self.conn.query_first("SELECT @@SESSION.sql_mode");
+        Ok(mode.map_err(|e| failed(e, &self.pass, &self.lost))?.unwrap_or_default().contains("ANSI_QUOTES"))
+    }
+
+    /// `hides` for a statement in `db`, stopped by a cancel. A source this user has no right to see counts as harmless.
+    fn hides(&mut self, db: &str, text: &str) -> Result<bool, String> {
+        if !self.start() {
+            return Err(CANCELLED.into());
+        }
+        let schema = if db.is_empty() { "DATABASE()".to_string() } else { literal(Kind::MySql, db) };
+        let hidden = hides(text, mysql_source_outside, &mut Sources { client: self, schema });
+        *self.stop.running() = None;
+        if self.job.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { hidden }
     }
 
     /// Runs a typed statement that writes (only after the user confirmed it) in a transaction of its own, which then
@@ -1325,6 +1367,75 @@ impl Client {
     }
 }
 
+/// The server's catalog for `Client::hides`.
+struct Sources<'a> {
+    client: &'a mut Client,
+    /// SQL for the database whose views are looked at: older servers open each view's file to list them.
+    schema: String,
+}
+
+/// Else a typed query's sql_select_limit cuts what we ask.
+const ALL: u32 = u32::MAX;
+
+impl Sources<'_> {
+    fn rows<T: mysql::prelude::FromRow>(&mut self, sql: String) -> Result<Vec<T>, String> {
+        let c = &mut *self.client;
+        if c.job.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        c.conn.query(sql).map_err(|e| failed(e, &c.pass, &c.lost))
+    }
+}
+
+impl Catalog for Sources<'_> {
+    fn named(&mut self, text: &str) -> Result<Vec<Named>, String> {
+        // MariaDB's names are utf8mb3, which it doesn't compare with an emoji.
+        let text = literal(Kind::MySql, text);
+        let has = |name: &str| format!("LOCATE(CONVERT(LOWER({name}) USING utf8mb4), {text}) > 0 LIMIT {ALL}");
+        let mut all = Vec::new();
+        for (view, sql) in [
+            (
+                false,
+                format!(
+                    "SELECT ROUTINE_SCHEMA, ROUTINE_NAME FROM information_schema.ROUTINES \
+                     WHERE ROUTINE_SCHEMA <> 'sys' AND {}",
+                    has("ROUTINE_NAME")
+                ),
+            ),
+            (
+                true,
+                format!(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = {} AND {}",
+                    self.schema,
+                    has("TABLE_NAME")
+                ),
+            ),
+        ] {
+            all.extend(self.rows::<(String, String)>(sql)?.into_iter().map(|(db, name)| {
+                let id = format!("({}, {})", literal(Kind::MySql, &db), literal(Kind::MySql, &name));
+                Named { id, name, view }
+            }));
+        }
+        Ok(all)
+    }
+
+    fn sources(&mut self, of: &[Named]) -> Result<Vec<(bool, Option<String>)>, String> {
+        let mut all = Vec::new();
+        for (view, from) in [
+            (false, "ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE (ROUTINE_SCHEMA, ROUTINE_NAME)"),
+            (true, "VIEW_DEFINITION FROM information_schema.VIEWS WHERE (TABLE_SCHEMA, TABLE_NAME)"),
+        ] {
+            let ids: Vec<&str> = of.iter().filter(|n| n.view == view).map(|n| n.id.as_str()).collect();
+            if !ids.is_empty() {
+                let rows: Vec<Option<String>> =
+                    self.rows(format!("SELECT {from} IN ({}) LIMIT {ALL}", ids.join(", ")))?;
+                all.extend(rows.into_iter().map(|t| (view, Some(without(Kind::MySql, &t.unwrap_or_default(), &[])))));
+            }
+        }
+        Ok(all)
+    }
+}
+
 impl Db for Client {
     fn lost(&self) -> bool {
         self.lost()
@@ -1551,7 +1662,7 @@ pub fn write_warning(kind: Kind, sql: &str) -> Option<&'static str> {
 /// MySQL: whether a typed statement runs without a confirmation: it's known to read, or to change only this session. The
 /// server's read-only transaction refuses writes in it, but not what goes around transactions. `sql`: from
 /// `statement_at`.
-/// ponytail: a function that does more than read (SET GLOBAL in a stored one, a UDF) isn't seen.
+/// ponytail: a UDF that does more than read isn't seen (a stored function is: `Client::hides`).
 fn only_reads(sql: &str) -> bool {
     let words = bare_words(Kind::MySql, sql);
     let word = |i: usize| words.get(i).map_or("", String::as_str);
@@ -1596,15 +1707,119 @@ fn commits_itself(kind: Kind, sql: &str) -> bool {
 }
 
 /// PostgreSQL: effects that no transaction holds, so a read-only one doesn't refuse them and a rollback keeps them.
-/// ponytail: only the well-known functions by name; one that hides in a function or a view runs without a confirmation.
+/// Only what the statement itself says: `hides` looks into the functions and views it uses.
+/// ponytail: only the well-known functions by name.
 pub fn outside(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
     match verb(&bare_words(Kind::Postgres, sql)) {
-        "checkpoint" | "load" => return true,
-        "do" if lower.contains("copy") => return true,
-        _ => {}
+        "checkpoint" | "load" => true,
+        "do" if lower.contains("copy") => true,
+        _ => calls_outside(&lower),
     }
-    calls(&lower, |f| {
+}
+
+/// `outside` for the source of a function or a view, in lower case and without comments.
+pub fn source_outside(source: &str, view: bool) -> bool {
+    (!view && starts(source, "copy").any(|i| copies(source, i))) || calls_outside(source)
+}
+
+/// Whether the `copy` at `i` starts a COPY with a file or a program of the server, as a statement or in a text for an
+/// EXECUTE. (A function can't have another COPY.)
+fn copies(source: &str, i: usize) -> bool {
+    let after = &source[i + 4..];
+    copy_statement(after).is_some() || {
+        let before = source[..i].trim_end();
+        let text = before.ends_with(['\'', '$']) || before.ends_with("\\n") || before.ends_with("*/");
+        text && !after.starts_with('\'') && copy_text(after)
+    }
+}
+
+/// What follows `copy`: a table, or a query in parentheses, then TO or FROM and what can only be a file.
+fn copy_statement(after: &str) -> Option<()> {
+    let mut rest = after.trim_start();
+    // A table's name, perhaps with its schema.
+    while !rest.starts_with('(') {
+        let end = match rest.starts_with('"') {
+            true => token(Kind::Postgres, rest, 0).0,
+            false => rest.find(|c| !in_name(c)).unwrap_or(rest.len()),
+        };
+        rest = (end > 0).then_some(rest[end..].trim_start())?;
+        match rest.strip_prefix('.') {
+            Some(name) => rest = name.trim_start(),
+            None => break,
+        }
+    }
+    // Its columns, or the query.
+    if rest.starts_with('(') {
+        let (mut depth, mut end) = (0, 0);
+        while end < rest.len() {
+            match rest.as_bytes()[end] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            end = token(Kind::Postgres, rest, end).0;
+            if depth == 0 {
+                break;
+            }
+        }
+        rest = rest.get(end..)?.trim_start();
+    }
+    let to = rest.strip_prefix("to").or_else(|| rest.strip_prefix("from"))?;
+    let file = to.trim_start();
+    let named = file.starts_with(['\'', '$']) || file.starts_with("e'") || (to != file && file.starts_with("program"));
+    named.then_some(())
+}
+
+/// The same in a text that an EXECUTE runs, perhaps put together: then the file's name is quoted by `%L` or
+/// `quote_literal`. Else it's a text for people.
+fn copy_text(after: &str) -> bool {
+    let text = after[..after.floor_char_boundary(4096)].split(';').next().unwrap_or("");
+    let text = text.replace(')', " ) ").replace(',', " , ").replace('\'', " ' ");
+    let quoted = text.contains("quote_literal") || text.contains("quote_nullable");
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.iter().enumerate().skip(1).any(|(i, w)| {
+        let word = |n: usize| words.get(i + n).copied().unwrap_or("");
+        if !["to", "from"].contains(w) || words[i - 1] == "distinct" {
+            return false;
+        }
+        match word(1) {
+            // The text ends here: what comes after it is the name.
+            "'" if ["", "||", ",", ")"].contains(&word(2)) => quoted,
+            "'" | "e" => true,
+            // `%L`, `%2$L`
+            w if w.starts_with('%') => {
+                let kind = w[1..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '$');
+                kind.starts_with('l') || (kind.starts_with('s') && quoted)
+            }
+            w => w.starts_with('$') || w.starts_with("program"),
+        }
+    })
+}
+
+/// Where a statement of a function's body (or of a string in it) starts with `word`.
+fn starts<'a>(source: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+    source.match_indices(word).map(|(i, _)| i).filter(move |i| {
+        let (before, after) = (source[..*i].trim_end(), &source[i + word.len()..]);
+        let last = before.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+        // A `$` before it ends the opening `$q$` of a string.
+        !source[..*i].ends_with(|c| in_name(c) && c != '$')
+            && !after.starts_with(in_name)
+            && (before.is_empty()
+                || before.ends_with([';', '\'', '$'])
+                || before.ends_with("\\n")
+                || before.ends_with("*/")
+                || ["begin", "then", "else", "loop", "do", "repeat", "found", "sqlexception", "sqlwarning"]
+                    .contains(&last))
+    })
+}
+
+fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+fn calls_outside(lower: &str) -> bool {
+    calls(lower, |f| {
         ["setval", "nextval", "lo_export"].contains(&f)
             || f.starts_with("dblink")
             || f.strip_prefix("pg_").is_some_and(|f| {
@@ -1616,6 +1831,129 @@ pub fn outside(sql: &str) -> bool {
             })
     })
 }
+
+/// MySQL: what a stored function can do that its read-only transaction doesn't refuse: SET GLOBAL, INTO OUTFILE, KILL.
+/// A view only through a function. `source`: in lower case, without comments.
+fn mysql_source_outside(source: &str, view: bool) -> bool {
+    let source = without(Kind::MySql, source, &['\'', '"', '`']);
+    let words: Vec<&str> = source.split_whitespace().collect();
+    let source = words.join(" ").replace(" .", ".").replace(". ", ".");
+    // `SET a = 1, GLOBAL b = 2`, wherever it stands: after a handler's condition, too.
+    let sets = source.match_indices("set ").filter(|(i, _)| !source[..*i].ends_with(in_name)).any(|(i, _)| {
+        let mut depth = 0;
+        // Not at the commas between a function's arguments.
+        let list = source[i + 4..].split(';').next().unwrap_or("").split(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            c == ',' && depth == 0
+        });
+        list.into_iter().any(|one| {
+            let one = one.trim_start();
+            let scope = ["global ", "persist ", "persist_only "].iter().find_map(|w| one.strip_prefix(w));
+            scope.is_some_and(|name| name.starts_with(in_name))
+                || one.starts_with("@@global.")
+                || one.starts_with("@@persist")
+        })
+    });
+    !view
+        && (sets
+            || starts(&source, "kill").next().is_some()
+            || words.windows(2).any(|w| w[0] == "into" && ["outfile", "dumpfile"].contains(&w[1])))
+}
+
+/// A function or a view of the database.
+#[derive(Clone)]
+pub struct Named {
+    /// What `Catalog::sources` finds it by.
+    pub id: String,
+    pub name: String,
+    pub view: bool,
+}
+
+/// Where `hides` looks functions and views up.
+pub trait Catalog {
+    /// At least those whose name is somewhere in `text` (lower case).
+    fn named(&mut self, text: &str) -> Result<Vec<Named>, String>;
+    /// Their sources without comments; None: in a language that can do anything on the server.
+    fn sources(&mut self, of: &[Named]) -> Result<Vec<(bool, Option<String>)>, String>;
+}
+
+/// Whether a function that `text` calls or a view it names has an effect outside the transaction (`is` finds it in a
+/// source in lower case, given whether that is a view's), itself or through others.
+/// ponytail: by name, in any schema, so a namesake can ask for a confirmation too; what runs without being named
+/// (operators, casts, aggregates, triggers, row policies) isn't seen, nor SQL put together from pieces.
+pub fn hides(text: &str, is: impl Fn(&str, bool) -> bool, catalog: &mut impl Catalog) -> Result<bool, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut text = text.to_lowercase();
+    loop {
+        let mut used = catalog.named(&text)?;
+        used.retain(|n| mentions(&text, &n.name.to_lowercase(), !n.view) && seen.insert((n.view, n.id.clone())));
+        if used.is_empty() {
+            return Ok(false);
+        }
+        text.clear();
+        // In parts: a statement has its limits.
+        for part in used.chunks(500) {
+            for (view, source) in catalog.sources(part)? {
+                let Some(source) = source.map(|s| s.to_lowercase()) else { return Ok(true) };
+                if is(&source, view) {
+                    return Ok(true);
+                }
+                text.push_str(&source);
+                text.push('\n');
+            }
+        }
+    }
+}
+
+/// Whether `name` is in `text` as a whole name; `call`: as a function or a procedure that is called.
+fn mentions(text: &str, name: &str, call: bool) -> bool {
+    !name.is_empty()
+        && text.match_indices(name).any(|(i, _)| {
+            let (before, rest) = (&text[..i], &text[i + name.len()..]);
+            !before.ends_with(in_name)
+                && !rest.starts_with(in_name)
+                && (!call || rest.trim_start_matches(['"', '`']).trim_start().starts_with('(') || called(before))
+        })
+}
+
+/// Whether the name after `before` follows MySQL's `CALL`, which needs no parentheses.
+fn called(before: &str) -> bool {
+    let name = |c: char| in_name(c) || c == '`';
+    let before = before.trim_end_matches('`');
+    let before = before.trim_end().strip_suffix('.').map_or(before, |b| b.trim_end().trim_end_matches(name));
+    before.trim_end() != before && before.trim_end().strip_suffix("call").is_some_and(|b| !b.ends_with(in_name))
+}
+
+/// `sql` without its comments, and without what is quoted by one of `quotes` (`$`: PostgreSQL's `$$ … $$`).
+pub fn without(kind: Kind, sql: &str, quotes: &[char]) -> String {
+    let (mut out, mut i) = (String::new(), 0);
+    while i < sql.len() {
+        let (mut end, blank) = token(kind, sql, i);
+        // `token` takes other text byte by byte: the rest of a character goes with its first one.
+        while !sql.is_char_boundary(end) {
+            end += 1;
+        }
+        let quoted = end > i + 1 && quotes.contains(&char::from(sql.as_bytes()[i]));
+        out.push_str(if blank || quoted { " " } else { &sql[i..end] });
+        i = end;
+    }
+    out
+}
+
+/// A statement's own code, for `hides`: a name in a text or a comment is only text. `ansi`: MySQL's ANSI_QUOTES.
+pub fn code(kind: Kind, sql: &str, ansi: bool) -> String {
+    match kind {
+        Kind::MySql if ansi => without(kind, sql, &['\'']),
+        Kind::MySql => without(kind, sql, &['\'', '"']),
+        // Its text runs.
+        _ if verb(&bare_words(kind, sql)) == "do" => without(kind, sql, &[]),
+        _ => without(kind, sql, &['\'', '$']),
+    }
+}
+
+/// Why a view's rows aren't shown: opening it is only a click.
+pub const RISKY_VIEW: &str = "Not opened: this view runs a function that does more than read, which a rollback can't \
+                              take back. A SELECT from it runs in the SQL editor, once you confirm it.";
 
 /// Whether `lower` calls a function that `is` knows: its name, then `(` (or a comment before it).
 pub fn calls(lower: &str, is: impl Fn(&str) -> bool) -> bool {
@@ -1658,7 +1996,7 @@ pub fn undo_hint(kind: Kind, sql: &str) -> &'static str {
         "Then you commit or roll back, but not everything it does can be rolled back."
     } else if commits_itself(kind, sql) {
         "It takes effect at once: it can't be rolled back."
-    } else if kind == Kind::MySql && ["call", "do", "select"].contains(&verb(&bare_words(kind, sql))) {
+    } else if kind != Kind::Sqlite && ["call", "do", "select"].contains(&verb(&bare_words(kind, sql))) {
         "Then you commit or roll back, but a procedure or a function can do what can't be rolled back."
     } else {
         "You see how many rows changed, then you commit or roll back."
@@ -2447,6 +2785,139 @@ mod tests {
         );
     }
 
+    /// Name, whether a view, source.
+    struct Known(Vec<(&'static str, bool, Option<&'static str>)>);
+
+    impl Catalog for Known {
+        fn named(&mut self, text: &str) -> Result<Vec<Named>, String> {
+            let named = self.0.iter().filter(|(n, ..)| text.contains(&n.to_lowercase()));
+            Ok(named.map(|(n, view, _)| Named { id: n.to_string(), name: n.to_string(), view: *view }).collect())
+        }
+
+        fn sources(&mut self, of: &[Named]) -> Result<Vec<(bool, Option<String>)>, String> {
+            let of = self.0.iter().filter(|(n, ..)| of.iter().any(|o| o.id == *n));
+            Ok(of.map(|(_, view, t)| (*view, t.map(|t| without(Kind::Postgres, t, &[])))).collect())
+        }
+    }
+
+    #[test]
+    fn effects_hidden_in_functions_and_views_are_found() {
+        let mut all = Known(vec![
+            ("Next Id", false, Some("begin return nextval('s'); end")),
+            ("wraps", false, Some("select \"Next Id\"()")),
+            ("v", true, Some("SELECT s.wraps() AS id")),
+            ("loops", false, Some("select loops(1)")),
+            (
+                "harmless",
+                false,
+                Some("begin -- on a copy of the row\n if a is distinct from 'b' then return 1; end if; end"),
+            ),
+            ("copies", true, Some("SELECT copy, copy_number FROM t WHERE status IS DISTINCT FROM 'lost'")),
+            ("exports", false, Some("begin execute format('COPY t TO %L', path); end")),
+            ("lines", false, Some("begin COPY (SELECT 1)\nTO\n'/tmp/x'; end")),
+            ("python", false, None),
+        ]);
+        let mut risky = |sql: &str| hides(&code(Kind::Postgres, sql, false), source_outside, &mut all).unwrap();
+        for sql in [
+            "SELECT \"Next Id\"()",
+            "SELECT WRAPS ( )",
+            "SELECT wraps/* x */()",
+            "TABLE v",
+            "SELECT 1 FROM x.\"v\"",
+            "SELECT exports('f')",
+            "SELECT lines()",
+            "SELECT python(1)",
+        ] {
+            assert!(risky(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "SELECT loops(2)",
+            "SELECT harmless(1) FROM copies",
+            "SELECT wraps FROM t",
+            "SELECT 'v', 'wraps()', $$ wraps() $$ -- wraps()",
+            "SELECT vv, v_1 FROM ž",
+            "SELECT xwraps()",
+        ] {
+            assert!(!risky(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_copy_in_a_function_is_told_from_the_word() {
+        for source in [
+            "begin copy (select string_agg(x::text, ';') from t) to '/tmp/x'; end",
+            "begin copy (select 1) to e'/tmp/x'; end",
+            "begin copy (select 'ž;')to'/tmp/x'; end",
+            "begin copy t from program 'id'; end",
+            r"begin execute e'\n  copy (select 1) to ' || quote_literal(p); end",
+            "begin execute '/* x */ copy (select 1) to ' || quote_literal(p); end",
+            "begin execute format('copy t to %l', p); end",
+            "begin execute format('copy %1$i to %2$l', t, p); end",
+            "begin execute format('copy %i to %s', t, quote_literal(p)); end",
+            "begin execute 'copy ' || quote_ident(t) || ' to ' || quote_literal(p); end",
+            "begin execute 'copy t to ''' || p || ''''; end",
+            "begin copy (select g(a := 1)) to '/tmp/x'; end",
+            "begin copy s.\"t t\" (a, b) from '/tmp/x'; end",
+            "begin execute $q$copy t to '/tmp/x'$q$; end",
+        ] {
+            assert!(source_outside(source, false), "{source}");
+        }
+        for source in [
+            "begin raise notice 'copy from % done', 1; end",
+            "select format('copy of %s to %s', 'a', 'b')",
+            "declare a int; copy text := substring('ab12' from '[0-9]+'); begin return copy; end",
+            "declare a int; copy text; begin select 'x' into copy; end",
+            "begin return trim('copy' from 'x'); end",
+            "select case when lang = 'en' then copy else copy_cs end from banners",
+            "select case when lang = 'cs' then copy_cs else copy end from banners",
+            "select 'open the link, then copy the code to the form'",
+            "select 'sign in; copy the key to your .env'",
+            "select 'copy the code to ' || place",
+            "declare a int; copy text default substring('ab12' from '[0-9]+'); begin return copy; end",
+            "begin copy = substring('ab12' from '[0-9]+'); return copy; end",
+            "begin copy",
+            "begin copy (select ž",
+        ] {
+            assert!(!source_outside(source, false), "{source}");
+        }
+        assert!(code(Kind::Postgres, "DO $$ BEGIN PERFORM f(); END $$", false).contains("f()"));
+        assert!(code(Kind::MySql, "SELECT * FROM \"v\"", true).contains("\"v\""));
+    }
+
+    #[test]
+    fn a_mysql_source_is_risky_by_what_it_does() {
+        for source in [
+            "begin set @@global.x = 1; return 1; end",
+            "begin set @a = 1, global x = 2; end",
+            "begin if a then set persist x = 1; end if; end",
+            "begin select 1 into outfile '/tmp/x'; end",
+            "begin kill 5; end",
+            "begin declare continue handler for not found set global x = 1; end",
+            "begin declare exit handler for 1062 set\tglobal x = 1; end",
+            "begin repeat set global x = 1; until 1 end repeat; end",
+            "begin set @a = 1, @@global . x = 2; end",
+        ] {
+            assert!(mysql_source_outside(source, false), "{source}");
+        }
+        for source in [
+            "return (select password from users)",
+            "return (select v from settings where scope = 'global')",
+            "return @@global.max_connections",
+            "begin set m = least(100, @@global.max_connections); return m; end",
+            "begin set password_hash = sha2(p, 256); return 1; end",
+            "begin update t set global = 1; end",
+            "begin set a = @@global.max_connections; return a; end",
+            "return (select `global`, kill_count from flags where note = '; kill 5')",
+        ] {
+            assert!(!mysql_source_outside(source, false), "{source}");
+        }
+        assert!(!mysql_source_outside("select 'x' as `global`", true));
+        assert!(mentions("begin call setg; end", "setg", true) && mentions("call `d`.`setg`;", "setg", true));
+        assert!(mentions("call lib . setg;", "setg", true));
+        assert!(!mentions("select recall setg", "setg", true) && !mentions("select setg", "setg", true));
+    }
+
     #[test]
     fn what_the_server_commits_itself() {
         for sql in [
@@ -2465,6 +2936,69 @@ mod tests {
             assert!(!commits_itself(Kind::MySql, sql), "{sql}");
         }
         assert!(undo_hint(Kind::MySql, "CALL p()").contains("procedure"));
+    }
+
+    /// In functions and views of its own (`dirigent_hidden_…`) it creates and drops.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_DB"]
+    fn live_effects_hidden_in_functions_ask() {
+        let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
+        let mut admin = test_admin(&t);
+        let drop = [
+            "DROP VIEW IF EXISTS dirigent_hidden_v",
+            "DROP VIEW IF EXISTS dirigent_hidden_plain_v",
+            "DROP VIEW IF EXISTS dirigent_hidden_global",
+            "DROP FUNCTION IF EXISTS dirigent_hidden_f",
+            "DROP FUNCTION IF EXISTS dirigent_hidden_call",
+            "DROP PROCEDURE IF EXISTS dirigent_hidden_p",
+            "DROP FUNCTION IF EXISTS dirigent_hidden_plain",
+        ];
+        let create = [
+            "CREATE FUNCTION dirigent_hidden_f() RETURNS INT READS SQL DATA \
+             BEGIN SET GLOBAL max_connect_errors = 4321; RETURN 1; END",
+            "CREATE FUNCTION dirigent_hidden_plain() RETURNS INT DETERMINISTIC RETURN 2",
+            "CREATE PROCEDURE dirigent_hidden_p() READS SQL DATA SET GLOBAL max_connect_errors = 4321",
+            "CREATE FUNCTION dirigent_hidden_call() RETURNS INT READS SQL DATA \
+             BEGIN CALL dirigent_hidden_p; RETURN 1; END",
+            "CREATE VIEW dirigent_hidden_global AS SELECT 2 AS `global`, 'global kill' AS what",
+            "CREATE VIEW dirigent_hidden_v AS SELECT dirigent_hidden_f() AS a",
+            "CREATE VIEW dirigent_hidden_plain_v AS SELECT dirigent_hidden_plain() AS a",
+        ];
+        for sql in drop.iter().chain(&create) {
+            admin.query_drop(sql).unwrap();
+        }
+        let mut c = connect(&t, None).unwrap();
+        for sql in ["SELECT dirigent_hidden_f()", "SELECT dirigent_hidden_call()", "SELECT * FROM dirigent_hidden_v"] {
+            assert_eq!(c.query(&t.db, sql), Err(WRITES.to_string()), "{sql}");
+        }
+        let mut sql = String::new();
+        let view = View::default();
+        assert_eq!(c.page(&t.db, "dirigent_hidden_v", &view, 0, &mut sql), Err(RISKY_VIEW.to_string()));
+        let global = |admin: &mut mysql::Conn| -> u64 {
+            admin.query_first("SELECT @@global.max_connect_errors").unwrap().unwrap()
+        };
+        let before = global(&mut admin);
+        assert_ne!(before, 4321);
+        for sql in [
+            "SELECT dirigent_hidden_plain(), 'dirigent_hidden_f()', \"dirigent_hidden_f()\"",
+            "SELECT * FROM dirigent_hidden_plain_v",
+            "SELECT * FROM dirigent_hidden_global",
+            "SELECT 2 AS a, \"😀\" AS b -- 😀",
+        ] {
+            assert_eq!(c.query(&t.db, sql).unwrap().rows[0][0].as_deref(), Some("2"), "{sql}");
+        }
+        c.conn.query_drop("SET SESSION sql_mode = 'ANSI_QUOTES'").unwrap();
+        assert_eq!(c.query(&t.db, "SELECT * FROM \"dirigent_hidden_v\""), Err(WRITES.to_string()));
+        c.conn.query_drop("SET SESSION sql_mode = DEFAULT").unwrap();
+        assert_eq!(c.page(&t.db, "dirigent_hidden_plain_v", &view, 0, &mut sql).unwrap().rows.len(), 1);
+        // Confirmed, it runs: the effect is a real one.
+        c.write(&t.db, "SELECT dirigent_hidden_f()").unwrap();
+        assert_eq!(global(&mut admin), 4321);
+        c.finish(&c.job.clone(), false).unwrap(); // or the DROPs wait for its locks
+        admin.query_drop(format!("SET GLOBAL max_connect_errors = {before}")).unwrap();
+        for sql in drop {
+            admin.query_drop(sql).unwrap();
+        }
     }
 
     /// In a table of its own (`dirigent_write_probe`) it creates and drops.
@@ -2699,6 +3233,12 @@ mod tests {
         let t = url("postgresql+psycopg2://app:p%40ss@db.example.com/shop?sslmode=require&schema=public").unwrap();
         assert_eq!((t.kind, t.port, t.user.as_str(), t.pass.as_str()), (Kind::Postgres, 5432, "app", "p@ss"));
         assert_eq!((t.db.as_str(), t.tls), ("shop", Tls::Unverified));
+        // Prisma's schema, kept in a saved connection too; MySQL has none.
+        let t = url("postgresql://u:p@localhost:5432/shop?connection_limit=5&schema=my%20crm").unwrap();
+        assert_eq!((t.db.as_str(), t.schema.as_str()), ("shop", "my crm"));
+        let saved = serde_json::to_string(&Saved::of(&t)).unwrap();
+        assert_eq!(serde_json::from_str::<Saved>(&saved).unwrap().schema, "my crm");
+        assert_eq!(url("mysql://u@localhost/x?schema=y").unwrap().schema, "");
         assert_eq!(url("postgres://u@localhost/x?sslmode=prefer").unwrap().tls, Tls::Off);
         for (u, file) in [
             ("sqlite:///%kernel.project_dir%/var/data.db", "var/data.db"),

@@ -323,6 +323,8 @@ enum Then {
     },
     /// Take this paired machine's ssh key out.
     ShutOut(crate::pair::Machine),
+    /// Forget this saved host, with what its projects saved.
+    ForgetHost(String),
     /// Download and run this release's installer, then quit.
     Update(crate::update::Version),
     /// A review session for this repo (Changes panel → Review…).

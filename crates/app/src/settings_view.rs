@@ -1148,7 +1148,7 @@ fn act(
                 w.change_settings(|s| s.remote_start = if s.remote_start == h { "last".into() } else { h }, cx)
             }
             HostAct::Rename(h) => w.open_host_rename(h, window, cx),
-            HostAct::Forget(h) => w.forget_host(&h, cx),
+            HostAct::Forget(h) => w.ask_forget_host(&h, window, cx),
             HostAct::Add => {
                 w.open_connect(cx);
                 w.focus_dialog(window, cx);
@@ -1745,10 +1745,11 @@ impl SettingsView {
         };
         let hosts: Vec<_> = {
             let w = w.read(cx);
-            w.remote_hosts.iter().map(|h| (h.clone(), w.host_name(h), w.host_status.get(h).copied())).collect()
+            let host = |h: &String| (h.clone(), w.host_name(h), w.host_status.get(h).copied(), w.forget_asks(h));
+            w.remote_hosts.iter().map(host).collect()
         };
         // Asked once; after that Check again.
-        if hosts.iter().any(|(.., s)| s.is_none()) {
+        if hosts.iter().any(|(_, _, s, _)| s.is_none()) {
             let ws = ws.clone();
             cx.defer(move |cx| drop(ws.update(cx, |w, cx| w.probe_hosts(cx))));
         }
@@ -1769,7 +1770,7 @@ impl SettingsView {
                 .child(ui::button("hosts-check", "Check again", false, true).on_click(run(|_| HostAct::Check, "")))
                 .into_any_element(),
         ];
-        for (host, name, status) in hosts {
+        for (host, name, status, asks) in hosts {
             let at_start = s.remote_start == host;
             let named = name != host;
             let top = div()
@@ -1811,8 +1812,8 @@ impl SettingsView {
                 )
                 .child(div().flex_1())
                 .child(
-                    ui::button("forget", "Forget", false, true)
-                        .tooltip(tip("Take it off this list; its saved database connections, their passwords and SQL history go too. Its ssh key stays as it is"))
+                    ui::button("forget", if asks { "Forget…" } else { "Forget" }, false, true)
+                        .tooltip(tip("Take it off this list. Its ssh key stays as it is"))
                         .on_click(run(HostAct::Forget, &host)),
                 )
                 .child(ui::button("rename", "Rename…", false, true).on_click(run(HostAct::Rename, &host)))

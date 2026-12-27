@@ -6,6 +6,23 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Database panel, PostgreSQL: the schema in Prisma's `DATABASE_URL` (`?schema=`) is the one that opens, and the one a
+  statement runs in when none is expanded.
+- Database panel, SQLite: a database file created after the panel was opened (a first migration) connects right away,
+  without another click on `.env`.
+- Database panel, PostgreSQL: a write with `RETURNING` says how many rows it changed also when it changed more than the
+  1000 shown, and works on a table with a `DO ALSO` rule.
+- Database panel, PostgreSQL: a confirmed statement that starts with `WITH` no longer holds its whole result in memory,
+  only the rows shown.
+- Database panel, PostgreSQL and MySQL: a query whose function or view does something that can't be rolled back (takes a
+  sequence's number, writes a file, changes a server setting) asks first, like one that does it directly. Such a view
+  no longer opens by a click in the tree. On MySQL it doesn't ask when the signed-in user has no right to see the source
+  of that function or view.
+- Remote mode: Forget on a host asks first when its database connections, their passwords or its SQL history would go
+  with it.
+
 ## [0.8.1] - 2026-12-27
 
 ### Added

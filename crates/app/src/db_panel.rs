@@ -101,6 +101,8 @@ pub struct DbPanel {
     picked: bool,
     kind: Kind,
     fields: [LineEdit; 6],
+    /// `Target::schema`, of what filled the form. It has no field: the tree shows every schema.
+    schema: String,
     tls: db::Tls,
     /// Picked by hand: a host edit no longer picks it.
     tls_set: bool,
@@ -127,6 +129,7 @@ impl DbPanel {
             picked: false,
             kind: Kind::MySql,
             fields: Default::default(),
+            schema: String::new(),
             tls: db::Tls::Off,
             tls_set: false,
             field: 0,
@@ -257,6 +260,7 @@ impl DbPanel {
                 user: s.user.clone(),
                 pass: String::new(),
                 db: s.db.clone(),
+                schema: s.schema.clone(),
                 tls: s.tls,
                 ssh: s.ssh.clone(),
                 on: s.on.clone(),
@@ -268,7 +272,7 @@ impl DbPanel {
         for (f, v) in self.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db, &t.ssh]) {
             *f = LineEdit::new(v.as_str());
         }
-        self.kind = t.kind;
+        (self.kind, self.schema) = (t.kind, t.schema);
         if self.kind == Kind::Sqlite {
             self.field = 4;
         }
@@ -295,6 +299,7 @@ impl DbPanel {
             user: user.text.clone(),
             pass: pass.text.clone(),
             db: db.text.trim().to_string(),
+            schema: self.schema.clone(),
             tls: self.tls,
             ssh: ssh.text.trim().to_string(),
             on,
@@ -317,6 +322,7 @@ impl DbPanel {
         }
         self.field = if kind == Kind::Sqlite { 4 } else { 0 };
         (self.kind, self.source, self.edited, self.error) = (kind, Source::New, true, None);
+        self.schema.clear();
         cx.notify();
     }
 
@@ -377,13 +383,24 @@ impl DbPanel {
         // A WSL project tunnels with the distro's ssh (its keys and config).
         let root = self.project.clone();
         let dir = root.as_ref().map(|at| at.dir.clone());
+        // `.env` names a file that may not have been there when it was read (a first migration): looked for again.
+        let find = self.source == Source::Env && !self.edited && t.kind == Kind::Sqlite;
         // Another project may be active once it's connected.
-        let (env, read) = (self.env.clone(), key.clone());
+        let (mut env, read) = (self.env.clone(), key.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let mut t = t;
+                    if let (true, Some(dir)) = (find, &dir) {
+                        let now = match &line {
+                            None => db::from_project(dir),
+                            Some(line) => line.env(dir),
+                        };
+                        if let Some(now) = now.filter(|n| n.kind == Kind::Sqlite) {
+                            t.db = now.db;
+                        }
+                    }
                     if let Some(key) = key {
                         t.pass = crate::keyring::read(&key).await?.unwrap_or_default();
                     }
@@ -399,6 +416,13 @@ impl DbPanel {
                 .await;
             let _ = this.update(cx, |p, cx| match result {
                 Ok((c, dbs, wanted, t)) => {
+                    if find {
+                        env = Some(t.clone());
+                        if p.project == root && !p.edited {
+                            p.env = env.clone();
+                            p.fields[4] = LineEdit::new(t.db.as_str());
+                        }
+                    }
                     p.remember(root.as_ref(), env.as_ref(), read.as_deref(), &t, c.container(), cx);
                     let (stop, container) = (c.halt(), c.container().map(String::from));
                     let label = match &container {

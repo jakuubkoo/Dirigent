@@ -4,6 +4,8 @@
 //! file or program, a function that ends another session) or takes long locks (REINDEX): what isn't known to read
 //! (`only_reads`) needs a confirmation too, COPY never runs. Nothing is set on the session itself: behind a pooler (PgBouncer, Supabase) it's the next client's too.
 
+use std::borrow::Cow;
+use std::io::BufRead;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -78,6 +80,8 @@ struct Open {
 pub struct Client {
     conn: Conn,
     pass: String,
+    /// `Target::schema`.
+    schema: String,
     job: Job,
     open: Option<Open>,
     gate: Arc<Gate>,
@@ -148,6 +152,7 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
     Ok(Client {
         conn: Conn { tasks, lost: false },
         pass: t.pass.clone(),
+        schema: t.schema.clone(),
         job: Job::default(),
         open: None,
         gate: Arc::new(gate),
@@ -273,9 +278,26 @@ impl Client {
         }
     }
 
-    /// Before a typed statement: the first one in `sql`, a transaction for it begun. `write`: it was confirmed.
-    fn prepare<'a>(&mut self, schema: &str, sql: &'a str, write: bool) -> Result<&'a str, String> {
+    /// `db::hides` in this database.
+    fn hides(&mut self, text: &str) -> Result<bool, String> {
+        db::hides(text, db::source_outside, self)
+    }
+
+    /// `f`, stopped by a cancel: also our own questions about the catalog can wait for someone's lock.
+    fn gated<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if !self.gate.start(&self.job) {
+            return Err(CANCELLED.into());
+        }
+        let done = f(self);
+        self.gate.end();
+        if self.job.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { done }
+    }
+
+    /// Before a typed statement: the first one in `sql`, a transaction for it begun, and whether it has an effect
+    /// outside of it. `write`: it was confirmed.
+    fn prepare<'a>(&mut self, schema: &str, sql: &'a str, write: bool) -> Result<(&'a str, bool), String> {
         self.settle()?;
+        let schema = if schema.is_empty() { self.schema.clone() } else { schema.to_string() };
         let sql = db::statement_at(Kind::Postgres, sql, 0).map_or("", |r| &sql[r]);
         let words = db::bare_words(Kind::Postgres, sql);
         if db::verb(&words) == "copy" {
@@ -285,6 +307,12 @@ impl Client {
         if db::needs_no_transaction(Kind::Postgres, sql) {
             return Err(db::NO_TRANSACTION.into());
         }
+        // A server that can't tell (one that only speaks PostgreSQL's protocol): as if it had. Not one that was stopped.
+        let outside = db::outside(sql)
+            || self.gated(|c| c.hides(&db::code(Kind::Postgres, sql, false))).or_else(|e| {
+                let stopped = self.lost() || e == CANCELLED || e.starts_with("Stopped after");
+                if stopped { Err(e) } else { Ok(true) }
+            })?;
         let mut setup = format!("BEGIN READ {}; {LOCAL}", if write { "WRITE" } else { "ONLY" });
         if write {
             // Dirigent rolls back sooner. For a suspended computer or an answer that never came: the locks would stay.
@@ -294,14 +322,14 @@ impl Client {
             // Before the role's own, which may have more than `public` (Supabase's `extensions`).
             setup.push_str(&format!(
                 "; SELECT set_config('search_path', concat_ws(', ', {}, nullif(current_setting('search_path'), '')), true)",
-                db::literal(Kind::Postgres, &db::quote(Kind::Postgres, schema))
+                db::literal(Kind::Postgres, &db::quote(Kind::Postgres, &schema))
             ));
         }
         if let Err(e) = self.send(&setup) {
             let _ = self.roll_back();
             return Err(e);
         }
-        Ok(sql)
+        Ok((sql, outside))
     }
 
     fn roll_back(&mut self) -> Result<(), String> {
@@ -328,19 +356,18 @@ impl Client {
     }
 
     /// `read`, unless its job is cancelled before or meanwhile.
-    fn run(&mut self, sql: &str, cap: usize, cursor: bool) -> Result<(Page, u64), String> {
+    fn run(&mut self, sql: &str, cap: usize, how: Rows) -> Result<(Page, u64), String> {
         if !self.gate.start(&self.job) {
             return Err(CANCELLED.into());
         }
-        let page = self.read(sql, cap, cursor);
+        let page = self.read(sql, cap, how);
         self.gate.end();
         if self.job.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { page }
     }
 
-    /// The first `cap` rows (and whether there are more), and how many rows changed. `cursor`: a query stops on the
-    /// server there; needs a transaction.
-    /// ponytail: without a cursor (SHOW, EXPLAIN, a confirmed SELECT or WITH) the whole result is read into memory.
-    fn read(&mut self, sql: &str, cap: usize, cursor: bool) -> Result<(Page, u64), String> {
+    /// The first `cap` rows (and whether there are more), and how many rows changed. Needs a transaction.
+    /// ponytail: what neither a cursor nor COPY takes (SHOW, EXPLAIN, CALL) is read into memory whole.
+    fn read(&mut self, sql: &str, cap: usize, how: Rows) -> Result<(Page, u64), String> {
         // Refuses more than one statement, and knows the columns' types. The rows come as text by the simple protocol.
         // For a type of the database's own the driver asks with statements it keeps, and those get mixed up behind a
         // pooler: then it's without the types (the statement itself passed by then).
@@ -363,7 +390,7 @@ impl Client {
         let first = words.first().map_or("", String::as_str);
         let selects = sql.starts_with('(') || ["select", "values", "table", "with"].contains(&first);
         let with = first == "with";
-        let fetch = if cursor && selects && (statement.is_none() || !columns.is_empty()) {
+        let fetch = if how == Rows::Cursor && selects && (statement.is_none() || !columns.is_empty()) {
             let declare = format!("DECLARE dirigent NO SCROLL CURSOR FOR {sql}");
             let declared = self.conn.call(&self.pass, move |c| match c.batch_execute(&declare) {
                 // WITH … that changes rows, SELECT … INTO.
@@ -375,40 +402,71 @@ impl Client {
                 return Err(WRITES.into());
             }
             format!("FETCH {} FROM dirigent", cap + 1)
-        } else if !columns.is_empty() && ["insert", "update", "delete", "merge"].contains(&first) {
-            // ponytail: a table with a DO ALSO rule refuses this (its error is shown); send it as typed if that comes up.
-            // RETURNING: it changes every row all the same, only fewer are sent. (Not one with a WITH of its own, which
-            // may not change rows inside another.)
-            format!("WITH dirigent AS ({sql}\n) SELECT * FROM dirigent LIMIT {}", cap + 1)
         } else {
             sql.to_string()
         };
-        let all = self.conn.call(&self.pass, move |c| c.simple_query(&fetch))?;
+        // RETURNING: it changes every row all the same, only fewer are sent, each with the count of all. (Not one with
+        // a WITH of its own, which may not change rows inside another.)
         let mut page = Page {
             columns: columns.iter().map(|c| c.name().to_string()).collect(),
             numeric: columns.iter().map(|c| is_numeric(c.type_().name())).collect(),
             ..Default::default()
         };
         let bytes: Vec<bool> = columns.iter().map(|c| c.type_().name() == "bytea").collect();
-        let (mut kept, mut changed) = (0, 0);
+        if how == Rows::Copy && selects && !columns.is_empty() {
+            let (copy, bytes) = (format!("COPY ({sql}\n) TO STDOUT"), bytes.clone());
+            self.send("SAVEPOINT dirigent")?;
+            let copied = self.conn.call(&self.pass, move |c| {
+                let answer = match c.copy_out(&copy) {
+                    Ok(out) => Some(copied(out, cap, &bytes)?),
+                    // It didn't start: nothing ran yet.
+                    Err(e) if e.as_db_error().is_some() && e.code() != Some(&SqlState::QUERY_CANCELED) => None,
+                    Err(e) => return Err(e),
+                };
+                if answer.is_none() {
+                    c.batch_execute("ROLLBACK TO SAVEPOINT dirigent")?;
+                }
+                Ok(answer)
+            })?;
+            self.send("RELEASE SAVEPOINT dirigent")?;
+            if let Some((rows, all)) = copied {
+                (page.rows, page.more) = (rows.rows, rows.more);
+                return Ok((page, all));
+            }
+        }
+        let returning = !columns.is_empty() && ["insert", "update", "delete", "merge"].contains(&first);
+        let (all, counted) = if returning {
+            let few = format!("WITH dirigent AS ({sql}\n) SELECT *, count(*) OVER () FROM dirigent LIMIT {}", cap + 1);
+            self.send("SAVEPOINT dirigent")?;
+            let all = self.conn.call(&self.pass, move |c| match c.simple_query(&few) {
+                // The table has a DO ALSO rule (or a conditional one): only as typed.
+                // ponytail: then every row is read into memory.
+                Err(e) if e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED) => {
+                    c.batch_execute("ROLLBACK TO SAVEPOINT dirigent")?;
+                    Ok((c.simple_query(&fetch)?, false))
+                }
+                all => Ok((all?, true)),
+            })?;
+            self.send("RELEASE SAVEPOINT dirigent")?;
+            all
+        } else {
+            (self.conn.call(&self.pass, move |c| c.simple_query(&fetch))?, false)
+        };
+        let (mut kept, mut changed) = (0, 0u64);
+        if let (true, Some(SimpleQueryMessage::Row(r))) =
+            (counted, all.iter().find(|m| matches!(m, SimpleQueryMessage::Row(_))))
+        {
+            changed = r.get(r.len() - 1).and_then(|n| n.parse().ok()).unwrap_or(0);
+        }
         for m in &all {
             match m {
                 SimpleQueryMessage::Row(_) if page.rows.len() == cap => page.more = true,
                 SimpleQueryMessage::Row(r) => {
-                    let max = if kept < FULL_BYTES { MAX_CELL } else { SHORT_CELL };
-                    let cell = |i: usize| {
-                        let text = r.get(i)?;
-                        Some(match bytes.get(i) {
-                            // `\x` and two digits a byte.
-                            Some(true) => format!("(binary, {} B)", text.len().saturating_sub(2) / 2),
-                            _ => db::cut(text, max),
-                        })
-                    };
-                    let row: Vec<Option<String>> = (0..r.len()).map(cell).collect();
-                    kept += row.iter().flatten().map(String::len).sum::<usize>();
+                    let cells = (0..r.len() - usize::from(counted)).map(|i| r.get(i).map(Cow::Borrowed));
+                    let row = shown(cells, &bytes, &mut kept);
                     page.rows.push(row);
                 }
-                SimpleQueryMessage::CommandComplete(n) => changed = *n,
+                SimpleQueryMessage::CommandComplete(n) if !counted => changed = *n,
                 SimpleQueryMessage::RowDescription(names) if columns.is_empty() => {
                     page.columns = names.iter().map(|c| c.name().to_string()).collect();
                     page.numeric = vec![false; names.len()];
@@ -420,13 +478,154 @@ impl Client {
     }
 }
 
+impl db::Catalog for Client {
+    /// Only names: a definition waits for locks. Extensions' functions in C are most of all, and their source is no SQL:
+    /// `outside` knows some by name.
+    fn named(&mut self, text: &str) -> Result<Vec<db::Named>, String> {
+        let text = db::literal(Kind::Postgres, text);
+        let rows = self.rows(&format!(
+            "SELECT p.oid, p.proname, false FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang \
+             JOIN pg_namespace n ON n.oid = p.pronamespace WHERE l.lanname NOT IN ('c', 'internal') \
+             AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND strpos({text}, lower(p.proname)) > 0 \
+             UNION ALL SELECT c.oid, c.relname, true FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+             AND strpos({text}, lower(c.relname)) > 0"
+        ))?;
+        let named = |r: Vec<Option<String>>| {
+            let [id, name, view] = <[_; 3]>::try_from(r).ok()?;
+            Some(db::Named { id: id?, name: name?, view: view.as_deref() == Some("t") })
+        };
+        Ok(rows.into_iter().filter_map(named).collect())
+    }
+
+    fn sources(&mut self, of: &[db::Named]) -> Result<Vec<(bool, Option<String>)>, String> {
+        let ids = |view: bool| {
+            let ids: Vec<&str> = of.iter().filter(|n| n.view == view).map(|n| n.id.as_str()).collect();
+            if ids.is_empty() { "0".to_string() } else { ids.join(", ") }
+        };
+        if self.job.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        // A body, and what the arguments left out are; one in BEGIN ATOMIC is only in the whole definition.
+        let rows = self.rows(&format!(
+            "SELECT false, l.lanname IN ('sql', 'plpgsql'), CASE WHEN l.lanpltrusted THEN concat_ws(E';\\n', \
+             CASE p.prosrc WHEN '' THEN pg_get_functiondef(p.oid) ELSE p.prosrc END, \
+             pg_get_expr(p.proargdefaults, 0)) END \
+             FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.oid IN ({}) \
+             UNION ALL SELECT true, true, pg_get_viewdef(oid) FROM pg_class WHERE oid IN ({})",
+            ids(false),
+            ids(true)
+        ))?;
+        let source = |r: Vec<Option<String>>| {
+            let [view, sql, text] = <[_; 3]>::try_from(r).ok()?;
+            // Another language has other comments.
+            let text = text.map(|t| if sql.as_deref() == Some("t") { db::without(Kind::Postgres, &t, &[]) } else { t });
+            Some((view.as_deref() == Some("t"), text))
+        };
+        Ok(rows.into_iter().filter_map(source).collect())
+    }
+}
+
+/// How `read` gets at a query's rows without holding all of them.
+#[derive(Clone, Copy, PartialEq)]
+enum Rows {
+    /// It doesn't: there are few.
+    Whole,
+    /// The server stops after the ones shown. Not for a statement that writes.
+    Cursor,
+    /// The statement runs to its end, and what isn't shown is dropped as it comes.
+    Copy,
+}
+
+/// A row's cells as they are shown; `kept`: the bytes kept so far.
+fn shown<'a>(
+    cells: impl Iterator<Item = Option<Cow<'a, str>>>,
+    bytes: &[bool],
+    kept: &mut usize,
+) -> Vec<Option<String>> {
+    let max = if *kept < FULL_BYTES { MAX_CELL } else { SHORT_CELL };
+    let cell = |(i, text): (usize, Option<Cow<str>>)| {
+        let text = text?;
+        Some(match bytes.get(i) {
+            // `\x` and two digits a byte.
+            Some(true) => format!("(binary, {} B)", text.len().saturating_sub(2) / 2),
+            _ => db::cut(&text, max),
+        })
+    };
+    let row: Vec<Option<String>> = cells.enumerate().map(cell).collect();
+    *kept += row.iter().flatten().map(String::len).sum::<usize>();
+    row
+}
+
+/// The first `cap` rows of a COPY, and how many there were.
+fn copied(mut out: postgres::CopyOutReader<'_>, cap: usize, bytes: &[bool]) -> Result<(Page, u64), postgres::Error> {
+    // The reader wraps the driver's errors.
+    let (mut page, mut all, mut kept, mut line) = (Page::default(), 0, 0, Vec::new());
+    let mut failed = None;
+    loop {
+        line.clear();
+        match out.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) if page.rows.len() < cap => {
+                let text = String::from_utf8_lossy(&line);
+                let cells = text.trim_end_matches('\n').split('\t').map(|c| copy_cell(c).map(Cow::Owned));
+                page.rows.push(shown(cells, bytes, &mut kept));
+            }
+            Ok(_) => page.more = true,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+        all += 1;
+    }
+    // What fails after the last row (a foreign key, a trigger) comes only now; if nothing did, the driver complains
+    // about the message that says so.
+    let end = failed.is_none().then(|| out.fill_buf().err()).flatten();
+    let driver = |e: std::io::Error| e.into_inner().and_then(|e| e.downcast::<postgres::Error>().ok()).map(|e| *e);
+    match failed.and_then(driver).or_else(|| end.and_then(driver).filter(|e| e.as_db_error().is_some())) {
+        Some(e) => Err(e),
+        None => Ok((page, all)),
+    }
+}
+
+/// A cell in COPY's text format; None: NULL.
+fn copy_cell(cell: &str) -> Option<String> {
+    if cell == "\\N" {
+        return None;
+    }
+    let mut out = String::with_capacity(cell.len());
+    let mut chars = cell.chars();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' => match chars.next() {
+                Some('b') => '\u{8}',
+                Some('f') => '\u{c}',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('v') => '\u{b}',
+                Some(c) => c,
+                None => break,
+            },
+            c => c,
+        });
+    }
+    Some(out)
+}
+
 impl Db for Client {
     fn lost(&self) -> bool {
         self.conn.lost
     }
 
+    /// The project's schema, if it's there (a first migration may still have to create it), else the role's.
     fn database(&mut self) -> String {
-        self.strings("SELECT current_schema()").ok().and_then(|s| s.into_iter().next()).unwrap_or_default()
+        let sql = format!(
+            "SELECT coalesce((SELECT nspname FROM pg_namespace WHERE nspname = {}), current_schema())",
+            db::literal(Kind::Postgres, &self.schema)
+        );
+        self.strings(&sql).ok().and_then(|s| s.into_iter().next()).unwrap_or_default()
     }
 
     /// The schemas of the database it's connected to.
@@ -475,17 +674,26 @@ impl Db for Client {
                  AND atttypid <> 'bytea'::regtype ORDER BY attnum"
             ))?,
         };
+        // Opening a view is only a click, and what a function in it does may stay.
+        let view_of = format!("SELECT pg_get_viewdef(oid) FROM pg_class WHERE oid = {class} AND relkind = 'v'");
+        let risky = self.gated(|c| match c.strings(&view_of)?.first() {
+            Some(text) => Ok(db::source_outside(&text.to_lowercase(), true) || c.hides(text)?),
+            None => Ok(false),
+        })?;
+        if risky {
+            return Err(db::RISKY_VIEW.into());
+        }
         *sql = db::page_sql(Kind::Postgres, schema, table, &key, view, &searched, offset);
         let begun = self.send(&format!("BEGIN READ ONLY; {LOCAL}"));
-        let page = begun.and_then(|()| self.run(sql, PAGE, false));
+        let page = begun.and_then(|()| self.run(sql, PAGE, Rows::Whole));
         let _ = self.roll_back();
         Ok(page?.0)
     }
 
     fn query(&mut self, schema: &str, sql: &str) -> Result<Page, String> {
-        let sql = self.prepare(schema, sql, false)?;
-        let page = match only_reads(sql) {
-            true => self.run(sql, QUERY_ROWS, true),
+        let (sql, outside) = self.prepare(schema, sql, false)?;
+        let page = match only_reads(sql) && !outside {
+            true => self.run(sql, QUERY_ROWS, Rows::Cursor),
             false => Err(self.unconfirmed(sql)),
         };
         let _ = self.roll_back();
@@ -493,14 +701,20 @@ impl Db for Client {
     }
 
     fn write(&mut self, schema: &str, sql: &str) -> Result<Page, String> {
-        let sql = self.prepare(schema, sql, true)?;
-        match self.run(sql, QUERY_ROWS, false) {
-            Ok((page, changed)) => {
-                self.open = Some(Open { job: self.job.clone(), outside: db::outside(sql) });
-                Ok(if page.columns.is_empty() { db::outcome(Kind::Postgres, sql, changed) } else { page })
+        let (sql, outside) = self.prepare(schema, sql, true)?;
+        match self.run(sql, QUERY_ROWS, Rows::Copy) {
+            Ok((mut page, changed)) => {
+                let returned = !page.columns.is_empty();
+                let counts =
+                    ["insert", "update", "delete", "merge"].contains(&db::verb(&db::bare_words(Kind::Postgres, sql)));
+                if page.more && counts {
+                    page.note = Some(format!("{changed} rows changed, the first {} are shown", page.rows.len()).into());
+                }
+                self.open = Some(Open { job: self.job.clone(), outside });
+                Ok(if returned { page } else { db::outcome(Kind::Postgres, sql, changed) })
             }
             Err(e) => Err(match self.roll_back() {
-                Ok(()) if db::outside(sql) => format!("{e}. {KEPT}"),
+                Ok(()) if outside => format!("{e}. {KEPT}"),
                 Ok(()) => e,
                 Err(why) => format!("{e}. {why}"),
             }),
@@ -550,7 +764,8 @@ impl Db for Client {
     }
 }
 
-/// Whether a typed statement runs without a confirmation: known to read, or undone by the rollback after it.
+/// Whether a typed statement runs without a confirmation: known to read, or undone by the rollback after it. (Unless it
+/// has an effect outside the transaction: `prepare`.)
 fn only_reads(sql: &str) -> bool {
     let words = db::bare_words(Kind::Postgres, sql);
     let known = [
@@ -558,7 +773,6 @@ fn only_reads(sql: &str) -> bool {
         "rollback", "abort",
     ];
     (sql.starts_with('(') || known.contains(&words.first().map_or("", String::as_str)))
-        && !db::outside(sql)
         && !db::calls(&sql.to_ascii_lowercase(), |f| f == "pg_notify")
 }
 
@@ -613,13 +827,24 @@ mod tests {
         assert!(c.lost() && started.elapsed() < Duration::from_secs(SILENCE + 5));
     }
 
+    /// The most memory this process had, in KB (0 where there is no /proc).
+    fn peak() -> i64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+        line.and_then(|l| l.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+    }
+
+    fn live() -> (postgres::Client, Target) {
+        let url = std::env::var("DIRIGENT_TEST_PG").unwrap();
+        let admin = postgres::Client::connect(url.split('?').next().unwrap(), postgres::NoTls).unwrap();
+        (admin, db::parse_url(&url).unwrap())
+    }
+
     /// `DIRIGENT_TEST_PG=postgresql://postgres:test@127.0.0.1:33308/shop`; in tables of its own it creates and drops.
     #[test]
     #[ignore = "needs a server in DIRIGENT_TEST_PG"]
     fn live_postgres() {
-        let url = std::env::var("DIRIGENT_TEST_PG").unwrap();
-        let t = db::parse_url(&url).unwrap();
-        let mut admin = postgres::Client::connect(url.split('?').next().unwrap(), postgres::NoTls).unwrap();
+        let (mut admin, t) = live();
         admin
             .batch_execute(
                 "DROP SCHEMA IF EXISTS \"Probe s\" CASCADE; CREATE SCHEMA \"Probe s\"; SET search_path TO \"Probe s\"; \
@@ -643,6 +868,13 @@ mod tests {
         let ssl = c.strings("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()").unwrap();
         assert_eq!(ssl, [if t.tls == Tls::Off { "f" } else { "t" }]);
         assert!(c.databases().unwrap().iter().any(|d| d == s));
+        // The project's own schema, also for a statement with none chosen; a missing one changes nothing.
+        let mut own = connect(&Target { schema: s.into(), ..t.clone() }, None).unwrap();
+        assert_eq!(own.database(), s);
+        assert_eq!(own.query("", "SELECT count(*) FROM \"T q\"").unwrap().rows[0][0].as_deref(), Some("2000"));
+        let mut missing = connect(&Target { schema: "it's not there".into(), ..t.clone() }, None).unwrap();
+        assert_eq!(missing.database(), "public");
+        assert_eq!(missing.query("", "SELECT 1").unwrap().rows.len(), 1);
         let tables = c.tables(s).unwrap();
         assert_eq!(tables[0], Table { name: "T q".into(), view: false, rows: Some(2000) });
         assert_eq!((tables[1].name.as_str(), tables[1].view), ("v", true));
@@ -762,6 +994,9 @@ mod tests {
         let typed = "UPDATE \"T q\" SET n = 8 RETURNING b, b, name -- all";
         let p = c.write(s, typed).unwrap();
         assert_eq!((p.columns.join(","), p.rows.len(), p.more), ("b,b,name".to_string(), QUERY_ROWS, true));
+        assert_eq!((p.numeric.len(), p.rows[0].len()), (3, 3));
+        let all = "2000 rows changed, the first 1000 are shown";
+        assert_eq!(p.note.as_deref(), Some(all));
         assert_eq!(
             c.rows("SELECT count(*) FROM \"Probe s\".\"T q\" WHERE n = 8").unwrap()[0][0].as_deref(),
             Some("2000")
@@ -858,5 +1093,146 @@ mod tests {
         let e = connect(&Target { pass: "secret-x".into(), ..t.clone() }, None).err().unwrap();
         assert!(e.contains("password authentication failed") && !e.contains("secret-x"), "{e}");
         admin.batch_execute("DROP SCHEMA \"Probe s\" CASCADE").unwrap();
+    }
+
+    /// Like `live_postgres`, in a schema of its own.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_PG"]
+    fn live_postgres_hidden_effects() {
+        let (mut admin, t) = live();
+        let (s, mut c) = ("probe_hidden", connect(&t, None).unwrap());
+        admin
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS probe_hidden CASCADE; CREATE SCHEMA probe_hidden; \
+                 SET search_path TO probe_hidden; CREATE SEQUENCE hidden_seq; CREATE TABLE ht AS SELECT 1 AS a; \
+                 CREATE FUNCTION \"Takes One\"() RETURNS bigint LANGUAGE plpgsql AS \
+                 $$ BEGIN RETURN nextval('probe_hidden.hidden_seq'); END $$; \
+                 CREATE FUNCTION takes_too() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT \"Takes One\"(); END; \
+                 CREATE FUNCTION plain_double(i int) RETURNS int LANGUAGE sql AS 'SELECT i * 2'; \
+                 CREATE VIEW risky_view AS SELECT takes_too() AS id; CREATE VIEW nested_view AS SELECT * FROM risky_view; \
+                 CREATE VIEW plain_view AS SELECT plain_double(a) AS b FROM ht; \
+                 CREATE FUNCTION by_default(i bigint DEFAULT nextval('probe_hidden.hidden_seq')) RETURNS bigint \
+                 LANGUAGE sql AS 'SELECT i -- the id'; \
+                 CREATE FUNCTION to_file() RETURNS int LANGUAGE plpgsql AS \
+                 $$ BEGIN COPY (SELECT 1)\nTO\n'/tmp/dirigent-probe'; RETURN 1; END $$; \
+                 CREATE FUNCTION copyright_line() RETURNS text LANGUAGE plpgsql SET search_path TO 'public' AS \
+                 $$ BEGIN -- on a copy of the row\n IF 'a' IS DISTINCT FROM 'b' THEN RETURN 'c'; END IF; END $$; \
+                 CREATE VIEW copies AS SELECT a AS copy, copyright_line() AS c FROM ht WHERE a IS DISTINCT FROM '5'",
+            )
+            .unwrap();
+        let taken = |admin: &mut postgres::Client| -> bool {
+            admin.query_one("SELECT is_called FROM probe_hidden.hidden_seq", &[]).unwrap().get(0)
+        };
+        for sql in [
+            "SELECT \"Takes One\"()",
+            "SELECT probe_hidden.takes_too()",
+            "SELECT by_default()",
+            "SELECT to_file()",
+            "SELECT * FROM risky_view",
+            "SELECT * FROM nested_view -- all",
+            "WITH x AS (SELECT * FROM nested_view) SELECT * FROM x",
+        ] {
+            assert_eq!(c.query(s, sql), Err(WRITES.to_string()), "{sql}");
+        }
+        let mut sql = String::new();
+        for view in ["risky_view", "nested_view"] {
+            assert_eq!(c.page(s, view, &View::default(), 0, &mut sql), Err(db::RISKY_VIEW.to_string()));
+            assert_eq!(c.query("", &db::columns_sql(Kind::Postgres, s, view)).unwrap().rows.len(), 1);
+        }
+        assert!(!taken(&mut admin));
+        // What only reads isn't asked about.
+        assert_eq!(c.query(s, "SELECT plain_double(a), 'takes_too()' FROM ht").unwrap().rows.len(), 1);
+        assert_eq!(c.query(s, "SELECT * FROM plain_view").unwrap().rows, [[Some("2".to_string())]]);
+        assert_eq!(c.page(s, "plain_view", &View::default(), 0, &mut sql).unwrap().rows.len(), 1);
+        assert_eq!(c.query(s, "SELECT * FROM copies -- takes_too()").unwrap().rows.len(), 1);
+        assert_eq!(c.page(s, "copies", &View::default(), 0, &mut sql).unwrap().rows.len(), 1);
+        // A view someone has locked holds up only who reads it, and a cancel ends that.
+        admin.batch_execute("BEGIN; LOCK TABLE probe_hidden.ht IN ACCESS EXCLUSIVE MODE").unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(c.query(s, "SELECT 1 AS plain_view_total").unwrap().rows.len(), 1);
+        let (halt, job) = (c.halt(), c.job.clone());
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            halt.cancel(&job)
+        });
+        assert_eq!(c.query(s, "SELECT * FROM plain_view"), Err(CANCELLED.to_string()));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        cancel.join().unwrap().unwrap();
+        admin.batch_execute("ROLLBACK").unwrap();
+        c.job = Job::default();
+        // Confirmed, it runs, and Roll back says that something stays.
+        let job = c.job.clone();
+        assert_eq!(c.write(s, "SELECT * FROM nested_view").unwrap().rows.len(), 1);
+        assert!(c.finish(&job, false).unwrap_err().contains("not everything"));
+        assert!(taken(&mut admin));
+        c.write(s, "DO $$ BEGIN PERFORM probe_hidden.takes_too(); END $$").unwrap();
+        assert!(c.finish(&job, false).unwrap_err().contains("not everything"));
+        c.write(s, "UPDATE ht SET a = plain_double(a)").unwrap();
+        c.finish(&job, false).unwrap();
+        admin.batch_execute("DROP SCHEMA probe_hidden CASCADE").unwrap();
+    }
+
+    /// Like `live_postgres`, in a schema of its own.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_PG"]
+    fn live_postgres_returning() {
+        let (mut admin, t) = live();
+        let (s, mut c) = ("probe_returning", connect(&t, None).unwrap());
+        // A rule that does something else as well: PostgreSQL has no such statement inside another.
+        admin
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS probe_returning CASCADE; CREATE SCHEMA probe_returning; \
+                 SET search_path TO probe_returning; CREATE TABLE seen (b int); CREATE TABLE ruled AS SELECT generate_series(1, 2000) AS b; \
+                 CREATE RULE also AS ON UPDATE TO ruled DO ALSO INSERT INTO seen VALUES (new.b)",
+            )
+            .unwrap();
+        let p = c.write(s, "UPDATE ruled SET b = b WHERE b < 3 RETURNING b").unwrap();
+        assert_eq!((p.rows.len(), p.more, p.note), (2, false, None));
+        let p = c.write(s, "UPDATE ruled SET b = b RETURNING b").unwrap();
+        assert_eq!(
+            (p.rows.len(), p.more, p.note.as_deref()),
+            (QUERY_ROWS, true, Some("2000 rows changed, the first 1000 are shown"))
+        );
+        assert_eq!(c.rows("SELECT count(*) FROM probe_returning.seen").unwrap()[0][0].as_deref(), Some("2000"));
+        c.finish(&c.job.clone(), false).unwrap();
+        // One that starts with WITH: all of it runs, and only what is shown is kept.
+        let typed =
+            "WITH d AS (DELETE FROM ruled RETURNING b) INSERT INTO seen SELECT b FROM d RETURNING b, repeat('x', 9)";
+        let ruled = "WITH d AS (UPDATE ruled SET b = b RETURNING b) SELECT * FROM d";
+        assert!(c.write(s, ruled).unwrap_err().contains("rule"), "PostgreSQL's own refusal");
+        admin.batch_execute("SET search_path TO probe_returning; DROP RULE also ON ruled").unwrap();
+        let p = c.write(s, typed).unwrap();
+        assert_eq!((p.columns.join(","), p.rows.len(), p.more), ("b,repeat".to_string(), QUERY_ROWS, true));
+        assert_eq!(
+            (p.numeric, p.note.as_deref()),
+            (vec![true, false], Some("2000 rows changed, the first 1000 are shown"))
+        );
+        assert_eq!(c.rows("SELECT count(*) FROM probe_returning.seen").unwrap()[0][0].as_deref(), Some("2000"));
+        // The same text as without COPY, whatever is in it.
+        let odd =
+            "E'a\\tb\\nc\\\\N\\r' AS a, NULL AS b, '' AS c, '\\N' AS d, '\\x00ff'::bytea AS e, true AS f, 'ž' AS g";
+        let read = c.query(s, &format!("SELECT {odd}")).unwrap();
+        let p = c.write(s, &format!("WITH d AS (DELETE FROM ruled) SELECT {odd}")).unwrap();
+        assert_eq!((&p.columns, &p.rows), (&read.columns, &read.rows));
+        assert_eq!(p.rows[0][..4], [Some("a\tb\nc\\N\r".into()), None, Some(String::new()), Some("\\N".into())]);
+        // An error while the rows come, and one after the last of them.
+        let e = c.write(s, "WITH d AS (DELETE FROM ruled RETURNING b) SELECT 1 / (b - 1999) FROM d").unwrap_err();
+        assert!(e.contains("zero"), "{e}");
+        admin
+            .batch_execute(
+                "CREATE TABLE parent (id int PRIMARY KEY); INSERT INTO parent VALUES (1); \
+                 CREATE TABLE child (id int REFERENCES parent); INSERT INTO child VALUES (1)",
+            )
+            .unwrap();
+        let e = c.write(s, "WITH d AS (DELETE FROM parent RETURNING id) SELECT * FROM d").unwrap_err();
+        assert!(e.contains("foreign key"), "{e}");
+        assert_eq!(c.query(s, "SELECT count(*) FROM ruled").unwrap().rows[0][0].as_deref(), Some("2000"));
+        // Not a quarter of it is in memory at any time.
+        let big = "WITH d AS (DELETE FROM ruled WHERE b = 1) SELECT repeat('x', 1000) FROM generate_series(1, 300000)";
+        let before = peak();
+        assert_eq!(c.write(s, big).unwrap().rows.len(), QUERY_ROWS);
+        assert!(peak() - before < 75 << 10, "{} KB", peak() - before);
+        drop(c);
+        admin.batch_execute("DROP SCHEMA probe_returning CASCADE").unwrap();
     }
 }
