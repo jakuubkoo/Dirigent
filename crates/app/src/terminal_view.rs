@@ -300,6 +300,16 @@ impl TerminalView {
         if m.platform {
             return;
         }
+        // Exited: Enter opens a new terminal; nothing goes to the dead shell, other shortcuts still work.
+        // Before the banner: the screen covers it.
+        if self.session.is_exited() {
+            if ks.key == "enter" && !m.control && !m.alt && !m.shift {
+                let id = cx.entity_id();
+                let _ = self.workspace.update(cx, |w, cx| w.restart(id, window, cx));
+                cx.stop_propagation();
+            }
+            return;
+        }
         if let Some(banner) = self.banner.clone()
             && matches!(ks.key.as_str(), "enter" | "escape")
             && !m.control
@@ -311,15 +321,6 @@ impl TerminalView {
             let _ = self.workspace.update(cx, |w, cx| w.banner_answered(id, resume, cx));
             cx.notify();
             cx.stop_propagation();
-            return;
-        }
-        // Exited: Enter opens a new terminal; nothing goes to the dead shell, other shortcuts still work.
-        if self.session.is_exited() {
-            if ks.key == "enter" && !m.control && !m.alt && !m.shift {
-                let id = cx.entity_id();
-                let _ = self.workspace.update(cx, |w, cx| w.restart(id, window, cx));
-                cx.stop_propagation();
-            }
             return;
         }
         // Ctrl+Shift+C / V: our copy and text paste (plain Ctrl+V stays ^V: Claude Code pastes images with it).
@@ -1125,14 +1126,13 @@ impl Render for TerminalView {
         // closing the session.
         let exited = self.session.is_exited().then(|| {
             let id = cx.entity_id();
+            let ws = self.workspace.clone();
             let detail: gpui::SharedString = match self.session.exit_code() {
                 Some(0) | None => "The shell exited.".into(),
                 Some(c) => format!("The shell exited with code {c}.").into(),
             };
             let failed = self.session.exit_code().is_some_and(|c| c != 0);
             div()
-                .id("exited")
-                .occlude()
                 .absolute()
                 .size_full()
                 .flex()
@@ -1178,11 +1178,12 @@ impl Render for TerminalView {
                                 let _ = v.workspace.update(cx, |w, cx| w.restart(id, window, cx));
                             },
                         )))
-                        .child(ui::button("exited-close", "Close session", false, true).on_click(cx.listener(
-                            move |v, _: &gpui::ClickEvent, window, cx| {
-                                let _ = v.workspace.update(cx, |w, cx| w.close_exited(id, window, cx));
+                        .child(ui::button("exited-close", "Close session", false, true).on_click(
+                            // Not `cx.listener`: closing reads this view, which a listener holds (gpui panics).
+                            move |_, window, cx| {
+                                let _ = ws.update(cx, |w, cx| w.close_exited(id, window, cx));
                             },
-                        ))),
+                        )),
                 )
                 .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child("Enter opens a new terminal"))
         });
@@ -1209,7 +1210,8 @@ impl Render for TerminalView {
             })
             .on_scroll(cx.listener(Self::scroll))
             .children(banner)
-            .child(
+            // Not under the exited screen: a click there must reach this div (focus) and the pane around it.
+            .children((!self.session.is_exited()).then(|| {
                 div()
                     .id("grid")
                     .flex_1()
@@ -1234,8 +1236,8 @@ impl Render for TerminalView {
                         self.press.is_some().then(|| cx.entity().downgrade()),
                         self.find.as_ref().and_then(|f| Some((f.re.clone()?, f.current_match()))),
                         cursor_off,
-                    )),
-            )
+                    ))
+            }))
             .children(exited)
             .children(self.find.as_ref().map(|f| self.find_bar(f, window, cx)))
     }
