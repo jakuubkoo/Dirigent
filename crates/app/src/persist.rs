@@ -394,6 +394,9 @@ mod tests {
                 quote: "let x = 1;".into(),
                 text: "why 1?".into(),
                 outdated: false,
+                start: 11,
+                code: vec!["-let y = 1;".into(), "+let x = 1;".into()],
+                sent: true,
             }],
             ..State::default()
         }
