@@ -27,9 +27,9 @@ async-channel = "2.5"
 ropey = { version = "=1.6.1", default-features = false, features = ["simd"] }
 # Watches settings.json for hand edits (the workspace's pinned fork, already built for the git crate).
 notify.workspace = true
-# The X11 window icon (gpui takes an RgbaImage), and images pasted into a host's session (bmp, tiff: what Windows'
+# The X11 window icon (gpui takes an RgbaImage), the built-in browser's pictures (jpeg), and images pasted into a host's session (bmp, tiff: what Windows'
 # and macOS' clipboards may hold); already in gpui's graph with these features.
-image = { version = "0.25.10", default-features = false, features = ["png", "bmp", "tiff"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "bmp", "tiff", "jpeg"] }
 # The Markdown preview's parser (MIT); no HTML renderer, no CLI.
 pulldown-cmark = { version = "0.13", default-features = false }
 # The PDF preview's rasterizer (MIT/Apache-2.0, pure Rust, CPU); embeds the 14 standard fonts and the CJK cmaps.

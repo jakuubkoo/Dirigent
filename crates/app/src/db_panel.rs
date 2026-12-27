@@ -1687,7 +1687,7 @@ impl TableView {
         let text = db::prompt(self.client.kind, &self.db, &self.ran, raw);
         let ws = self.workspace.clone();
         window.defer(cx, move |window, cx| {
-            let _ = ws.update(cx, |w, cx| w.send_to_claude(text, window, cx));
+            let _ = ws.update(cx, |w, cx| w.send_to_claude(text, false, window, cx));
         });
     }
 

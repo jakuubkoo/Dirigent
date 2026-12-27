@@ -4,7 +4,9 @@
 mod agent;
 mod assets;
 mod blur;
+mod browser;
 mod changes;
+mod chrome;
 mod cli;
 mod commit_box;
 mod complete;

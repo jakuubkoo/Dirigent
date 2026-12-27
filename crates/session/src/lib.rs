@@ -1119,6 +1119,15 @@ mod tests {
         assert_eq!(s.take_cwd_change(), Some(PathBuf::from(r"C:\Windows")));
     }
 
+    /// The browser's notes and plugin prompts are only pasted into a program that asked for it.
+    #[test]
+    #[cfg(windows)]
+    fn conpty_passes_bracketed_paste_through() {
+        let write = ps("[Console]::Write([char]27 + '[?2004h'); Start-Sleep 3");
+        let s = Session::spawn_command(write, &std::env::temp_dir(), SIZE).unwrap();
+        wait_until("the mode", || s.term.lock().mode().contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE));
+    }
+
     #[test]
     #[cfg(windows)]
     fn conpty_keys_reach_the_shell() {

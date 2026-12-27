@@ -1261,7 +1261,7 @@ impl Commenter {
         }
     }
 
-    /// One line-high slice of a card under its line: its slices draw one padded box (Orca-like), with a line of
+    /// One line-high slice of a card under its line: its slices draw one padded box, with a line of
     /// space above and below it.
     fn card_slice(&self, part: &Extra, ix: usize) -> gpui::Div {
         let t = theme::get();

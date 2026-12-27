@@ -19,6 +19,10 @@ use crate::theme::{self, MONO_FONT, radius, space, text_size, z};
 
 pub mod icon {
     pub const CHECK: &str = "icons/check.svg";
+    pub const GLOBE: &str = "icons/globe.svg";
+    pub const PICK: &str = "icons/square-dashed-mouse-pointer.svg";
+    pub const BACK: &str = "icons/arrow-left.svg";
+    pub const FORWARD: &str = "icons/arrow-right.svg";
     pub const TRASH: &str = "icons/trash-2.svg";
     pub const EDIT: &str = "icons/pencil.svg";
     pub const ZOOM_IN: &str = "icons/zoom-in.svg";

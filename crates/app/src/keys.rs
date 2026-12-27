@@ -42,6 +42,7 @@ shortcuts![
     ("ctrl-shift-d", ToggleDiffMode, "Unified / split diff"),
     ("ctrl-shift-o", SwitchBranch, "Switch or create a branch"),
     ("ctrl-,", OpenSettings, "Settings"),
+    ("ctrl-shift-l", ToggleBrowser, "Show / hide the built-in browser"),
     ("ctrl-p", QuickOpen, "Go to file (Command Center)"),
     ("ctrl-shift-p", CommandPalette, "Run a command (Command Center, >)"),
     ("ctrl-shift-f", FindInFiles, "Search in files (Command Center, #; results in the Search panel)"),
