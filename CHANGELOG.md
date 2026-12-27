@@ -18,7 +18,8 @@ All notable changes to Dirigent are recorded here. The format follows
   only the rows shown.
 - Database panel, PostgreSQL and MySQL: a query whose function or view does something that can't be rolled back (takes a
   sequence's number, writes a file, changes a server setting) asks first, like one that does it directly. Such a view
-  no longer opens by a click in the tree.
+  no longer opens by a click in the tree. On MySQL it doesn't ask when the signed-in user has no right to see the source
+  of that function or view.
 - Remote mode: Forget on a host asks first when its database connections, their passwords or its SQL history would go
   with it.
 
