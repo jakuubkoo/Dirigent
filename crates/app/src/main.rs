@@ -12,6 +12,7 @@ mod db;
 mod db_docker;
 mod db_panel;
 mod db_pg;
+mod db_remote;
 mod db_sqlite;
 mod diff_syntax;
 mod editor;

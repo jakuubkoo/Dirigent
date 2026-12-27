@@ -515,7 +515,10 @@ impl TerminalView {
             _ => None,
         });
         let Some(bytes) = image else { return false };
-        self.workspace.update(cx, |w, cx| w.remote_paste_image(bytes, cx)).is_ok()
+        // Deferred: the terminal's menu pastes from inside the workspace.
+        let ws = self.workspace.clone();
+        cx.defer(move |cx| drop(ws.update(cx, |w, cx| w.remote_paste_image(bytes, cx))));
+        true
     }
 
     fn paste_primary(&mut self, cx: &mut Context<Self>) {

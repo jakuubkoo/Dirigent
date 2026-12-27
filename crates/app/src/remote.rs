@@ -24,6 +24,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use session::{Feed, Viewer};
 
+use crate::db_remote;
+
 /// Bumped only for a change that can't be bridged (see above): each side refuses another.
 pub const VERSION: u32 = 5;
 /// The kinds read by the Dirigents whose `Hello` doesn't list them (the first ones with version 5). Never changes.
@@ -74,6 +76,8 @@ const READS: &[u8] = &[
     RENAME,
     IMAGE,
     NOTE,
+    DB,
+    DB_ANSWER,
 ];
 const SAVE: u8 = 38;
 const SAVED: u8 = 27;
@@ -82,6 +86,8 @@ const DISCARD: u8 = 40;
 const RENAME: u8 = 41;
 const IMAGE: u8 = 42;
 const NOTE: u8 = 28;
+const DB: u8 = 43;
+const DB_ANSWER: u8 = 29;
 const MAX_FRAME: usize = 64 << 20;
 
 /// In what a host says that doesn't take clients (Settings → Remote).
@@ -127,7 +133,9 @@ impl Caps {
 }
 
 /// A value this version can't read (a newer side's enum variant) is the default one, not an error.
-fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+pub fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    d: D,
+) -> Result<T, D::Error> {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
@@ -138,6 +146,8 @@ pub struct Info {
     pub id: u64,
     pub title: String,
     pub cwd: String,
+    /// What its Files panel shows there, the repo's root or `cwd`: the Database panel's project. Empty: not known (yet).
+    pub dir: String,
     /// Its project group's name ("Other" outside projects), directory (new sessions there; None: "Other") and
     /// color (0xRRGGBB).
     pub group: String,
@@ -495,6 +505,9 @@ pub fn sendable_image(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Pasted images kept: Claude has long read the older ones.
+const KEPT_IMAGES: usize = 20;
+
 /// Writes a pasted image into `dir` (this run's own: gone when Dirigent quits), readable by this user only.
 /// The bytes decide what it is, never the client.
 fn save_image(dir: &Path, tab: u64, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -504,6 +517,15 @@ fn save_image(dir: &Path, tab: u64, bytes: &[u8]) -> Result<PathBuf, String> {
     };
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let path = dir.join(format!("image-{tab}-{nanos}.{ext}"));
+    // A headless host runs for months, and the directory is often a small RAM disk.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let images = entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("image-"));
+        let mut old: Vec<_> = images.filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+        old.sort();
+        for (_, path) in old.iter().rev().skip(KEPT_IMAGES - 1) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     crate::agent::write_private(&path, bytes).map_err(|e| format!("the host can't save the image: {e}"))?;
     Ok(path)
 }
@@ -587,6 +609,8 @@ pub enum Msg {
     Search(u64, SearchReq),
     /// The bar above a session's terminal answered: resume its Claude session (true) or only put the bar away.
     Banner(u64, bool),
+    /// The Database panel's requests about a project there (`DbAnswer` answers).
+    Db(Box<db_remote::Ask>),
     /// Close a session on the host, as its x there does (the client asked first when an agent runs in it).
     Close(u64),
     // Host → client.
@@ -601,6 +625,7 @@ pub enum Msg {
     Saved(Saved),
     /// Something to tell the user (why a pasted image didn't arrive).
     Note(String),
+    DbAnswer(Box<db_remote::Answer>),
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
@@ -623,7 +648,7 @@ fn bad(what: &str) -> io::Error {
 }
 
 /// A whole frame; its kind is the byte at `KIND`.
-fn encode(m: &Msg) -> io::Result<Vec<u8>> {
+pub fn encode(m: &Msg) -> io::Result<Vec<u8>> {
     let mut b = vec![0u8; 4];
     let tab = |b: &mut Vec<u8>, kind: u8, t: u64| {
         b.push(kind);
@@ -694,6 +719,21 @@ fn encode(m: &Msg) -> io::Result<Vec<u8>> {
         Msg::Note(s) => {
             b.push(NOTE);
             b.extend(s.as_bytes());
+        }
+        Msg::Db(q) => {
+            b.push(DB);
+            b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
+        }
+        Msg::DbAnswer(a) => {
+            b.push(DB_ANSWER);
+            b.extend(serde_json::to_vec(a).map_err(io::Error::other)?);
+            // The other side would end the connection.
+            if b.len() > MAX_FRAME {
+                let error = Some("The result is too big to send: pick fewer columns".to_string().into());
+                b.truncate(KIND + 1);
+                let a = db_remote::Answer { error, reply: Default::default(), ..**a };
+                b.extend(serde_json::to_vec(&a).map_err(io::Error::other)?);
+            }
         }
         Msg::Push(t) => tab(&mut b, 31, *t),
         Msg::Branches(t) => tab(&mut b, 32, *t),
@@ -859,6 +899,8 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         DISCARD => Msg::Discard(serde_json::from_slice(p).map_err(|_| bad("discard"))?),
         RENAME => Msg::Rename(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         IMAGE => Msg::Image(u64_at(0)?, rest(8)?),
+        DB => Msg::Db(serde_json::from_slice(p).map_err(|_| bad("database request"))?),
+        DB_ANSWER => Msg::DbAnswer(serde_json::from_slice(p).map_err(|_| bad("database answer"))?),
         NOTE => Msg::Note(String::from_utf8_lossy(p).into_owned()),
         SAVED => Msg::Saved(serde_json::from_slice(p).map_err(|_| bad("save result"))?),
         20 => Msg::Dir(serde_json::from_slice(p).map_err(|_| bad("directory"))?),
@@ -1056,6 +1098,7 @@ fn host_client(
         }
     };
     let mut searching = Arc::new(AtomicBool::new(false));
+    let mut dbs = db_remote::Host::new(send.clone());
     loop {
         // A new session is attached right away.
         let m = match read(&mut r) {
@@ -1233,6 +1276,7 @@ fn host_client(
                     .name("attach-search".into())
                     .spawn(move || send(&Msg::Found(search(&root, q, &cancel))));
             }
+            Ok(Msg::Db(q)) => dbs.ask(*q),
             Ok(Msg::Project(dir)) => {
                 let (ui, send) = (ui.clone(), send.clone());
                 let _ = std::thread::Builder::new().name("attach-git".into()).spawn(move || {
@@ -1389,6 +1433,7 @@ pub struct Client {
     /// What the host can do, once its Hello is here.
     host: Arc<OnceLock<Caps>>,
     tx: async_channel::Sender<Event>,
+    asks: Arc<db_remote::Asks>,
 }
 
 impl Client {
@@ -1420,10 +1465,13 @@ impl Client {
         });
         let host = Arc::new(OnceLock::new());
         let (host2, tx2) = (host.clone(), tx.clone());
+        let asks = Arc::new(db_remote::Asks::default());
+        let asks2 = asks.clone();
         std::thread::Builder::new()
             .name("remote-client".into())
             .spawn(move || {
-                let why = client_loop(&mut stdout, &host2, &tx);
+                let why = client_loop(&mut stdout, &host2, &asks2, &tx);
+                asks2.end();
                 // stderr is complete once ssh exits; give it a moment.
                 std::thread::sleep(Duration::from_millis(200));
                 let said = errors.lock().unwrap().trim().to_string();
@@ -1441,7 +1489,7 @@ impl Client {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok((Self { child: Mutex::new(child), w, host, tx: tx2 }, rx))
+        Ok((Self { child: Mutex::new(child), w, host, tx: tx2, asks }, rx))
     }
 
     /// To the host, or `Event::HostLacks` when it can't do this. Until its Hello is here it gets what every host reads.
@@ -1482,6 +1530,12 @@ impl Client {
 
     pub fn takes_images(&self) -> bool {
         self.host.get().is_some_and(|c| c.reads.contains(&IMAGE))
+    }
+
+    /// The way to the databases there; None: an older host, which can't.
+    pub fn db(&self) -> Option<db_remote::Line> {
+        let can = self.host.get().is_some_and(|c| c.reads.contains(&DB));
+        can.then(|| db_remote::Line { frames: self.w.clone(), asks: self.asks.clone() })
     }
 
     /// Whether the host can discard changes and rename sessions (an older one can do neither).
@@ -1530,7 +1584,12 @@ impl Write for Input {
 }
 
 /// Reads the host's frames until the connection ends; returns why it did.
-fn client_loop(r: &mut dyn Read, host: &OnceLock<Caps>, tx: &async_channel::Sender<Event>) -> String {
+fn client_loop(
+    r: &mut dyn Read,
+    host: &OnceLock<Caps>,
+    asks: &db_remote::Asks,
+    tx: &async_channel::Sender<Event>,
+) -> String {
     match read(r) {
         Ok(Msg::Hello(VERSION, caps)) => drop(host.set(caps)),
         Ok(Msg::Hello(v, _)) => {
@@ -1573,6 +1632,10 @@ fn client_loop(r: &mut dyn Read, host: &OnceLock<Caps>, tx: &async_channel::Send
                 let _ = s.send_blocking(Feed::Out(bytes));
                 feed = Some((tab, s));
                 Event::Attached(tab, cols, rows, r)
+            }
+            Msg::DbAnswer(a) => {
+                asks.answered(*a);
+                continue;
             }
             Msg::Out(tab, bytes) => {
                 to_feed(&feed, tab, Feed::Out(bytes));
@@ -1742,6 +1805,12 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), sent);
         }
         assert!(sendable_image(b"plain text".to_vec()).is_err());
+        std::fs::write(dir.join("hook.json"), "").unwrap();
+        for _ in 0..KEPT_IMAGES + 3 {
+            assert!(save_image(&dir, 1, &png).unwrap().is_file());
+        }
+        assert!(dir.join("hook.json").is_file());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEPT_IMAGES + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1874,6 +1943,12 @@ mod tests {
             Msg::Discard(Discard { tab: 7, root: "/w".into(), paths: vec!["a.rs".into()] }),
             Msg::Rename(7, "Api · živě".into()),
             Msg::Image(7, vec![0x89, b'P', 0, 255]),
+            Msg::Db(Box::new(db_remote::Ask {
+                id: 1,
+                conn: 2,
+                op: db_remote::Op::Query("shop".into(), "SELECT 1".into()),
+            })),
+            Msg::DbAnswer(Box::new(db_remote::Answer { id: 1, waits: true, ..Default::default() })),
             Msg::Note("nope".into()),
             Msg::Changes(Changes {
                 tab: 7,
@@ -1925,7 +2000,7 @@ mod tests {
     fn client_of(bytes: &[u8]) -> (Vec<Event>, String, Option<Caps>) {
         let (tx, rx) = async_channel::unbounded();
         let host = OnceLock::new();
-        let why = client_loop(&mut &bytes[..], &host, &tx);
+        let why = client_loop(&mut &bytes[..], &host, &Default::default(), &tx);
         drop(tx);
         (std::iter::from_fn(|| rx.recv_blocking().ok()).collect(), why, host.into_inner())
     }

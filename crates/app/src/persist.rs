@@ -41,6 +41,9 @@ pub struct State {
     /// Names given to some of them (Settings → Remote), by host.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub remote_names: std::collections::BTreeMap<String, String>,
+    /// Their projects as far as they are remembered here (database connections, SQL history), by host.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub remote_projects: std::collections::BTreeMap<String, crate::projects::Projects>,
 }
 
 impl Default for State {
@@ -61,6 +64,7 @@ impl Default for State {
             remote_more: Vec::new(),
             remote_hosts: Vec::new(),
             remote_names: Default::default(),
+            remote_projects: Default::default(),
         }
     }
 }

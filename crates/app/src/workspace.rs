@@ -653,6 +653,8 @@ pub struct Workspace {
     hosts_made: u32,
     /// Remembered projects (picker, sidebar groups, per-project defaults).
     pub(crate) projects: crate::projects::Projects,
+    /// `State::remote_projects`.
+    remote_projects: std::collections::BTreeMap<String, crate::projects::Projects>,
     /// The state file had no project list yet: fill it from the restored tabs' groups (`hint_groups`).
     seed_projects: bool,
     /// An open dropdown (sidebar group header).
@@ -813,6 +815,7 @@ impl Workspace {
             pr_hint_shown: saved.pr_hint_shown,
             remote_hosts: saved.remote_hosts.clone(),
             remote_names: saved.remote_names.clone(),
+            remote_projects: saved.remote_projects.clone(),
             remote_gate: crate::remote::Gate::new(loaded.parsed.settings.remote_accept),
             paired: None,
             paired_reading: false,
@@ -2190,7 +2193,8 @@ impl Workspace {
 
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A host session on screen: that one, not the local one behind it.
-        if let Some((no, tab)) = self.remote.as_ref().filter(|r| r.shown).and_then(|r| Some((r.no, r.attached()?))) {
+        if let Some((no, tab)) = self.remote.as_ref().filter(|r| r.shown).map(|r| (r.no, r.attached())) {
+            let Some(tab) = tab else { return }; // reconnecting
             self.show_remote_list(true, cx); // its row asks when an agent runs in it
             return self.remote_close(no, tab, cx);
         }
@@ -3224,6 +3228,7 @@ impl Workspace {
             pr_hint_shown: self.pr_hint_shown,
             remote_hosts: self.remote_hosts.clone(),
             remote_names: self.remote_names.clone(),
+            remote_projects: self.remote_projects.clone(),
             comments: self.comments.clone(),
             remote: self.remote.as_ref().map(|r| r.dest.clone()),
             remote_more: self.parked.iter().map(|r| r.dest.clone()).collect(),
@@ -3984,22 +3989,74 @@ impl Workspace {
         .detach();
     }
 
-    /// Changes the saved connections of the project holding `dir`; what they are then.
+    /// The remembered projects of `on` (a host's destination; empty: this machine).
+    fn projects_on(&self, on: &str) -> Option<&crate::projects::Projects> {
+        if on.is_empty() { Some(&self.projects) } else { self.remote_projects.get(on) }
+    }
+
+    /// The project holding `at`, remembered from now on.
+    fn project_at(&mut self, at: &crate::db::Place) -> Option<&mut crate::projects::Project> {
+        let projects = match at.on.as_str() {
+            "" => &mut self.projects,
+            on => self.remote_projects.entry(on.to_string()).or_default(),
+        };
+        let root = projects.of_dir(&at.dir).map_or_else(|| at.dir.clone(), |p| p.root.clone());
+        if projects.get(&root).is_none() {
+            projects.touch(&root, now_secs());
+        }
+        projects.get_mut(&root)
+    }
+
+    /// Whether a saved database connection of any project, here or on a host, has its password under `key`.
+    pub(crate) fn db_key_used(&self, key: &str) -> bool {
+        self.projects.db_key_used(key) || self.remote_projects.values().any(|p| p.db_key_used(key))
+    }
+
+    /// The way to the databases of `on`, a connected host.
+    pub(crate) fn host_db(&self, on: &str) -> Result<crate::db_remote::Line, String> {
+        let name = self.host_name(on);
+        let host = self.remote.iter().chain(&self.parked).find(|r| r.dest == on);
+        let client = host.and_then(|r| r.client.as_ref()).ok_or_else(|| format!("Not connected to {name}"))?;
+        client.db().ok_or_else(|| format!("{name} has an older Dirigent, update it to use its databases from here"))
+    }
+
+    /// The project the Database panel is for: the shown session's, on its machine.
+    fn db_place(&self) -> Option<crate::db::Place> {
+        match self.remote.as_ref().filter(|r| r.shown) {
+            Some(r) => {
+                // Also without a directory (not known yet, an older host): never this machine meanwhile.
+                let session = r.attached().and_then(|tab| r.sessions.iter().find(|s| s.id == tab));
+                let dir = session.map(|s| s.dir.as_str().into()).unwrap_or_default();
+                Some(crate::db::Place { on: r.dest.clone(), dir })
+            }
+            None => {
+                let dir = self.tabs.get(self.active).and_then(Self::tree_root)?;
+                Some(crate::db::Place { on: String::new(), dir })
+            }
+        }
+    }
+
+    fn sync_db(&mut self, cx: &mut Context<Self>) {
+        let at = self.db_place();
+        let project = at.as_ref().and_then(|a| self.projects_on(&a.on)?.of_dir(&a.dir));
+        let dbs = project.map(|p| p.dbs.clone()).unwrap_or_default();
+        let host = at.as_ref().filter(|a| !a.on.is_empty()).map(|a| self.host_name(&a.on));
+        self.db_panel.update(cx, |p, cx| p.set_project(at, host, dbs, cx));
+    }
+
+    /// Changes the saved connections of the project holding `at`; what they are then.
     pub(crate) fn change_dbs(
         &mut self,
-        dir: &Path,
+        at: &crate::db::Place,
         f: impl FnOnce(&mut crate::db::Connections),
         cx: &mut Context<Self>,
     ) -> crate::db::Connections {
-        let root = self.projects.of_dir(dir).map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
-        let mut dbs = self.projects.get(&root).map(|p| p.dbs.clone()).unwrap_or_default();
+        let project = self.projects_on(&at.on).and_then(|p| p.of_dir(&at.dir));
+        let mut dbs = project.map(|p| p.dbs.clone()).unwrap_or_default();
         let before = dbs.clone();
         f(&mut dbs);
         if dbs != before {
-            if self.projects.get(&root).is_none() {
-                self.projects.touch(&root, now_secs());
-            }
-            if let Some(p) = self.projects.get_mut(&root) {
+            if let Some(p) = self.project_at(at) {
                 p.dbs = dbs.clone();
             }
             self.mark_dirty(cx);
@@ -4007,17 +4064,18 @@ impl Workspace {
         dbs
     }
 
-    /// The SQL editor's text and history of the project holding `dir`.
-    pub(crate) fn sql(&self, dir: &Path) -> crate::db::Sql {
-        self.projects.of_dir(dir).map(|p| p.sql.clone()).unwrap_or_default()
+    /// The SQL editor's text and history of the project holding `at`.
+    pub(crate) fn sql(&self, at: &crate::db::Place) -> crate::db::Sql {
+        self.projects_on(&at.on).and_then(|p| p.of_dir(&at.dir)).map(|p| p.sql.clone()).unwrap_or_default()
     }
 
-    pub(crate) fn change_sql(&mut self, dir: &Path, f: impl FnOnce(&mut crate::db::Sql), cx: &mut Context<Self>) {
-        let root = self.projects.of_dir(dir).map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
-        if self.projects.get(&root).is_none() {
-            self.projects.touch(&root, now_secs());
-        }
-        if let Some(p) = self.projects.get_mut(&root) {
+    pub(crate) fn change_sql(
+        &mut self,
+        at: &crate::db::Place,
+        f: impl FnOnce(&mut crate::db::Sql),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = self.project_at(at) {
             f(&mut p.sql);
             self.mark_dirty(cx);
         }
@@ -4391,22 +4449,41 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (m, ws) = (self.metrics.clone(), cx.entity().downgrade());
-        let draft = client.project.as_deref().map(|p| self.sql(p).draft).unwrap_or_default();
-        let view = cx.new(|cx| crate::db_panel::TableView::new(client, ws, db, table, &draft, &m, cx));
+        let draft = client.project.as_ref().map(|p| self.sql(p).draft).unwrap_or_default();
+        // A connection from before a host's session was shown: a write must not look like one there.
+        let shown = self.remote.as_ref().filter(|r| r.shown).map_or("", |r| &r.dest);
+        let here = client.project.as_ref().is_some_and(|p| p.on.is_empty()) && !shown.is_empty();
+        let view = cx.new(|cx| crate::db_panel::TableView::new(client, here, ws, db, table, &draft, &m, cx));
         self.show_overlay(Overlay::Table(view), window, cx);
     }
 
     /// The Database view's Send to Claude: `text` into the session's Claude prompt, then back to the terminal.
     pub fn send_to_claude(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        match self.agent(self.active).state {
+        // The session behind the view is a host's.
+        let host = self.remote.as_ref().filter(|r| r.shown);
+        let theirs = host.map(|r| {
+            let (tab, view) = r.view.as_ref()?;
+            Some((r.sessions.iter().find(|s| s.id == *tab)?.state, view.clone()))
+        });
+        let state = match &theirs {
+            None => self.agent(self.active).state,
+            Some(None) => agent::State::NoAgent,
+            Some(Some((state, _))) => match state {
+                crate::remote::AgentState::None | crate::remote::AgentState::Resumable => agent::State::NoAgent,
+                crate::remote::AgentState::NeedsYou => agent::State::NeedsYou,
+                _ => agent::State::Ready,
+            },
+        };
+        match state {
             agent::State::NoAgent => return self.flash("Start Claude in this session first".into(), cx),
             agent::State::NeedsYou => return self.flash("Claude is waiting for an answer: reply first".into(), cx),
             _ => {}
         }
-        if self.active >= self.tabs.len() {
-            return;
-        }
-        let view = self.ensure_spawned(self.active, window, cx);
+        let view = match theirs {
+            Some(Some((_, view))) => view,
+            _ if self.active >= self.tabs.len() => return,
+            _ => self.ensure_spawned(self.active, window, cx),
+        };
         view.update(cx, |v, cx| v.paste(&text, cx));
         self.close_overlay(window, cx);
     }
@@ -5259,9 +5336,7 @@ impl Workspace {
             show_ignored: self.show_ignored,
         };
         self.files_panel.update(cx, |p, cx| p.set(data, reveal, cx));
-        let root = self.tabs.get(self.active).and_then(Self::tree_root);
-        let dbs = root.as_deref().and_then(|r| self.projects.of_dir(r)).map(|p| p.dbs.clone()).unwrap_or_default();
-        self.db_panel.update(cx, |p, cx| p.set_project(root, dbs, cx));
+        self.sync_db(cx);
     }
 
     fn change_tree(&mut self, f: impl FnOnce(&mut file_tree::TreeState), cx: &mut Context<Self>) {

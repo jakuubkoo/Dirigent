@@ -84,6 +84,17 @@ impl SearchPanel {
         }
     }
 
+    /// Another host is in front: what was found on the one before would open there. `ready`: it can be searched.
+    pub fn host_changed(&mut self, ready: bool, cx: &mut Context<Self>) {
+        if !self.remote {
+            return;
+        }
+        if !ready {
+            self.edit = LineEdit::default(); // a search now would be this machine's
+        }
+        self.restart(cx);
+    }
+
     /// Cancels the running search and starts the current query after a short pause (typing restarts the pause).
     fn restart(&mut self, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);

@@ -548,6 +548,11 @@ impl Workspace {
         all
     }
 
+    /// The host whose session has the header and the panels: its terminal is in the main area, or a table over it.
+    pub(super) fn host_in_front(&self) -> Option<&Remote> {
+        self.remote.as_ref().filter(|r| r.shown && matches!(self.overlay, None | Some(super::Overlay::Table(_))))
+    }
+
     fn host_mut(&mut self, no: u32) -> Option<&mut Remote> {
         self.remote.iter_mut().chain(&mut self.parked).find(|r| r.no == no)
     }
@@ -585,12 +590,22 @@ impl Workspace {
             self.close_modal(window, cx);
         }
         next.parked = false;
+        let shown = self.remote.as_ref().is_some_and(|r| r.shown);
+        // Its session is attached right after this, once it has listed them.
+        let listed = next.status.is_none() && !next.sessions.is_empty();
+        let ready = next.client.is_some() && (next.attached().is_some() || listed);
         if let Some(mut old) = self.remote.take() {
             (next.shown, next.list) = (old.shown, old.list);
             (old.shown, old.parked, old.search, old.confirm_close) = (false, true, None, None);
             self.parked.push(old);
         }
         self.remote = Some(next);
+        // They show the other host's.
+        self.search_panel.update(cx, |p, cx| p.host_changed(ready, cx));
+        // Over a local session it is that one's.
+        if shown && matches!(self.overlay, Some(super::Overlay::Table(_))) {
+            self.drop_overlay();
+        }
         self.mark_dirty(cx);
         self.focus_main(window, cx);
         cx.notify();
@@ -711,7 +726,11 @@ impl Workspace {
         if self.unsaved(Leave::Host(Box::new(Self::disconnect_remote)), window, cx) {
             return;
         }
-        let list = self.remote.take().is_some_and(|r| r.list);
+        let gone = self.remote.take();
+        let list = gone.as_ref().is_some_and(|r| r.list);
+        if let Some(r) = gone {
+            self.db_panel.update(cx, |p, cx| p.host_ended(&r.dest, cx));
+        }
         if let Some(mut next) = self.parked.pop() {
             (next.parked, next.list) = (false, list);
             self.remote = Some(next);
@@ -726,7 +745,8 @@ impl Workspace {
         match self.parked.iter().position(|r| r.no == no) {
             // Nothing of it to lose: what's on screen stays.
             Some(i) if !self.parked[i].edit.as_ref().is_some_and(|e| e.read(cx).dirty()) => {
-                self.parked.remove(i);
+                let r = self.parked.remove(i);
+                self.db_panel.update(cx, |p, cx| p.host_ended(&r.dest, cx));
                 self.mark_dirty(cx);
                 cx.notify();
             }
@@ -770,6 +790,26 @@ impl Workspace {
     pub(crate) fn forget_host(&mut self, host: &str, cx: &mut Context<Self>) {
         self.remote_hosts.retain(|h| h != host);
         self.remote_names.remove(host);
+        // Its database connections, their passwords, and the SQL history.
+        let projects = self.remote_projects.remove(host).unwrap_or_default();
+        let saved = projects.0.iter().flat_map(|p| p.dbs.iter()).filter(|s| s.kind != crate::db::Kind::Sqlite);
+        let keys: HashSet<String> = saved.map(|s| s.key()).filter(|k| !self.db_key_used(k)).collect();
+        if !keys.is_empty() {
+            let gone = cx.background_executor().spawn(async move {
+                let mut result = Ok(());
+                for key in keys {
+                    result = result.and(crate::keyring::delete(&key).await);
+                }
+                result
+            });
+            cx.spawn(async move |this, cx| {
+                if let Err(e) = gone.await {
+                    let _ = this.update(cx, |w, cx| w.flash(format!("The passwords weren't deleted: {e}"), cx));
+                }
+            })
+            .detach();
+        }
+        self.db_panel.update(cx, |p, cx| p.host_forgotten(host, cx));
         if self.settings.remote_start == host {
             self.change_settings(|s| s.remote_start = "last".into(), cx);
         }
@@ -1743,6 +1783,8 @@ impl Workspace {
                 r.search = None; // its panel stops waiting
                 r.git = None;
                 r.view = None; // its terminal would offer a restart
+                let dest = r.dest.clone();
+                self.db_panel.update(cx, |p, cx| p.host_ended(&dest, cx));
                 (r.reads, r.stale) = (0, 0);
                 if let Some(e) = r.edit.clone() {
                     e.update(cx, |v, cx| v.host_lost(cx));
@@ -2070,7 +2112,9 @@ impl Workspace {
                         .group_hover(gname, |s| s.opacity(1.))
                         .hover(|s| s.bg(t.bg.selected))
                         .child(ui::icon(icon::CLOSE, 12., t.text.muted))
-                        .tooltip(ui::tip("Forget this host"))
+                        .tooltip(ui::tip(
+                            "Forget this host; its saved database connections, their passwords and SQL history go too",
+                        ))
                         .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             w.forget_host(&gone, cx);

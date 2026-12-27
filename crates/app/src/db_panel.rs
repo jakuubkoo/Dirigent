@@ -4,7 +4,7 @@
 //! a click. Queries run on the background executor, one at a time per connection.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +13,7 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 
-use crate::db::{self, Kind, Target};
+use crate::db::{self, Kind, Place, Target};
 use crate::files_panel::{Grid, MAX_COLUMN_CHARS, table_grid};
 use crate::line_edit::{Edit, LineEdit};
 use crate::scrollbar;
@@ -28,7 +28,7 @@ pub struct Link {
     /// Outside the lock, which a running statement holds.
     stop: Arc<dyn db::Halt>,
     /// The project it was opened for: its SQL draft and history.
-    pub project: Option<PathBuf>,
+    pub project: Option<Place>,
     /// The Docker container it goes through.
     container: Option<String>,
     /// The server, for the header and the confirmation of a write.
@@ -46,6 +46,11 @@ fn with<T>(c: &Shared, f: impl FnOnce(&mut dyn db::Db) -> Result<T, String>) -> 
         *client = None;
     }
     result
+}
+
+/// A server's label; `here`: it's this machine's while a host's session is shown.
+fn machine(label: &str, here: bool) -> String {
+    if here { format!("{label} on this computer") } else { label.to_string() }
 }
 
 const FIELDS: [&str; 6] = ["Host", "Port", "User", "Password", "Database", "SSH tunnel"];
@@ -80,9 +85,11 @@ enum Source {
 }
 
 pub struct DbPanel {
-    project: Option<PathBuf>,
+    pub project: Option<Place>,
     /// The last project that was known: a new session has none for a moment.
-    form_of: Option<PathBuf>,
+    form_of: Option<Place>,
+    /// The project's machine by name, when it isn't this one: the connection is made there.
+    host: Option<String>,
     source: Source,
     /// What `.env` says (None: no `.env` connection): a connection that differs gets saved.
     env: Option<Target>,
@@ -112,6 +119,7 @@ impl DbPanel {
         Self {
             project: None,
             form_of: None,
+            host: None,
             source: Source::New,
             env: None,
             saved: Default::default(),
@@ -134,15 +142,29 @@ impl DbPanel {
 
     /// The active session's project and its saved connections: while disconnected (and the form untouched), the last
     /// one or its `.env` prefills the form.
-    pub fn set_project(&mut self, root: Option<PathBuf>, saved: db::Connections, cx: &mut Context<Self>) {
+    pub fn set_project(
+        &mut self,
+        root: Option<Place>,
+        host: Option<String>,
+        saved: db::Connections,
+        cx: &mut Context<Self>,
+    ) {
+        if host != self.host {
+            self.host = host;
+            cx.notify();
+        }
         if root != self.project {
             (self.project, self.saved) = (root, saved);
             (self.env, self.picked) = (None, false);
             // Typed for the other project, where `db` is another database.
-            if self.project.is_some() && self.project != self.form_of {
+            if let Some(at) = &self.project
+                && self.project != self.form_of
+            {
+                // On another machine every address is another server.
+                let moved = self.form_of.as_ref().map_or("", |f| &f.on) != at.on;
                 self.form_of = self.project.clone();
                 let relative = self.kind == Kind::Sqlite && !Path::new(self.fields[4].text.trim()).is_absolute();
-                if relative || crate::db_docker::is_name(self.fields[0].text.trim()) {
+                if moved || relative || crate::db_docker::is_name(self.fields[0].text.trim()) {
                     self.edited = false;
                 }
                 if self.edited && matches!(self.conn, Conn::Off) {
@@ -161,8 +183,17 @@ impl DbPanel {
     fn prefill(&mut self, source: Option<Source>, cx: &mut Context<Self>) {
         let root = self.project.clone();
         self._prefill = Some(cx.spawn(async move |this, cx| {
-            let r = root.clone();
-            let t = cx.background_executor().spawn(async move { r.as_deref().and_then(db::from_project) }).await;
+            let at = root.clone();
+            let host = at.as_ref().filter(|a| !a.on.is_empty()).map(|a| a.on.clone());
+            let line = host.map(|on| this.update(cx, |p, cx| p.workspace.update(cx, |w, _| w.host_db(&on))));
+            let read = move || match (at?, line) {
+                (at, None) => db::from_project(&at.dir),
+                (at, Some(line)) => {
+                    let t = line.ok()?.ok()?.ok()?.env(&at.dir)?;
+                    Some(Target { on: at.on, ..t })
+                }
+            };
+            let t = cx.background_executor().spawn(async move { read() }).await;
             let _ = this.update(cx, |p, cx| {
                 if p.project != root {
                     return;
@@ -181,6 +212,24 @@ impl DbPanel {
                 p.fill(source, cx);
             });
         }));
+    }
+
+    /// The connection to host `on` ended, and the database connection made there with it.
+    pub fn host_ended(&mut self, on: &str, cx: &mut Context<Self>) {
+        if matches!(&self.conn, Conn::On(link) if link.project.as_ref().is_some_and(|at| at.on == on)) {
+            self.disconnect(cx);
+        }
+    }
+
+    /// Host `on` was forgotten, its projects' saved connections with it.
+    pub fn host_forgotten(&mut self, on: &str, cx: &mut Context<Self>) {
+        if self.project.as_ref().is_some_and(|at| at.on == on) {
+            self.saved = Default::default();
+            if matches!(self.source, Source::Saved(_)) {
+                self.source = Source::New;
+            }
+            cx.notify();
+        }
     }
 
     /// A click in the list.
@@ -210,6 +259,7 @@ impl DbPanel {
                 db: s.db.clone(),
                 tls: s.tls,
                 ssh: s.ssh.clone(),
+                on: s.on.clone(),
             },
             Source::Env => self.env.clone().unwrap_or_else(new),
             Source::New => new(),
@@ -229,8 +279,9 @@ impl DbPanel {
 
     fn target(&self) -> Result<Target, String> {
         let [host, port, user, pass, db, ssh] = &self.fields;
+        let on = self.project.as_ref().map(|p| p.on.clone()).unwrap_or_default();
         if self.kind == Kind::Sqlite {
-            return Ok(Target { kind: self.kind, db: db.text.trim().to_string(), ..Default::default() });
+            return Ok(Target { kind: self.kind, db: db.text.trim().to_string(), on, ..Default::default() });
         }
         let port = port.text.trim();
         Ok(Target {
@@ -246,6 +297,7 @@ impl DbPanel {
             db: db.text.trim().to_string(),
             tls: self.tls,
             ssh: ssh.text.trim().to_string(),
+            on,
         })
     }
 
@@ -281,7 +333,7 @@ impl DbPanel {
             let Some(path) = paths.pop() else { return };
             let _ = this.update(cx, |p, cx| {
                 if p.kind == Kind::Sqlite && matches!(p.conn, Conn::Off) {
-                    let short = p.project.as_deref().and_then(|dir| path.strip_prefix(dir).ok()).unwrap_or(&path);
+                    let short = p.project.as_ref().and_then(|at| path.strip_prefix(&at.dir).ok()).unwrap_or(&path);
                     p.fields[4] = LineEdit::new(short.to_string_lossy());
                     p.edited = true;
                     cx.notify();
@@ -306,14 +358,25 @@ impl DbPanel {
             Ok(_) => return self.fail("Host: required".into(), cx),
             Err(e) => return self.fail(e, cx),
         };
+        let line = match t.on.as_str() {
+            "" => None,
+            on => match self.workspace.update(cx, |w, _| w.host_db(on)) {
+                Ok(Ok(_)) if self.project.as_ref().is_none_or(|at| at.dir.as_os_str().is_empty()) => {
+                    return self.fail("Open a session there first: its project's folder isn't known yet".into(), cx);
+                }
+                Ok(Ok(line)) => Some(line),
+                Ok(Err(e)) => return self.fail(e, cx),
+                Err(_) => return,
+            },
+        };
         (self.conn, self.error) = (Conn::Connecting, None);
         cx.notify();
         // The saved connection's password, unless one was typed over it.
         let key = (matches!(self.source, Source::Saved(_)) && t.pass.is_empty() && t.kind != Kind::Sqlite)
             .then(|| db::Saved::of(&t).key());
         // A WSL project tunnels with the distro's ssh (its keys and config).
-        let dir = self.project.clone();
-        let root = dir.clone();
+        let root = self.project.clone();
+        let dir = root.as_ref().map(|at| at.dir.clone());
         // Another project may be active once it's connected.
         let (env, read) = (self.env.clone(), key.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
@@ -324,7 +387,10 @@ impl DbPanel {
                     if let Some(key) = key {
                         t.pass = crate::keyring::read(&key).await?.unwrap_or_default();
                     }
-                    let mut c = db::open(&t, dir.as_deref())?;
+                    let mut c = match &line {
+                        None => db::open(&t, dir.as_deref())?,
+                        Some(line) => line.open(&t, dir.as_deref().ok_or("No project")?)?,
+                    };
                     let dbs = c.databases()?;
                     // PostgreSQL's tree lists the schemas of the one database it's connected to.
                     let wanted = if t.kind == Kind::MySql { t.db.clone() } else { c.database() };
@@ -333,10 +399,11 @@ impl DbPanel {
                 .await;
             let _ = this.update(cx, |p, cx| match result {
                 Ok((c, dbs, wanted, t)) => {
-                    p.remember(root.as_deref(), env.as_ref(), read.as_deref(), &t, c.container(), cx);
+                    p.remember(root.as_ref(), env.as_ref(), read.as_deref(), &t, c.container(), cx);
                     let (stop, container) = (c.halt(), c.container().map(String::from));
                     let label = match &container {
-                        Some(name) => format!("{} in Docker ({name})", t.user),
+                        Some(name) if t.on.is_empty() => format!("{} in Docker ({name})", t.user),
+                        Some(name) => format!("{} in Docker ({name}) on {}", t.user, t.on),
                         None => db::Saved::of(&t).key(),
                     };
                     // PostgreSQL's tree and editor name only the schema.
@@ -376,7 +443,7 @@ impl DbPanel {
     /// `container`: saved as the host, since each project may call its own one `db`.
     fn remember(
         &mut self,
-        root: Option<&Path>,
+        root: Option<&Place>,
         env: Option<&Target>,
         read: Option<&str>,
         t: &Target,
@@ -390,7 +457,7 @@ impl DbPanel {
         });
         let used = new.clone();
         if let Ok(dbs) = self.workspace.update(cx, |w, cx| w.change_dbs(root, |d| d.used(used), cx))
-            && self.project.as_deref() == Some(root)
+            && self.project.as_ref() == Some(root)
         {
             self.saved = dbs;
         }
@@ -407,7 +474,7 @@ impl DbPanel {
         let key = gone.key();
         let Ok((dbs, used)) = self.workspace.update(cx, |w, cx| {
             let dbs = w.change_dbs(&root, |d| d.forget(gone), cx);
-            (dbs, w.projects.db_key_used(&key))
+            (dbs, w.db_key_used(&key))
         }) else {
             return;
         };
@@ -666,6 +733,22 @@ impl DbPanel {
                     .child(label)
                     .tooltip(tip(hint))
             }));
+        // Where the addresses and paths below are meant.
+        let machine = self.host.as_ref().map(|name| {
+            div()
+                .flex()
+                .items_start()
+                .gap(z(space::SM))
+                .text_size(z(text_size::XS))
+                .text_color(t.text.muted)
+                .child(div().flex_none().pt(z(1.)).child(ui::icon(icon::SERVER, 13., t.accent)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(format!("Connects from {name}: 127.0.0.1, Docker and files are the ones there.")),
+                )
+        });
         div()
             .id("db-form")
             .size_full()
@@ -675,6 +758,7 @@ impl DbPanel {
             .gap(z(space::MD))
             .p(z(space::MD))
             .child(title)
+            .children(machine)
             .children(self.connections(!connecting, cx))
             .child(self.kinds(!connecting, cx))
             .when(sqlite, |d| {
@@ -684,11 +768,11 @@ impl DbPanel {
                         .items_end()
                         .gap(z(space::SM))
                         .child(div().flex_1().min_w_0().child(field(4, cx)))
-                        .child(
-                            ui::button("db-browse", "Browse…", false, !connecting).when(!connecting, |b| {
-                                b.on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.browse(cx)))
-                            }),
-                        ),
+                        // The dialog shows this machine's files.
+                        .children(self.host.is_none().then(|| {
+                            ui::button("db-browse", "Browse…", false, !connecting)
+                                .when(!connecting, |b| b.on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.browse(cx))))
+                        })),
                 )
                 .child(
                     div()
@@ -720,7 +804,10 @@ impl DbPanel {
                 d.child(notice(
                     icon::WARNING,
                     t.state.needs_you,
-                    "This server isn't on this computer and TLS is off: the table data travels unencrypted.".into(),
+                    format!(
+                        "This server isn't on {} and TLS is off: the table data travels unencrypted.",
+                        self.host.as_deref().unwrap_or("this computer")
+                    ),
                 ))
             })
             .children(self.error.clone().map(|e| notice(icon::WARNING, t.state.error, e)))
@@ -998,7 +1085,8 @@ impl Render for DbPanel {
                 },
             )
             .child({
-                let label = link.label.clone();
+                let here = self.host.is_some() && link.project.as_ref().is_some_and(|p| p.on.is_empty());
+                let label = machine(&link.label, here);
                 div()
                     .id("db-target")
                     .flex_1()
@@ -1033,6 +1121,8 @@ impl Render for DbPanel {
 /// Over the terminal: a table (one page at a time, Previous / Next), or a query editor and its result.
 pub struct TableView {
     client: Shared,
+    /// The server, as the confirmation of a write names it.
+    label: String,
     workspace: WeakEntity<Workspace>,
     pub db: String,
     /// The table being paged; None: a query.
@@ -1105,9 +1195,12 @@ const NULL: &str = "NULL";
 const PENDING_SECONDS: u32 = 60;
 
 impl TableView {
-    /// `table`: page through it; None: a query editor in `db` with `draft`.
+    /// `table`: page through it; None: a query editor in `db` with `draft`. `here`: the connection is this machine's,
+    /// the session behind it a host's.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Shared,
+        here: bool,
         workspace: WeakEntity<Workspace>,
         db: String,
         table: Option<String>,
@@ -1122,6 +1215,7 @@ impl TableView {
         })
         .detach();
         let mut v = Self {
+            label: machine(&client.label, here),
             client,
             workspace,
             db,
@@ -1210,7 +1304,7 @@ impl TableView {
         self.history = match self.history {
             Some(_) => None,
             None => {
-                let dir = self.client.project.as_deref();
+                let dir = self.client.project.as_ref();
                 Some(dir.and_then(|d| Some(self.workspace.upgrade()?.read(cx).sql(d).history)).unwrap_or_default())
             }
         };
@@ -1752,9 +1846,9 @@ impl TableView {
             _ => "Run it",
         };
         let place = match db.as_str() {
-            _ if self.client.kind == Kind::Sqlite => self.client.label.clone(),
-            "" => self.client.label.clone(),
-            db => format!("{db} on {}", self.client.label),
+            _ if self.client.kind == Kind::Sqlite => self.label.clone(),
+            "" => self.label.clone(),
+            db => format!("{db} on {}", self.label),
         };
         let card = div()
             .flex()
@@ -2196,7 +2290,7 @@ impl Render for TableView {
             .children(filter)
             .children(self.decision(cx))
             .children(match &self.raw {
-                Some(Ok(p)) => p.note.map(|n| ui::note(n).flex_none()),
+                Some(Ok(p)) => p.note.clone().map(|n| ui::note(n).flex_none()),
                 _ => None,
             })
             .child(match (history, self.confirmation(cx)) {

@@ -57,8 +57,17 @@ the one in WSL. A machine paired with an earlier version needs pairing again for
 ## Images
 
 Ctrl+V with an image in this machine's clipboard sends it to the host (20 MB at most) and pastes the file's path into the
-session. The file is readable only by your user there and is gone when Dirigent quits on the host.
+session. The file is readable only by your user there and is gone when Dirigent quits on the host; the last 20 are kept.
 
-## Not there yet
+## Databases
 
-The Database panel connects from this machine, not from the host.
+While a host's session is shown, the Database panel is for its project there: the host's Dirigent reads the project's
+`.env`, connects to the database (so `127.0.0.1`, Docker service names and SQLite files are the host's) and sends the rows
+over. Reading, confirmed writes, Commit / Roll back and Cancel work as they do here. When the connection to the host ends,
+a write that wasn't committed is rolled back.
+
+One connection is open at a time: one made before you switched machines stays until you disconnect it, and says which
+machine it is on.
+
+Passwords you type are saved in this machine's keyring, connections and SQL history in this machine's state file. The
+host needs a Dirigent that can do this; an older one says so on Connect.

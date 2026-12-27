@@ -28,6 +28,11 @@ impl Render for Workspace {
         let translucent = self.translucent();
         self.schedule_resize(window, cx);
         self.arm_minute_timer(cx);
+        // Whatever changed what is shown. Deferred: not while drawing.
+        if self.db_place() != self.db_panel.read(cx).project {
+            let ws = cx.entity().downgrade();
+            cx.defer(move |cx| drop(ws.update(cx, |w, cx| w.sync_db(cx))));
+        }
         let t = theme::get();
         let modern = theme::modern();
         let chrome = Chrome::of(window);
@@ -123,8 +128,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &NextSession, window, cx| w.cycle(1, window, cx)))
             .on_action(cx.listener(|w, _: &PrevSession, window, cx| w.cycle(-1, window, cx)))
             .on_action(cx.listener(|w, _: &Rename, window, cx| {
-                match w.remote.as_ref().filter(|r| r.shown).and_then(|r| Some((r.no, r.attached()?))) {
-                    Some((no, tab)) => w.remote_rename(no, tab, window, cx),
+                match w.remote.as_ref().filter(|r| r.shown).map(|r| (r.no, r.attached())) {
+                    Some((no, Some(tab))) => w.remote_rename(no, tab, window, cx),
+                    Some((_, None)) => {} // reconnecting: not the one behind it
                     None => w.start_rename(w.active, window, cx),
                 }
             }))
@@ -207,8 +213,8 @@ impl Render for Workspace {
                                 })
                                 .overflow_hidden()
                                 // Diff and preview belong to the session; Settings fills the main area from the top.
-                                .when(!self.settings_open(), |d| match &self.remote {
-                                    Some(r) if r.shown && self.overlay.is_none() => d.child(self.remote_header(r, cx)),
+                                .when(!self.settings_open(), |d| match self.host_in_front() {
+                                    Some(r) => d.child(self.remote_header(r, cx)),
                                     _ => d.child(self.session_header(cx)),
                                 })
                                 .child(self.drop_target(main, cx)),
@@ -684,6 +690,7 @@ impl Workspace {
                     id: tab.id as u64,
                     title: self.tab_title(i),
                     cwd: tab.cwd.display().to_string(),
+                    dir: Self::tree_root(tab).map(|d| d.display().to_string()).unwrap_or_default(),
                     group: group.clone(),
                     root: key.as_ref().map(|r| r.display().to_string()),
                     color: color.map(theme::pack),
@@ -794,7 +801,7 @@ impl Workspace {
                     .into_any_element(),
             );
             for s in members {
-                let active = r.shown && attached == Some(s.id) && self.overlay.is_none();
+                let active = attached == Some(s.id) && self.host_in_front().is_some_and(|f| f.no == r.no);
                 items.push(self.remote_row(r, s, active, cx));
             }
             i += n;
@@ -1204,11 +1211,11 @@ impl Workspace {
         };
         let body = match shown {
             Panel::Sessions => self.sessions_list(cx).into_any_element(),
-            Panel::Changes => match self.remote.as_ref().filter(|r| r.shown && self.overlay.is_none()) {
+            Panel::Changes => match self.host_in_front() {
                 Some(r) => self.remote_changes(r, cx),
                 None => self.git_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             },
-            Panel::Files => match self.remote.as_ref().filter(|r| r.shown && self.overlay.is_none()) {
+            Panel::Files => match self.host_in_front() {
                 Some(r) => self.remote_files(r, cx),
                 None => self.files_panel.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             },

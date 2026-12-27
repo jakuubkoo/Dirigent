@@ -36,6 +36,8 @@ All notable changes to Dirigent are recorded here. The format follows
 - Remote mode, discard changes (#121): the trash button on a changed file puts it back on the host, after asking.
 - Remote mode, rename a session (#121): its pencil in the Sessions panel, or F2 while it is shown. An empty name brings
   the automatic one back.
+- Remote mode, databases (#121): with a host's session shown, the Database panel is for its project there. The host connects,
+  so its `.env`, `127.0.0.1`, Docker containers and SQLite files work, writes and Cancel included.
 - Remote mode, paste an image (#121): Ctrl+V with an image in the clipboard sends it to the host and pastes its path into
   the session, where Claude reads it.
 
