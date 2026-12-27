@@ -750,6 +750,18 @@ pub struct TableView {
     /// The statement behind `raw` (what Send to Claude sends with it).
     ran: String,
     raw: Option<Result<db::Page, String>>,
+    /// The table's sort and filter, done by the server.
+    view: db::View,
+    /// The filter field; it applies on Enter.
+    filter: LineEdit,
+    /// Keys go to the filter field.
+    filtering: bool,
+    /// Any other result (a query's, columns, indexes): the column its loaded rows are sorted by, descending or not.
+    sort: Option<(usize, bool)>,
+    /// `raw`'s rows in the order shown.
+    order: Vec<usize>,
+    /// The picked cell: shown row, column.
+    selected: Option<(usize, usize)>,
     offset: usize,
     page: Option<Result<GridPage, String>>,
     loading: bool,
@@ -798,6 +810,12 @@ impl TableView {
             layouts: Default::default(),
             ran: String::new(),
             raw: None,
+            view: Default::default(),
+            filter: LineEdit::default(),
+            filtering: false,
+            sort: None,
+            order: Vec::new(),
+            selected: None,
             offset: 0,
             page: None,
             loading: false,
@@ -833,6 +851,7 @@ impl TableView {
     fn open_query(&mut self, cx: &mut Context<Self>) {
         let Some(table) = self.table.take() else { return };
         self.mode = Mode::Rows;
+        self.filtering = false;
         let mut area = TextArea::default();
         area.set_text(&format!("SELECT * FROM {} LIMIT 100", db::quote(&table)));
         self.query = Some(area);
@@ -867,8 +886,9 @@ impl TableView {
         let table = table.clone();
         match self.mode {
             Mode::Rows => {
-                let sql = db::page_sql(&self.db, &table, &[], offset);
-                self.fetch(sql, cx, move |c, db, sql| c.page(db, &table, offset, sql), offset)
+                let view = self.view.clone();
+                let sql = db::page_sql(&self.db, &table, &[], &view, &[], offset);
+                self.fetch(sql, cx, move |c, db, sql| c.page(db, &table, &view, offset, sql), offset)
             }
             Mode::Columns | Mode::Indexes => {
                 let sql = match self.mode {
@@ -883,8 +903,95 @@ impl TableView {
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
+            self.filtering = false;
             self.load(self.offset, cx);
         }
+    }
+
+    /// The table's rows are shown: sorted and filtered by the server.
+    fn paged(&self) -> bool {
+        self.table.is_some() && self.mode == Mode::Rows
+    }
+
+    /// `raw` as the grid shows it.
+    fn arrange(&mut self) {
+        self.selected = None;
+        self.page = self.raw.as_ref().map(|r| match r {
+            Ok(p) => {
+                self.order = match self.sort {
+                    Some((col, desc)) => db::sorted(p, col, desc),
+                    None => (0..p.rows.len()).collect(),
+                };
+                Ok(grid_rows(p, &self.order))
+            }
+            Err(e) => Err(e.clone()),
+        });
+    }
+
+    /// A press in the grid: a cell is picked, a header sorts (ascending, descending, back to the first order).
+    fn pick(&mut self, row: Option<usize>, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.filtering = false;
+        cx.notify();
+        let Some(Ok(p)) = &self.raw else { return };
+        if let Some(row) = row {
+            self.selected = Some((row, col));
+            // Ctrl+C is now for the cell, not for text selected in the editor.
+            if let Some(q) = &mut self.query {
+                q.click(q.cursor(), false);
+            }
+            return;
+        }
+        if self.loading {
+            return;
+        }
+        let next = |on: Option<bool>| match on {
+            None => Some(false),
+            Some(false) => Some(true),
+            Some(true) => None,
+        };
+        if self.paged() {
+            let Some(name) = p.columns.get(col).cloned() else { return };
+            let on = self.view.sort.as_ref().filter(|s| s.0 == name).map(|s| s.1);
+            self.view.sort = next(on).map(|desc| (name, desc));
+            self.load(0, cx);
+        } else {
+            let on = self.sort.filter(|s| s.0 == col).map(|s| s.1);
+            self.sort = next(on).map(|desc| (col, desc));
+            self.arrange();
+        }
+    }
+
+    /// Enter in the filter field (or its x): the table's rows with that text, from the first page.
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        let text = self.filter.text.trim().to_string();
+        if text != self.view.filter {
+            self.view.filter = text;
+            self.load(0, cx);
+        }
+        cx.notify();
+    }
+
+    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter = LineEdit::default();
+        self.filtering = false;
+        self.apply_filter(cx);
+    }
+
+    /// The picked cell: its column's name and its value (None: NULL).
+    fn picked(&self) -> Option<(&str, Option<&str>)> {
+        let (row, col) = self.selected?;
+        let Some(Ok(p)) = &self.raw else { return None };
+        Some((p.columns.get(col)?, p.rows.get(*self.order.get(row)?)?.get(col)?.as_deref()))
+    }
+
+    fn copy_cell(&self, cx: &mut Context<Self>) {
+        let Some((_, value)) = self.picked() else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(value.unwrap_or(NULL).to_string()));
+        let ws = self.workspace.clone();
+        cx.defer(move |cx| {
+            let _ = ws.update(cx, |w, cx| w.flash("Cell copied".into(), cx));
+        });
     }
 
     /// Runs `f` off the UI thread and shows what it returns (`f` may replace the statement `sql` it ran).
@@ -909,12 +1016,13 @@ impl TableView {
             let _ = this.update(cx, |v, cx| {
                 v.loading = false;
                 v.ran = sql;
-                v.page = Some(page.clone().map(grid_rows));
+                v.sort = None;
                 if page.is_ok() {
                     v.offset = offset;
                     v.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
                 }
                 v.raw = Some(page);
+                v.arrange();
                 cx.notify();
             });
         }));
@@ -933,7 +1041,32 @@ impl TableView {
     fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let (ctrl, shift) = (crate::keys::ctrl(ks), ks.modifiers.shift);
-        if (ks.key == "escape" && !ks.modifiers.modified()) || (ks.key == "w" && ctrl && !shift) {
+        if self.filtering {
+            match self.filter.key(ks, cx) {
+                Edit::Changed | Edit::Moved => cx.notify(),
+                Edit::Submit => self.apply_filter(cx),
+                Edit::Cancel => self.clear_filter(cx),
+                Edit::Ignored => {}
+            }
+            // Ctrl+W still closes.
+            if !(ks.key == "w" && ctrl && !shift) {
+                return cx.stop_propagation();
+            }
+        }
+        if ks.key == "escape" && !ks.modifiers.modified() && self.selected.is_some() {
+            self.selected = None;
+            cx.notify();
+        } else if ks.key == "c"
+            && ctrl
+            && !shift
+            && self.selected.is_some()
+            && self.query.as_ref().is_none_or(|q| q.selection().is_empty())
+        {
+            self.copy_cell(cx);
+        } else if ks.key == "f" && ctrl && !shift && self.paged() {
+            self.filtering = true;
+            cx.notify();
+        } else if (ks.key == "escape" && !ks.modifiers.modified()) || (ks.key == "w" && ctrl && !shift) {
             self.close(window, cx);
         } else if ks.key == "enter" && ctrl {
             self.run(cx);
@@ -962,17 +1095,18 @@ impl TableView {
     }
 }
 
-/// A page as grid rows (header first) and column widths (characters, numeric).
-fn grid_rows(p: db::Page) -> GridPage {
+/// A page as grid rows (header first, then the rows of `order`) and column widths (characters, numeric).
+fn grid_rows(p: &db::Page, order: &[usize]) -> GridPage {
+    // Two more for the header's sort arrow.
     let mut widths: Vec<(usize, bool)> =
-        p.columns.iter().zip(&p.numeric).map(|(c, &n)| (c.chars().count().min(MAX_COLUMN_CHARS), n)).collect();
-    let mut rows = vec![p.columns.into_iter().map(SharedString::from).collect::<Vec<_>>()];
-    for r in p.rows {
+        p.columns.iter().zip(&p.numeric).map(|(c, &n)| ((c.chars().count() + 2).min(MAX_COLUMN_CHARS), n)).collect();
+    let mut rows = vec![p.columns.iter().map(SharedString::from).collect::<Vec<_>>()];
+    for r in order.iter().filter_map(|&i| p.rows.get(i)) {
         rows.push(
-            r.into_iter()
+            r.iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    let c = c.unwrap_or_else(|| NULL.into());
+                    let c = c.as_ref().map_or_else(|| NULL.into(), |c| db::one_line(c, MAX_COLUMN_CHARS));
                     if let Some(w) = widths.get_mut(i) {
                         w.0 = w.0.max(c.chars().count().min(MAX_COLUMN_CHARS));
                     }
@@ -1032,7 +1166,11 @@ impl Render for TableView {
                 (n, true) => format!("First {n} rows"),
             },
             (false, Some(Ok(_))) => match shown {
+                0 if self.offset == 0 && !self.view.filter.is_empty() => "No rows match".to_string(),
                 0 if self.offset == 0 => "No rows".to_string(),
+                n if !self.view.filter.is_empty() => {
+                    format!("Matching rows {}–{}", self.offset + 1, self.offset + n)
+                }
                 0 => format!("Past the last row ({})", self.offset),
                 n => format!("Rows {}–{}", self.offset + 1, self.offset + n),
             },
@@ -1116,6 +1254,107 @@ impl Render for TableView {
                 icon_button("db-close", icon::CLOSE, "Close  Esc")
                     .on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.close(window, cx))),
             );
+        let filter = self.paged().then(|| {
+            let clear = !self.filter.text.is_empty() || !self.view.filter.is_empty();
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(z(space::SM))
+                .px(z(space::LG))
+                .py(z(space::SM))
+                .border_b_1()
+                .border_color(t.border.subtle)
+                .child(ui::icon(icon::SEARCH, 13., t.text.muted))
+                .child(
+                    div()
+                        .w(z(320.))
+                        .child(ui::text_input(
+                            &self.filter,
+                            self.filtering && self.focus.is_focused(window),
+                            "Filter: text in any column, Enter",
+                        ))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|v, _, window, cx| {
+                                window.focus(&v.focus, cx);
+                                v.filtering = true;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .when(clear, |d| {
+                    d.child(
+                        icon_button("db-filter-clear", icon::CLOSE, "Show all rows  Esc")
+                            .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.clear_filter(cx))),
+                    )
+                })
+        });
+        let cell = self.picked().map(|(column, value)| {
+            let cut = value.and_then(db::cut_at);
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .max_h(gpui::relative(0.4))
+                .border_t_1()
+                .border_color(t.border.strong)
+                .bg(t.bg.elevated)
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(z(space::SM))
+                        .px(z(space::LG))
+                        .py(z(space::XS))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.text.primary)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(column.to_string()),
+                        )
+                        .children(cut.map(|n| {
+                            div()
+                                .text_size(z(text_size::XS))
+                                .text_color(t.state.needs_you)
+                                .child(format!("Too long: the first {n} characters"))
+                        }))
+                        .child(div().flex_1())
+                        .child(
+                            icon_button("db-cell-copy", icon::COPY, crate::keys::sub("Copy the value  Ctrl+C"))
+                                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.copy_cell(cx))),
+                        )
+                        .child(icon_button("db-cell-close", icon::CLOSE, "Close  Esc").on_click(cx.listener(
+                            |v, _: &ClickEvent, _, cx| {
+                                v.selected = None;
+                                cx.notify();
+                            },
+                        ))),
+                )
+                .child(
+                    div()
+                        .id("db-cell")
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(z(space::LG))
+                        .pb(z(space::SM))
+                        .font_family(MONO_FONT)
+                        .text_size(self.font_size)
+                        .line_height(self.line_height)
+                        .text_color(if value.is_some() { t.text.primary } else { t.text.faint })
+                        .child(value.unwrap_or(NULL).to_string()),
+                )
+        });
+        let sort = match self.paged() {
+            true => self.view.sort.as_ref().and_then(|(name, desc)| {
+                let Some(Ok(p)) = &self.raw else { return None };
+                Some((p.columns.iter().position(|c| c == name)?, *desc))
+            }),
+            false => self.sort,
+        };
         let editor = self.query.as_ref().map(|area| {
             let focused = self.focus.is_focused(window);
             div()
@@ -1167,9 +1406,12 @@ impl Render for TableView {
                     x: self.x,
                     scroll: self.scroll.clone(),
                     drag: self.drag.clone(),
+                    selected: self.selected,
+                    sort,
                 },
                 cx,
                 |v| &mut v.x,
+                Some(Self::pick),
             ),
         };
         div()
@@ -1182,7 +1424,9 @@ impl Render for TableView {
             .text_size(z(text_size::SM))
             .child(header)
             .children(editor)
+            .children(filter)
             .child(body)
+            .children(cell)
     }
 }
 
@@ -1198,9 +1442,10 @@ mod tests {
             rows: vec![vec![Some("1".into()), None], vec![Some("22".into()), Some("x".repeat(90))]],
             more: true,
         };
-        let (rows, widths, more) = grid_rows(p);
-        assert_eq!(rows[1][1].as_ref(), NULL);
-        assert_eq!(*widths, vec![(2, true), (MAX_COLUMN_CHARS, false)]);
+        let (rows, widths, more) = grid_rows(&p, &[1, 0]);
+        assert_eq!(rows[2][1].as_ref(), NULL);
+        assert_eq!(rows[1][0].as_ref(), "22", "in the given order");
+        assert_eq!(*widths, vec![(4, true), (MAX_COLUMN_CHARS, false)]);
         assert!(more);
     }
 }

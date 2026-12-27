@@ -247,8 +247,11 @@ pub fn quote(name: &str) -> String {
 
 /// Rows a table page holds.
 pub const PAGE: usize = 200;
-/// Longest cell text kept (characters); the grid cuts columns much shorter anyway.
-const MAX_CELL: usize = 500;
+/// Longest cell text kept (characters).
+const MAX_CELL: usize = 64 << 10;
+/// Cells after a result's first `FULL_BYTES` are kept only this long; what goes to Claude too.
+const SHORT_CELL: usize = 500;
+const FULL_BYTES: usize = 16 << 20;
 /// Schemas of the server itself: not listed.
 const SYSTEM: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
 
@@ -260,6 +263,15 @@ pub struct Page {
     /// None: SQL NULL.
     pub rows: Vec<Vec<Option<String>>>,
     pub more: bool,
+}
+
+/// How a table's rows are picked and ordered, on the server.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct View {
+    /// A column's name, and whether descending. None: the primary key's order.
+    pub sort: Option<(String, bool)>,
+    /// Rows with this text in any column (the column's collation: usually any case). Empty: all.
+    pub filter: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -475,10 +487,18 @@ impl Client {
         Ok(rows.into_iter().map(|(name, kind, rows)| Table { name, view: kind == "VIEW", rows }).collect())
     }
 
-    /// Rows `offset..offset + PAGE` in primary key order (the server's order without one); `sql` gets the statement.
+    /// Rows `offset..offset + PAGE` of `view` (without a sort in primary key order, else the server's); `sql` gets
+    /// the statement.
     /// ponytail: OFFSET paging, so rows inserted or deleted before the page shift it by that many; keyset paging
     /// (`WHERE pk > last`) if that bites.
-    pub fn page(&mut self, db: &str, table: &str, offset: usize, sql: &mut String) -> Result<Page, String> {
+    pub fn page(
+        &mut self,
+        db: &str,
+        table: &str,
+        view: &View,
+        offset: usize,
+        sql: &mut String,
+    ) -> Result<Page, String> {
         let key: Vec<String> = self
             .conn
             .exec(
@@ -487,7 +507,20 @@ impl Client {
                 (db, table),
             )
             .map_err(|e| clean(e, &self.pass))?;
-        *sql = page_sql(db, table, &key, offset);
+        // Binary columns show only their size: nothing to search.
+        let searched: Vec<String> = match view.filter.is_empty() {
+            true => Vec::new(),
+            false => self
+                .conn
+                .exec(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     AND DATA_TYPE NOT REGEXP 'blob|binary|geom|point|linestring|polygon|vector|^bit$' \
+                     ORDER BY ORDINAL_POSITION",
+                    (db, table),
+                )
+                .map_err(|e| clean(e, &self.pass))?,
+        };
+        *sql = page_sql(db, table, &key, view, &searched, offset);
         self.run(sql, PAGE)
     }
 
@@ -539,10 +572,16 @@ impl Client {
         let numeric = cols.iter().map(|c| is_numeric(c.column_type())).collect();
         let binary: Vec<bool> = cols.iter().map(|c| c.character_set() == 63 && is_bytes(c.column_type())).collect();
         let mut rows = Vec::new();
+        let mut kept = 0;
         for row in result.by_ref() {
             let row = row.map_err(|e| clean(e, &self.pass))?;
             if rows.len() <= cap {
-                rows.push(row.unwrap().into_iter().zip(&binary).map(|(v, &bin)| cell(v, bin)).collect());
+                let cells = row.unwrap().into_iter().zip(&binary).map(|(v, &bin)| {
+                    let c = cell(v, bin, if kept < FULL_BYTES { MAX_CELL } else { SHORT_CELL });
+                    kept += c.as_ref().map_or(0, String::len);
+                    c
+                });
+                rows.push(cells.collect());
             }
         }
         drop(result);
@@ -638,7 +677,7 @@ pub fn prompt(db: &str, sql: &str, result: &Result<Page, String>) -> String {
                 (false, _) => format!("Result ({n} rows):\n\n"),
                 (true, _) => format!("Result (first {shown} rows of {}{}):\n\n", n, if p.more { "+" } else { "" }),
             });
-            let esc = |c: &str| c.replace('|', "\\|");
+            let esc = |c: &str| one_line(c, SHORT_CELL).replace('|', "\\|");
             let line = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
             out.push_str(&line(p.columns.iter().map(|c| esc(c)).collect()));
             out.push_str(&line(p.columns.iter().map(|_| "---".to_string()).collect()));
@@ -651,13 +690,67 @@ pub fn prompt(db: &str, sql: &str, result: &Result<Page, String>) -> String {
 }
 
 /// One row more than a page: tells whether another page follows. Ordered by `key` (the primary key's columns) if
-/// any.
-pub fn page_sql(db: &str, table: &str, key: &[String], offset: usize) -> String {
-    let order = match key {
-        [] => String::new(),
-        k => format!(" ORDER BY {}", k.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ")),
+/// any, after the view's sort (rows equal there keep one order across pages). `searched`: the columns the view's
+/// filter looks in.
+pub fn page_sql(db: &str, table: &str, key: &[String], view: &View, searched: &[String], offset: usize) -> String {
+    let filter = match (view.filter.as_str(), searched) {
+        ("", _) => String::new(),
+        (_, []) => " WHERE FALSE".to_string(),
+        // LOCATE, not LIKE: `%` and `_` are ordinary characters to find.
+        (f, cols) => {
+            let find = |c: &String| format!("LOCATE({}, CONVERT({} USING utf8mb4)) > 0", literal(f), quote(c));
+            format!(" WHERE {}", cols.iter().map(find).collect::<Vec<_>>().join(" OR "))
+        }
     };
-    format!("SELECT * FROM {}.{}{order} LIMIT {} OFFSET {offset}", quote(db), quote(table), PAGE + 1)
+    let sort = view.sort.as_ref().map(|(c, desc)| quote(c) + if *desc { " DESC" } else { "" });
+    let sorted = view.sort.as_ref().map(|(c, _)| c);
+    let order: Vec<String> =
+        sort.into_iter().chain(key.iter().filter(|k| Some(*k) != sorted).map(|c| quote(c))).collect();
+    let order = if order.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) };
+    format!("SELECT * FROM {}.{}{filter}{order} LIMIT {} OFFSET {offset}", quote(db), quote(table), PAGE + 1)
+}
+
+/// Row numbers of `p` ordered by a column: NULL first like MySQL, numbers by value, text in any case. Equal rows
+/// keep their order.
+pub fn sorted(p: &Page, col: usize, desc: bool) -> Vec<usize> {
+    let numeric = p.numeric.get(col).copied().unwrap_or(false);
+    let compare = |a: &str, b: &str| {
+        let ints = || Some(a.parse::<i128>().ok()?.cmp(&b.parse::<i128>().ok()?));
+        let floats = || Some(a.parse::<f64>().ok()?.total_cmp(&b.parse::<f64>().ok()?));
+        numeric.then(|| ints().or_else(floats)).flatten()
+    };
+    let text: Vec<Option<String>> = p
+        .rows
+        .iter()
+        .map(|r| r.get(col)?.as_ref().map(|c| if numeric { c.clone() } else { c.to_lowercase() }))
+        .collect();
+    let mut order: Vec<usize> = (0..p.rows.len()).collect();
+    order.sort_by(|&a, &b| {
+        let o = match (&text[a], &text[b]) {
+            (Some(a), Some(b)) => compare(a, b).unwrap_or_else(|| a.cmp(b)),
+            (a, b) => a.is_some().cmp(&b.is_some()),
+        };
+        if desc { o.reverse() } else { o }
+    });
+    order
+}
+
+/// The first `max` characters on one line (breaks as ↵), `…` after them if there are more.
+pub fn one_line(s: &str, max: usize) -> String {
+    cut(s, max).replace("\r\n", " ↵ ").replace('\n', " ↵ ")
+}
+
+fn cut(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// How many characters a cell was cut to when it was read; None: it's whole.
+pub fn cut_at(cell: &str) -> Option<usize> {
+    let n = cell.strip_suffix('…')?.chars().count();
+    (n == MAX_CELL || n == SHORT_CELL).then_some(n)
 }
 
 /// A string literal: quotes doubled, backslashes too (the server's default mode reads `\` as an escape).
@@ -722,8 +815,8 @@ fn is_bytes(t: mysql::consts::ColumnType) -> bool {
     )
 }
 
-/// A cell as text: binary columns as their size, long text cut, line breaks shown as ↵.
-fn cell(v: mysql::Value, binary: bool) -> Option<String> {
+/// A cell as text: binary columns as their size, text longer than `max` characters cut.
+fn cell(v: mysql::Value, binary: bool, max: usize) -> Option<String> {
     let mysql::Value::Bytes(b) = v else {
         return match v {
             mysql::Value::NULL => None,
@@ -733,12 +826,7 @@ fn cell(v: mysql::Value, binary: bool) -> Option<String> {
     if binary {
         return Some(format!("(binary, {} B)", b.len()));
     }
-    let s = String::from_utf8_lossy(&b);
-    let mut s: String = s.chars().take(MAX_CELL).collect();
-    if s.len() < b.len() && s.chars().count() == MAX_CELL {
-        s.push('…');
-    }
-    Some(s.replace("\r\n", " ↵ ").replace('\n', " ↵ "))
+    Some(cut(&String::from_utf8_lossy(&b), max))
 }
 
 #[cfg(test)]
@@ -921,6 +1009,94 @@ mod tests {
     }
 
     #[test]
+    fn a_view_sorts_and_filters_on_the_server() {
+        let v = View { sort: Some(("b`c".into(), true)), filter: r"it's 5%\".into() };
+        let key = ["id".to_string(), "b`c".to_string()];
+        assert_eq!(
+            page_sql("s", "t", &key, &v, &["id".into(), "name".into()], 0),
+            "SELECT * FROM `s`.`t` WHERE LOCATE('it''s 5%\\\\', CONVERT(`id` USING utf8mb4)) > 0 OR \
+             LOCATE('it''s 5%\\\\', CONVERT(`name` USING utf8mb4)) > 0 ORDER BY `b``c` DESC, `id` LIMIT 201 OFFSET 0"
+        );
+        assert!(page_sql("s", "t", &[], &v, &[], 0).contains(" WHERE FALSE ORDER BY `b``c` DESC LIMIT"));
+    }
+
+    #[test]
+    fn rows_sort_by_value() {
+        let page = |numeric, cells: &[Option<&str>]| Page {
+            columns: vec!["c".into()],
+            numeric: vec![numeric],
+            rows: cells.iter().map(|c| vec![c.map(String::from)]).collect(),
+            more: false,
+        };
+        let p = page(true, &[Some("10"), None, Some("9"), Some("-1.5"), Some("9")]);
+        assert_eq!(sorted(&p, 0, false), [1, 3, 2, 4, 0]);
+        assert_eq!(sorted(&p, 0, true), [0, 2, 4, 3, 1], "equal rows keep their order");
+        let big = page(true, &[Some("9007199254740993"), Some("9007199254740992")]);
+        assert_eq!(sorted(&big, 0, false), [1, 0], "beyond what a float tells apart");
+        assert_eq!(sorted(&page(false, &[Some("b"), Some("C"), Some("a")]), 0, false), [2, 0, 1]);
+    }
+
+    #[test]
+    fn long_cells_say_they_are_cut() {
+        let v = |n: usize| mysql::Value::Bytes("č".repeat(n).into_bytes());
+        assert_eq!(cut_at(&cell(v(SHORT_CELL), false, SHORT_CELL).unwrap()), None);
+        assert_eq!(cut_at(&cell(v(SHORT_CELL + 1), false, SHORT_CELL).unwrap()), Some(SHORT_CELL));
+        assert_eq!(cut_at("so…"), None);
+        assert_eq!(one_line("a\r\nbcd", 4), "a ↵ b…");
+    }
+
+    /// Reads, in a table of its own (`dirigent_view_probe`) it creates and drops.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_DB"]
+    fn live_a_table_sorts_and_filters() {
+        let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
+        let mut admin = test_admin(&t);
+        admin.query_drop("DROP TABLE IF EXISTS dirigent_view_probe").unwrap();
+        admin
+            .query_drop(
+                "CREATE TABLE dirigent_view_probe (id INT PRIMARY KEY, name TEXT, at DATE, raw BLOB, doc JSON, \
+                 g GEOMETRY)",
+            )
+            .unwrap();
+        let long = "x".repeat(5000);
+        admin
+            .query_drop(format!(
+                "INSERT INTO dirigent_view_probe (id, name, at, raw, doc) VALUES (1, '50% off', '2026-01-02', 'Zed', \
+                 '{{\"k\": \"Needle\"}}'), (2, 'it''s\nČeský', NULL, NULL, NULL), (3, '{long}', NULL, NULL, NULL)"
+            ))
+            .unwrap();
+        let mut c = connect(&t, None).unwrap();
+        let mut ids = |sort: Option<(&str, bool)>, filter: &str| -> Vec<String> {
+            let view = View { sort: sort.map(|(c, d)| (c.to_string(), d)), filter: filter.into() };
+            let p = c.page(&t.db, "dirigent_view_probe", &view, 0, &mut String::new()).unwrap();
+            p.rows.into_iter().map(|r| r[0].clone().unwrap()).collect()
+        };
+        assert_eq!(ids(None, ""), ["1", "2", "3"]);
+        assert_eq!(ids(Some(("id", true)), ""), ["3", "2", "1"]);
+        assert_eq!(ids(Some(("name", false)), ""), ["1", "2", "3"]);
+        assert_eq!(ids(None, "%"), ["1"], "not a wildcard");
+        assert_eq!(ids(None, "IT'S"), ["2"]);
+        assert_eq!(ids(None, "český"), ["2"]);
+        assert_eq!(ids(None, "2026-01"), ["1"]);
+        assert_eq!(ids(None, "needle"), ["1"], "in JSON");
+        assert!(ids(None, "zed").is_empty(), "not in a BLOB");
+        let p = c.page(&t.db, "dirigent_view_probe", &View::default(), 0, &mut String::new()).unwrap();
+        assert_eq!(p.rows[2][1].as_ref().unwrap(), &long, "the whole text");
+        admin.query_drop("DROP TABLE dirigent_view_probe").unwrap();
+    }
+
+    /// A connection that can write, to the test server.
+    fn test_admin(t: &Target) -> mysql::Conn {
+        let opts = mysql::OptsBuilder::new()
+            .ip_or_hostname(Some(t.host.clone()))
+            .tcp_port(t.port)
+            .user(Some(t.user.clone()))
+            .pass(Some(t.pass.clone()))
+            .db_name(Some(t.db.clone()));
+        mysql::Conn::new(opts).unwrap()
+    }
+
+    #[test]
     fn hidden_sql_is_refused() {
         for sql in ["EXECUTE s", "execute/**/immediate 'x'", "SET STATEMENT a = 1 FOR EXECUTE s", "/*!EXECUTE s*/"] {
             assert!(runs_hidden_sql(sql), "{sql}");
@@ -936,13 +1112,7 @@ mod tests {
     #[ignore = "needs a server in DIRIGENT_TEST_DB"]
     fn live_typed_statements_cant_write() {
         let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
-        let opts = mysql::OptsBuilder::new()
-            .ip_or_hostname(Some(t.host.clone()))
-            .tcp_port(t.port)
-            .user(Some(t.user.clone()))
-            .pass(Some(t.pass.clone()))
-            .db_name(Some(t.db.clone()));
-        let mut admin = mysql::Conn::new(opts).unwrap();
+        let mut admin = test_admin(&t);
         admin.query_drop("DROP TABLE IF EXISTS dirigent_ro_probe").unwrap();
         admin.query_drop("CREATE TABLE dirigent_ro_probe (id INT) ENGINE=InnoDB").unwrap();
         admin.query_drop("INSERT INTO dirigent_ro_probe VALUES (1), (2)").unwrap();
@@ -1012,9 +1182,12 @@ mod tests {
     #[test]
     fn identifiers_are_quoted() {
         assert_eq!(quote("odd`name"), "`odd``name`");
-        assert_eq!(page_sql("shop", "a`b", &[], 400), "SELECT * FROM `shop`.`a``b` LIMIT 201 OFFSET 400");
         assert_eq!(
-            page_sql("shop", "t", &["a".into(), "b`c".into()], 0),
+            page_sql("shop", "a`b", &[], &View::default(), &[], 400),
+            "SELECT * FROM `shop`.`a``b` LIMIT 201 OFFSET 400"
+        );
+        assert_eq!(
+            page_sql("shop", "t", &["a".into(), "b`c".into()], &View::default(), &[], 0),
             "SELECT * FROM `shop`.`t` ORDER BY `a`, `b``c` LIMIT 201 OFFSET 0"
         );
         assert_eq!(literal(r"it's a\b"), r"'it''s a\\b'");

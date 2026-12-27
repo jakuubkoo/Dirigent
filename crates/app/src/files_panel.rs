@@ -558,23 +558,43 @@ pub struct Grid {
     pub x: Pixels,
     pub scroll: UniformListScrollHandle,
     pub drag: scrollbar::Drag,
+    /// The highlighted cell: row (below the header), column.
+    pub selected: Option<(usize, usize)>,
+    /// The column whose header shows a sort arrow, and whether it's descending.
+    pub sort: Option<(usize, bool)>,
 }
 
+/// A press on a cell of a `table_grid`: its row (None: the header) and column.
+pub type Pick<V> = fn(&mut V, Option<usize>, usize, &mut Window, &mut Context<V>);
+
 /// A read-only table: a sticky header, virtualized rows with zebra stripes, horizontal scroll (Shift+wheel too).
-pub fn table_grid<V: 'static>(g: Grid, cx: &mut Context<V>, x_of: fn(&mut V) -> &mut Pixels) -> gpui::AnyElement {
+/// `pick`: cells can be clicked.
+pub fn table_grid<V: 'static>(
+    g: Grid,
+    cx: &mut Context<V>,
+    x_of: fn(&mut V) -> &mut Pixels,
+    pick: Option<Pick<V>>,
+) -> gpui::AnyElement {
     let t = theme::get();
-    let Grid { rows, widths, footer, dim, line_height: lh, cell_width: cw, font_size, x, scroll, drag } = g;
+    let Grid { rows, widths, footer, dim, line_height: lh, cell_width: cw, font_size, x, scroll, drag, selected, sort } =
+        g;
+    let me = cx.entity().downgrade();
     let pad = z(space::MD);
     let col_w: Arc<Vec<(Pixels, bool)>> =
         Arc::new(widths.iter().map(|&(n, num)| (cw * n as f32 + pad * 2., num)).collect());
     let total: Pixels = col_w.iter().fold(Pixels::ZERO, |a, c| a + c.0);
     let row_el = {
         let col_w = col_w.clone();
-        move |cells: &[SharedString], header: bool| {
+        move |cells: &[SharedString], row: Option<usize>| {
+            let header = row.is_none();
             let t = theme::get();
             div().flex().h(lh).ml(-x).pl(pad).children(col_w.iter().enumerate().map(|(i, &(w, num))| {
                 let cell = cells.get(i).cloned().unwrap_or_default();
                 let faint = !header && dim.is_some_and(|d| cell == d);
+                let arrow = sort
+                    .filter(|s| header && s.0 == i)
+                    .map(|s| if s.1 { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP });
+                let me = me.clone();
                 div()
                     .flex_none()
                     .w(w)
@@ -587,11 +607,31 @@ pub fn table_grid<V: 'static>(g: Grid, cx: &mut Context<V>, x_of: fn(&mut V) -> 
                     .border_color(t.border.subtle)
                     .when(header, |d| d.text_color(t.text.primary).font_weight(gpui::FontWeight::SEMIBOLD))
                     .when(faint, |d| d.text_color(t.text.faint))
-                    .child(cell)
+                    .when(row.is_some() && selected == row.map(|r| (r, i)), |d| d.bg(t.bg.selected_focus))
+                    .when_some(pick, |d, pick| {
+                        d.cursor_pointer().hover(|s| s.bg(t.bg.hover)).on_mouse_down(
+                            MouseButton::Left,
+                            move |_, window, cx| {
+                                let _ = me.update(cx, |v, cx| pick(v, row, i, window, cx));
+                            },
+                        )
+                    })
+                    .map(|d| match arrow {
+                        Some(a) => d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .when(num, |d| d.justify_end())
+                                .gap(z(space::XS))
+                                .child(div().min_w_0().text_ellipsis().child(cell))
+                                .child(crate::ui::icon(a, 12., t.accent)),
+                        ),
+                        None => d.child(cell),
+                    })
             }))
         }
     };
-    let header = row_el(&rows[0], true);
+    let header = row_el(&rows[0], None);
     let body_rows = rows.len() - 1 + footer.is_some() as usize;
     let list = uniform_list("table-rows", body_rows, {
         let (rows, row_el) = (rows.clone(), row_el.clone());
@@ -599,7 +639,7 @@ pub fn table_grid<V: 'static>(g: Grid, cx: &mut Context<V>, x_of: fn(&mut V) -> 
             let t = theme::get();
             range
                 .map(|ix| match rows.get(ix + 1) {
-                    Some(r) => row_el(r, false)
+                    Some(r) => row_el(r, Some(ix))
                         .when(ix % 2 == 1, |d| d.bg(t.bg.hover.opacity(0.35)))
                         .text_color(t.diff.context),
                     None => div().h(lh).px(pad).text_color(t.state.needs_you).child(footer.unwrap_or_default()),
@@ -2382,8 +2422,10 @@ impl FileView {
             x: self.table_x,
             scroll: self.scroll.clone(),
             drag: self.drag.clone(),
+            selected: None,
+            sort: None,
         };
-        table_grid(grid, cx, |v| &mut v.table_x)
+        table_grid(grid, cx, |v| &mut v.table_x, None)
     }
 
     /// A picture on a tinted pane, fitted (never above 100 %) or zoomed and scrollable, with a zoom bar under it.

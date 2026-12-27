@@ -9,6 +9,9 @@ All notable changes to Dirigent are recorded here. The format follows
 ### Added
 
 - SQL editor (#99): SQL has syntax colors.
+- Database grid (#99): click a column's header to sort by it (again: descending, then back). A table is sorted by the
+  server, all of it; a query's result sorts the rows shown. Filter (Ctrl+F) finds a table's rows with a text in any
+  column, on Enter. Click a cell to see its whole value under the grid; Ctrl+C copies it.
 
 ### Changed
 
