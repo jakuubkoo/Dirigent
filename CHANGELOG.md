@@ -25,6 +25,10 @@ All notable changes to Dirigent are recorded here. The format follows
   in the project's folder (or the nearest one above or below it), never another project's.
 - Several database connections per project (#99): the connection form lists the project's `.env` connection and every
   other one you connected to; a click fills the form in, the x forgets one. One is open at a time.
+- PostgreSQL and SQLite in the Database panel (#99), with everything MySQL has: `.env` (`postgresql://`, `sqlite:`,
+  Prisma's `file:`, Laravel's `DB_CONNECTION`), tables, sort and filter, the SQL editor, cancel, and writes that wait for
+  Commit or Roll back, `DROP` and `ALTER` included. PostgreSQL also goes through SSH and Docker; its tree lists the
+  schemas of the connected database. A SQLite file is opened read-only until you confirm a write.
 
 ### Changed
 
@@ -34,9 +38,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - SQL editor (#99): a statement that writes (`UPDATE`, `INSERT`, `ALTER` …) is no longer refused. The editor shows it with
   the server and database it changes, warns when an `UPDATE` or `DELETE` has no `WHERE`, and runs it only after you
   confirm. Then you see how many rows changed and pick Commit or Roll back; without an answer it's rolled back after
-  60 seconds, or when the editor closes. `CREATE`, `ALTER`, `DROP` and the like are committed by the server at once.
-  Only statements known to read run without asking, and still read-only: `SET GLOBAL`, `FLUSH`, `RESET MASTER`, `KILL`,
-  `CALL` and anything unknown ask first.
+  60 seconds, or when the editor closes. MySQL and MariaDB commit `CREATE`, `ALTER`, `DROP` and the like at once.
+  Only statements known to read run without asking there, and still read-only: `SET GLOBAL`, `FLUSH`, `RESET MASTER`,
+  `KILL`, `CALL` and anything unknown ask first.
 - SQL editor (#99): Ctrl+Enter and Run run only the statement at the cursor instead of everything typed.
 - SQL editor (#99): a `SELECT` without a `LIMIT` stops on the server after the 1000 rows shown; the rest of a big
   table is no longer downloaded and thrown away.

@@ -1,5 +1,6 @@
-//! The Database panel's data side: where a project's MySQL / MariaDB lives (its `.env`), and a read-only client
-//! for browsing it. The client is blocking: call it off the UI thread. TLS through rustls (`Tls`).
+//! The Database panel's data side: where a project's database lives (its `.env`), what every kind has in common (`Db`,
+//! the SQL dialects), and the MySQL / MariaDB client; PostgreSQL is in `db_pg`, SQLite in `db_sqlite`. Clients are
+//! blocking: call them off the UI thread. TLS through rustls (`Tls`).
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -13,14 +14,151 @@ use serde::{Deserialize, Serialize};
 
 use crate::db_docker::{self, Relay};
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// MariaDB too.
+    #[default]
+    MySql,
+    Postgres,
+    Sqlite,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::MySql => "MySQL",
+            Kind::Postgres => "PostgreSQL",
+            Kind::Sqlite => "SQLite",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Kind::MySql => 3306,
+            Kind::Postgres => 5432,
+            Kind::Sqlite => 0,
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Kind::default()
+    }
+}
+
+/// An open connection. Statements run read-only (`query`), except a confirmed one (`write`), whose transaction then
+/// waits for `finish`.
+pub trait Db: Send {
+    /// It has to be dropped (the server then rolls back what wasn't committed).
+    fn lost(&self) -> bool;
+    /// The database (PostgreSQL: the schema) statements run in when none is chosen.
+    fn database(&mut self) -> String;
+    fn databases(&mut self) -> Result<Vec<String>, String>;
+    fn tables(&mut self, db: &str) -> Result<Vec<Table>, String>;
+    fn page(&mut self, db: &str, table: &str, view: &View, offset: usize, sql: &mut String) -> Result<Page, String>;
+    fn query(&mut self, db: &str, sql: &str) -> Result<Page, String>;
+    fn write(&mut self, db: &str, sql: &str) -> Result<Page, String>;
+    /// Whether `job`'s write waits for `finish`.
+    fn waits(&self, job: &Job) -> bool;
+    /// Commits `job`'s write, or rolls it back.
+    fn finish(&mut self, job: &Job, commit: bool) -> Result<(), String>;
+    /// What the next statement belongs to.
+    fn set_job(&mut self, job: Job);
+    fn container(&self) -> Option<&str>;
+    fn halt(&self) -> Arc<dyn Halt>;
+}
+
+/// Stops a connection's statements from another thread.
+pub trait Halt: Send + Sync {
+    /// Stops `job`: before it starts, or on the server. Returns once it's stopped; an error leaves it running.
+    fn cancel(&self, job: &Job) -> Result<(), String>;
+    /// Stops what runs now, and whatever waits for its turn.
+    fn close(&self);
+}
+
+pub fn open(t: &Target, dir: Option<&Path>) -> Result<Box<dyn Db>, String> {
+    Ok(match t.kind {
+        Kind::MySql => Box::new(connect(t, dir)?),
+        Kind::Postgres => Box::new(crate::db_pg::connect(t, dir)?),
+        Kind::Sqlite => Box::new(crate::db_sqlite::connect(t, dir)?),
+    })
+}
+
+/// The `Halt` of the kinds whose driver can stop a statement itself (`kill`).
+pub struct Gate {
+    /// The job whose statement runs.
+    running: Mutex<Option<Job>>,
+    closed: AtomicBool,
+    kill: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+}
+
+impl Gate {
+    pub fn new(kill: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self { running: Mutex::new(None), closed: AtomicBool::new(false), kill: Box::new(kill) }
+    }
+
+    fn running(&self) -> MutexGuard<'_, Option<Job>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `job`'s statement starts now. False: it was cancelled before.
+    pub fn start(&self, job: &Job) -> bool {
+        let mut running = self.running();
+        let go = !job.load(Ordering::Relaxed) && !self.closed.load(Ordering::Relaxed);
+        if go {
+            *running = Some(job.clone());
+        }
+        go
+    }
+
+    pub fn end(&self) {
+        *self.running() = None;
+    }
+
+    fn stop(&self, job: &Job) -> Result<(), String> {
+        // Again until it's gone: one that arrives before the statement does nothing.
+        for _ in 0..25 {
+            {
+                // Held meanwhile: the next statement waits.
+                let running = self.running();
+                if !running.as_ref().is_some_and(|r| Arc::ptr_eq(r, job)) {
+                    return Ok(());
+                }
+                (self.kill)()?;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err("the server didn't stop it".to_string())
+    }
+}
+
+impl Halt for Gate {
+    fn cancel(&self, job: &Job) -> Result<(), String> {
+        job.store(true, Ordering::Relaxed);
+        self.stop(job).inspect_err(|_| job.store(false, Ordering::Relaxed))
+    }
+
+    fn close(&self) {
+        let job = {
+            let running = self.running();
+            self.closed.store(true, Ordering::Relaxed);
+            running.clone()
+        };
+        if let Some(job) = job {
+            let _ = self.cancel(&job);
+        }
+    }
+}
+
 /// Where to connect. The password stays in memory: never in settings, state, the log or error text.
 #[derive(Clone, Default, PartialEq)]
 pub struct Target {
+    pub kind: Kind,
     pub host: String,
     pub port: u16,
     pub user: String,
     pub pass: String,
-    /// The database the project uses (expanded first); empty: none named.
+    /// The database the project uses (expanded first); empty: none named. SQLite: the file, relative to the project.
     pub db: String,
     pub tls: Tls,
     /// An SSH destination (`user@bastion`, a `~/.ssh/config` host) to tunnel through; `host` / `port` are then as
@@ -47,15 +185,13 @@ pub fn default_tls(host: &str) -> Tls {
 
 impl std::fmt::Debug for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}@{}:{}/{}", self.user, self.host, self.port, self.db)?;
+        write!(f, "{} {}@{}:{}/{}", self.kind.name(), self.user, self.host, self.port, self.db)?;
         if !self.ssh.is_empty() {
             write!(f, " via {}", self.ssh)?;
         }
         Ok(())
     }
 }
-
-pub const DEFAULT_PORT: u16 = 3306;
 
 /// A project's saved connections.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -113,8 +249,19 @@ impl Sql {
     /// Passwords never go to Dirigent's files, also not inside a statement.
     fn savable(text: &str) -> bool {
         let lower = text.to_ascii_lowercase();
+        // `PASSWORD 'x'`, `password=x`, `MASTER_PASSWORD = 'x'`, PostgreSQL's `PASSWORD E'x'` and `$$x$$`.
+        let given = |after: &str| {
+            let v = after.trim_start_matches(|c: char| c.is_whitespace() || "\"`".contains(c));
+            ["=", "'", "$", "e'", "u&'", "/*", "--"].iter().any(|s| v.starts_with(s))
+        };
         text.len() <= Self::LONGEST
             && !["identified ", "set password", "password("].iter().any(|secret| lower.contains(secret))
+            && !lower.split("password").skip(1).any(given)
+            // `postgresql://user:pass@host`
+            && !lower.split("://").skip(1).any(|url| {
+                let url = url.split(|c: char| c.is_whitespace() || "'\"$".contains(c)).next().unwrap_or("");
+                url.rsplit_once('@').is_some_and(|(user, _)| user.contains(':'))
+            })
     }
 
     pub fn set_draft(&mut self, text: &str) {
@@ -139,6 +286,8 @@ impl Sql {
 /// OS keyring (`crate::keyring`) under `key()`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
+    #[serde(default, skip_serializing_if = "Kind::is_default")]
+    pub kind: Kind,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -153,6 +302,7 @@ pub struct Saved {
 impl Saved {
     pub fn of(t: &Target) -> Self {
         Self {
+            kind: t.kind,
             host: t.host.clone(),
             port: t.port,
             user: t.user.clone(),
@@ -164,15 +314,17 @@ impl Saved {
 
     /// The keyring entry's name (with the SSH server: behind two of them, `127.0.0.1:3306` are two databases).
     pub fn key(&self) -> String {
-        match self.ssh.as_str() {
-            "" => format!("{}@{}:{}", self.user, self.host, self.port),
-            ssh => format!("{}@{}:{} via {ssh}", self.user, self.host, self.port),
+        let server = format!("{}@{}:{}", self.user, self.host, self.port);
+        match (self.kind, self.ssh.as_str()) {
+            (Kind::Sqlite, _) => self.db.clone(),
+            (_, "") => server,
+            (_, ssh) => format!("{server} via {ssh}"),
         }
     }
 }
 
-/// The project's database from `.env` (overridden by `.env.local`): `DATABASE_URL` (`mysql://` / `mariadb://`), else
-/// Laravel-style `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`. None: no MySQL there.
+/// The project's database from `.env` (overridden by `.env.local`): `DATABASE_URL`, else Laravel-style `DB_CONNECTION` /
+/// `DB_HOST` / `DB_PORT` / `DB_DATABASE` / `DB_USERNAME` / `DB_PASSWORD`. None: none we can open.
 pub fn from_project(dir: &Path) -> Option<Target> {
     let mut vars = HashMap::new();
     for name in [".env", ".env.local"] {
@@ -180,7 +332,20 @@ pub fn from_project(dir: &Path) -> Option<Target> {
             parse_env(&text, &mut vars);
         }
     }
-    from_vars(&vars)
+    let mut t = from_vars(&vars)?;
+    if t.kind == Kind::Sqlite {
+        // Frameworks mean other folders than the project's: Prisma the schema's, Laravel sometimes `database`.
+        let prisma = vars.get("DATABASE_URL").is_some_and(|u| u.starts_with("file:"));
+        let folders = if prisma { ["prisma/", "", "database/"] } else { ["", "database/", "prisma/"] };
+        let relative = t.db.trim_start_matches('/').trim_start_matches("./");
+        let found = folders.iter().map(|f| format!("{f}{relative}")).find(|p| dir.join(p).is_file());
+        // `sqlite:///dev.db` is written for a file in the project too. The form then shows the file that is meant.
+        if let (Some(found), false) = (found, crate::db_sqlite::absolute(&t.db, Some(dir)).is_some_and(|p| p.is_file()))
+        {
+            t.db = found;
+        }
+    }
+    Some(t)
 }
 
 /// `KEY=value` lines: `#` comments, an `export ` prefix, single quotes (literal), double quotes (`\n` `\"` escapes)
@@ -236,18 +401,31 @@ fn expand(s: &str, vars: &HashMap<String, String>) -> String {
 
 pub fn from_vars(vars: &HashMap<String, String>) -> Option<Target> {
     if let Some(url) = vars.get("DATABASE_URL").filter(|u| !u.is_empty()) {
-        return parse_url(url);
+        // Symfony's documented SQLite URL has it in the file's name.
+        let env = vars.get("APP_ENV").map_or("dev", String::as_str);
+        return parse_url(&url.replace("%kernel.environment%", env));
     }
     let get = |keys: &[&str]| keys.iter().find_map(|k| vars.get(*k)).cloned().unwrap_or_default();
     let kind = get(&["DB_CONNECTION"]);
     let host = get(&["DB_HOST"]);
-    if host.is_empty() || !(kind.is_empty() || kind == "mysql" || kind == "mariadb") {
+    let port = get(&["DB_PORT"]).parse().ok();
+    let kind = match kind.as_str() {
+        // Laravel's default file.
+        "sqlite" => return sqlite(&get(&["DB_DATABASE"])).or_else(|| sqlite("database/database.sqlite")),
+        "mysql" | "mariadb" => Kind::MySql,
+        "pgsql" | "postgres" | "postgresql" => Kind::Postgres,
+        "" if port == Some(5432) => Kind::Postgres,
+        "" => Kind::MySql,
+        _ => return None,
+    };
+    if host.is_empty() {
         return None;
     }
     Some(Target {
+        kind,
         tls: default_tls(&host),
         host,
-        port: get(&["DB_PORT"]).parse().unwrap_or(DEFAULT_PORT),
+        port: port.unwrap_or(kind.default_port()),
         user: get(&["DB_USERNAME", "DB_USER"]),
         pass: get(&["DB_PASSWORD", "DB_PASS"]),
         db: get(&["DB_DATABASE", "DB_NAME"]),
@@ -255,12 +433,31 @@ pub fn from_vars(vars: &HashMap<String, String>) -> Option<Target> {
     })
 }
 
-/// `mysql://user:pass@host:port/db?options` (user and password percent-encoded). Other schemes: None.
+/// A SQLite file; None: no file (in memory).
+fn sqlite(path: &str) -> Option<Target> {
+    (!path.is_empty() && !path.contains(":memory:")).then(|| Target {
+        kind: Kind::Sqlite,
+        db: path.to_string(),
+        ..Default::default()
+    })
+}
+
+/// `mysql://user:pass@host:port/db?options` (user and password percent-encoded), `postgresql://…`, `sqlite:path`,
+/// Prisma's `file:path`. Other schemes: None.
 pub fn parse_url(url: &str) -> Option<Target> {
-    let (scheme, rest) = url.split_once("://")?;
-    if !matches!(scheme, "mysql" | "mariadb") {
-        return None;
-    }
+    let (scheme, rest) = url.split_once(':')?;
+    // SQLAlchemy names its driver too: `postgresql+psycopg2`.
+    let kind = match scheme.split('+').next()? {
+        "mysql" | "mariadb" => Kind::MySql,
+        "postgres" | "postgresql" | "pgsql" => Kind::Postgres,
+        "sqlite" | "sqlite3" | "file" => {
+            let path = rest.split('?').next()?.strip_prefix("//").unwrap_or(rest.split('?').next()?);
+            // Symfony's name for the project's folder.
+            return sqlite(&decode(path.trim_start_matches("/%kernel.project_dir%/")));
+        }
+        _ => return None,
+    };
+    let rest = rest.strip_prefix("//")?;
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let rest = rest.split('#').next().unwrap_or("");
     // The password may hold an unencoded `@` or `/`: the host starts after the last `@`.
@@ -269,7 +466,7 @@ pub fn parse_url(url: &str) -> Option<Target> {
     let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, ""));
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) if !h.is_empty() => (h, p.parse().ok()?),
-        _ => (hostport, DEFAULT_PORT),
+        _ => (hostport, kind.default_port()),
     };
     let host = if host.is_empty() { "127.0.0.1" } else { host };
     // `ssl-mode` (MySQL's names), `sslmode` or `ssl_mode`; absent: the host decides.
@@ -278,12 +475,15 @@ pub fn parse_url(url: &str) -> Option<Target> {
         matches!(k.to_ascii_lowercase().as_str(), "ssl-mode" | "sslmode" | "ssl_mode").then(|| v.to_ascii_lowercase())
     });
     let tls = match mode.as_deref() {
+        // PostgreSQL's own default: encrypted if the server can.
+        Some("prefer" | "allow") if kind == Kind::Postgres => default_tls(host),
         Some("disabled" | "disable" | "false" | "0") => Tls::Off,
         Some("required" | "require" | "preferred" | "prefer" | "true" | "1") => Tls::Unverified,
         Some(_) => Tls::Verified,
         None => default_tls(host),
     };
     Some(Target {
+        kind,
         host: host.into(),
         tls,
         port,
@@ -323,18 +523,21 @@ pub fn is_local(host: &str) -> bool {
         || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// A MySQL identifier in backticks (a backtick inside doubled).
-pub fn quote(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
+/// An identifier: MySQL's in backticks, else in double quotes (one inside doubled).
+pub fn quote(kind: Kind, name: &str) -> String {
+    match kind {
+        Kind::MySql => format!("`{}`", name.replace('`', "``")),
+        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
 }
 
 /// Rows a table page holds.
 pub const PAGE: usize = 200;
 /// Longest cell text kept (characters).
-const MAX_CELL: usize = 64 << 10;
+pub(crate) const MAX_CELL: usize = 64 << 10;
 /// Cells after a result's first `FULL_BYTES` are kept only this long; what goes to Claude too.
-const SHORT_CELL: usize = 500;
-const FULL_BYTES: usize = 16 << 20;
+pub(crate) const SHORT_CELL: usize = 500;
+pub(crate) const FULL_BYTES: usize = 16 << 20;
 /// Schemas of the server itself: not listed.
 const SYSTEM: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
 
@@ -406,7 +609,7 @@ const ROLLBACK: &str = "ROLLBACK AND NO CHAIN NO RELEASE";
 const ENDED: &str = "It ended its transaction itself, so there is nothing left to roll back here: check what changed.";
 
 /// How long a statement may take (seconds).
-const TIMEOUT: u64 = 15;
+pub(crate) const TIMEOUT: u64 = 15;
 
 /// Cancels a connection's running statement: `KILL QUERY` over a second connection, as the first one is busy.
 pub struct Stop {
@@ -495,7 +698,7 @@ pub struct Client {
 /// The system `ssh` forwarding a local port to the database (its keys, agent and `~/.ssh/config`; no password
 /// prompt): Windows' own, or the distro's for a project in WSL (its `~/.ssh`), Linux's under `GUARD`. Ends when
 /// dropped and when Dirigent dies (a job object on Windows, `GUARD`'s stdin elsewhere).
-struct Tunnel {
+pub struct Tunnel {
     child: std::process::Child,
     /// `GUARD`'s stdin: closing it (drop, or Dirigent dying) ends ssh.
     stdin: Option<std::process::ChildStdin>,
@@ -618,10 +821,19 @@ fn ssh_error(dest: &str, e: &str) -> String {
     format!("SSH: {e}{hint}")
 }
 
-/// Connects read-only: the session refuses writes (`SET SESSION TRANSACTION READ ONLY`) outside `Client::write`, and statements stop after
-/// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`). Through an SSH tunnel if `t.ssh`, through Docker
-/// if the host names a container or a Compose service of the project in `dir`.
-pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
+/// The way to a server: direct, through SSH, or into a container.
+pub struct Route {
+    pub host: String,
+    pub port: u16,
+    /// The Docker container `host` named.
+    pub container: Option<String>,
+    pub tunnel: Option<Tunnel>,
+    pub relay: Option<Relay>,
+    /// Why `host` isn't a container.
+    docker_error: String,
+}
+
+pub fn route(t: &Target, dir: Option<&Path>) -> Result<Route, String> {
     let (mut container, mut relay, mut docker_error) = (None, None, String::new());
     if t.ssh.trim().is_empty() && db_docker::is_name(&t.host) {
         match db_docker::find(&t.host, dir) {
@@ -643,11 +855,47 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
             (Some(tunnel), "127.0.0.1".to_string(), port)
         }
     };
+    Ok(Route { host, port, container, tunnel, relay, docker_error })
+}
+
+impl Route {
+    /// Why connecting failed, from the driver's error `e`; `answered`: the server itself said so.
+    pub fn explain(&self, e: String, answered: bool, t: &Target) -> String {
+        match (&self.relay, &self.container) {
+            _ if answered => e,
+            (Some(r), Some(name)) => {
+                let said = r.error();
+                // Alpine's nc says nothing. Anything else is the driver's own reason (TLS, sign-in).
+                let silent = said.is_empty() && ["disconnected", "closed"].iter().any(|w| e.contains(w));
+                if silent || said.to_ascii_lowercase().contains("refused") {
+                    format!(
+                        "Nothing answers on port {} inside the container {name}. Port is the one in there (usually \
+                         {}), not a published one.",
+                        t.port,
+                        t.kind.default_port()
+                    )
+                } else if said.is_empty() {
+                    e
+                } else {
+                    format!("Docker ({name}): {said}")
+                }
+            }
+            _ if !self.docker_error.is_empty() => format!("{e}. {}", self.docker_error),
+            _ => e,
+        }
+    }
+}
+
+/// Connects read-only: the session refuses writes (`SET SESSION TRANSACTION READ ONLY`) outside `Client::write`, and statements stop after
+/// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`). Through an SSH tunnel if `t.ssh`, through Docker
+/// if the host names a container or a Compose service of the project in `dir`.
+pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
+    let route = route(t, dir)?;
     // Through the tunnel the name can't match the certificate's (127.0.0.1): only the chain is checked.
-    let tunnelled = tunnel.is_some();
+    let tunnelled = route.tunnel.is_some();
     let opts: mysql::Opts = mysql::OptsBuilder::new()
-        .ip_or_hostname(Some(host))
-        .tcp_port(port)
+        .ip_or_hostname(Some(route.host.clone()))
+        .tcp_port(route.port)
         .user(Some(t.user.clone()).filter(|u| !u.is_empty()))
         .pass(Some(t.pass.clone()).filter(|p| !p.is_empty()))
         .prefer_socket(false)
@@ -657,7 +905,7 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
         .init(vec!["SET NAMES utf8mb4", "SET SESSION TRANSACTION READ ONLY"])
         .ssl_opts(match t.tls {
             // The default for a name; a container has only a self-signed certificate, and Docker carries the data.
-            Tls::Verified if relay.is_some() => None,
+            Tls::Verified if route.relay.is_some() => None,
             Tls::Off => None,
             Tls::Verified => Some(mysql::SslOpts::default().with_danger_skip_domain_validation(tunnelled)),
             Tls::Unverified => Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true)),
@@ -665,28 +913,7 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
         .into();
     let mut conn = mysql::Conn::new(opts.clone()).map_err(|e| {
         let answered = matches!(e, mysql::Error::MySqlError(_));
-        let e = clean(e, &t.pass);
-        match (&relay, &container) {
-            _ if answered => e,
-            (Some(r), Some(name)) => {
-                let said = r.error();
-                // Alpine's nc says nothing. Anything else is the driver's own reason (TLS, sign-in).
-                let silent = said.is_empty() && e.contains("disconnected");
-                if silent || said.to_ascii_lowercase().contains("refused") {
-                    format!(
-                        "Nothing answers on port {} inside the container {name}. Port is the one in there (usually \
-                         3306), not a published one.",
-                        t.port
-                    )
-                } else if said.is_empty() {
-                    e
-                } else {
-                    format!("Docker ({name}): {said}")
-                }
-            }
-            _ if !docker_error.is_empty() => format!("{e}. {docker_error}"),
-            _ => e,
-        }
+        route.explain(clean(e, &t.pass), answered, t)
     })?;
     // One of the two exists; the other fails harmlessly.
     let _ = conn.query_drop(format!("SET SESSION max_execution_time = {}", TIMEOUT * 1000));
@@ -706,9 +933,9 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
         lost: Cell::new(false),
         open: None,
         stop: Arc::new(stop),
-        container,
-        _tunnel: tunnel,
-        _relay: relay,
+        container: route.container,
+        _tunnel: route.tunnel,
+        _relay: route.relay,
     })
 }
 
@@ -722,16 +949,20 @@ fn clean(e: mysql::Error, pass: &str) -> String {
         mysql::Error::IoError(e) => e.to_string(),
         e => e.to_string(),
     };
-    // rustls' certificate errors arrive wrapped ("CodecError { IO error: `invalid peer certificate: …` }").
-    let s = match s.split_once("invalid peer certificate: ") {
+    let s = certificate(s);
+    if pass.is_empty() { s } else { s.replace(pass, "•••") }
+}
+
+/// rustls' certificate errors arrive wrapped ("CodecError { IO error: `invalid peer certificate: …` }").
+pub(crate) fn certificate(e: String) -> String {
+    match e.split_once("invalid peer certificate: ") {
         Some((_, why)) => format!(
             "The server's certificate isn't trusted ({}). For a self-signed one or a private CA, turn off Verify \
              certificate.",
             why.trim_end_matches([' ', '}', '`', '\''])
         ),
-        None => s,
-    };
-    if pass.is_empty() { s } else { s.replace(pass, "•••") }
+        None => e,
+    }
 }
 
 /// `clean`, and whether the connection is of no more use: after a timeout or a broken stream, the answer to one statement
@@ -817,7 +1048,7 @@ impl Client {
                 )
                 .map_err(|e| failed(e, &self.pass, &self.lost))?,
         };
-        *sql = page_sql(db, table, &key, view, &searched, offset);
+        *sql = page_sql(Kind::MySql, db, table, &key, view, &searched, offset);
         self.run(sql, PAGE)
     }
 
@@ -844,7 +1075,7 @@ impl Client {
         // Gone afterwards if the statement ended the transaction.
         let page = self.send("SAVEPOINT dirigent").and_then(|()| self.timed_write(sql));
         let ended = !self.lost() && self.send("RELEASE SAVEPOINT dirigent").is_err();
-        let itself = commits_itself(sql);
+        let itself = commits_itself(Kind::MySql, sql);
         match page {
             Ok(mut page) if ended || itself => {
                 // A procedure may have begun another one, LOCK TABLES holds its tables. A statement that isn't known
@@ -941,17 +1172,7 @@ impl Client {
         let late = timer.join().unwrap_or(false);
         // One that finished is done, also when it was cancelled at the last moment.
         match page {
-            Ok(p) if p.columns.is_empty() => {
-                // The rest reports 0 (TRUNCATE) or only its last statement's (CALL).
-                let counts = ["insert", "update", "delete", "replace"].contains(&verb(&bare_words(sql)));
-                let (column, value) = if counts { (CHANGED, changed.to_string()) } else { (DONE, "Done".into()) };
-                Ok(Page {
-                    columns: vec![column.into()],
-                    numeric: vec![counts],
-                    rows: vec![vec![Some(value)]],
-                    ..Default::default()
-                })
-            }
+            Ok(p) if p.columns.is_empty() => Ok(outcome(Kind::MySql, sql, changed)),
             Ok(p) => Ok(p),
             Err(_) if self.job.load(Ordering::Relaxed) => Err(CANCELLED.into()),
             Err(_) if late => Err(format!("Stopped after {TIMEOUT} s")),
@@ -966,10 +1187,12 @@ impl Client {
             self.finish(&job, false)?;
         }
         if !db.is_empty() {
-            self.conn.query_drop(format!("USE {}", quote(db))).map_err(|e| failed(e, &self.pass, &self.lost))?;
+            self.conn
+                .query_drop(format!("USE {}", quote(Kind::MySql, db)))
+                .map_err(|e| failed(e, &self.pass, &self.lost))?;
         }
         // The driver lets several statements through at once, and a second one could end the transaction.
-        let sql = statement_at(sql, 0).map_or("", |r| &sql[r]);
+        let sql = statement_at(Kind::MySql, sql, 0).map_or("", |r| &sql[r]);
         if runs_hidden_sql(sql) {
             return Err(
                 "EXECUTE and statements starting with /*! don't run here: they could get around read-only".into()
@@ -1010,7 +1233,7 @@ impl Client {
         if !self.start() {
             return Err(CANCELLED.into());
         }
-        let parsed = self.conn.query_drop(format!("PREPARE dirigent FROM {}", literal(sql)));
+        let parsed = self.conn.query_drop(format!("PREPARE dirigent FROM {}", literal(Kind::MySql, sql)));
         *self.stop.running() = None;
         match parsed {
             _ if self.job.load(Ordering::Relaxed) => Err(CANCELLED.into()),
@@ -1078,11 +1301,67 @@ impl Client {
     }
 }
 
+impl Db for Client {
+    fn lost(&self) -> bool {
+        self.lost()
+    }
+    fn database(&mut self) -> String {
+        self.database()
+    }
+    fn databases(&mut self) -> Result<Vec<String>, String> {
+        self.databases()
+    }
+    fn tables(&mut self, db: &str) -> Result<Vec<Table>, String> {
+        self.tables(db)
+    }
+    fn page(&mut self, db: &str, table: &str, view: &View, offset: usize, sql: &mut String) -> Result<Page, String> {
+        self.page(db, table, view, offset, sql)
+    }
+    fn query(&mut self, db: &str, sql: &str) -> Result<Page, String> {
+        self.query(db, sql)
+    }
+    fn write(&mut self, db: &str, sql: &str) -> Result<Page, String> {
+        self.write(db, sql)
+    }
+    fn waits(&self, job: &Job) -> bool {
+        self.waits(job)
+    }
+    fn finish(&mut self, job: &Job, commit: bool) -> Result<(), String> {
+        self.finish(job, commit)
+    }
+    fn set_job(&mut self, job: Job) {
+        self.job = job;
+    }
+    fn container(&self) -> Option<&str> {
+        self.container.as_deref()
+    }
+    fn halt(&self) -> Arc<dyn Halt> {
+        self.stop.clone()
+    }
+}
+
+impl Halt for Stop {
+    fn cancel(&self, job: &Job) -> Result<(), String> {
+        self.cancel(job)
+    }
+    fn close(&self) {
+        self.close()
+    }
+}
+
+/// The result of a write that returned no rows.
+pub fn outcome(kind: Kind, sql: &str, changed: u64) -> Page {
+    // The rest reports 0 (TRUNCATE) or only its last statement's (CALL).
+    let counts = ["insert", "update", "delete", "replace", "merge"].contains(&verb(&bare_words(kind, sql)));
+    let (column, value) = if counts { (CHANGED, changed.to_string()) } else { (DONE, "Done".into()) };
+    Page { columns: vec![column.into()], numeric: vec![counts], rows: vec![vec![Some(value)]], ..Default::default() }
+}
+
 /// The statement at byte offset `cursor` (without its `;` and the comments before it). Right after a `;`, or in
 /// the rest of its line, that's the statement it ends; past the last statement, the last one. None: only comments
 /// and spaces. Semicolons in strings, quoted names and comments don't count.
 /// ponytail: no DELIMITER and no BEGIN … END bodies (creating a routine is cut at the first `;`: a syntax error).
-pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+pub fn statement_at(kind: Kind, sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
     let b = sql.as_bytes();
     let mut last = None;
     // The first byte of the current statement that isn't a space or a comment.
@@ -1107,7 +1386,7 @@ pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> 
             i += 1;
             continue;
         }
-        let (end, blank) = token(sql, i);
+        let (end, blank) = token(kind, sql, i);
         if !blank {
             start.get_or_insert(i);
         }
@@ -1118,47 +1397,77 @@ pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> 
 
 /// Where the piece of SQL at byte `i` ends (a comment, something quoted, else one byte), and whether it's a comment or a
 /// space.
-fn token(sql: &str, i: usize) -> (usize, bool) {
+fn token(kind: Kind, sql: &str, i: usize) -> (usize, bool) {
     let b = sql.as_bytes();
     let rest = &b[i..];
+    let mysql = kind == Kind::MySql;
     let find = |from: usize, end: &str| sql[from..].find(end).map_or(b.len(), |i| from + i + end.len());
-    // `--` starts a comment only before a space (`1--1` is arithmetic); `/*!` and MariaDB's `/*M!` run, so they're no
-    // comments.
-    let dashes = rest.starts_with(b"--") && rest.get(2).is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control());
-    if dashes || rest[0] == b'#' {
+    // In MySQL `--` starts a comment only before a space (`1--1` is arithmetic); `/*!` and MariaDB's `/*M!` run, so
+    // they're no comments.
+    let dashes = rest.starts_with(b"--")
+        && (!mysql || rest.get(2).is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()));
+    if dashes || (mysql && rest[0] == b'#') {
         return (find(i, "\n"), true);
     }
-    if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") && !rest.starts_with(b"/*M!") {
-        return (find(i + 2, "*/"), true);
+    if rest.starts_with(b"/*") && !(mysql && (rest.starts_with(b"/*!") || rest.starts_with(b"/*M!"))) {
+        let mut end = find(i + 2, "*/");
+        // PostgreSQL's nest.
+        let mut inner = i + 2;
+        while kind == Kind::Postgres && end < b.len() {
+            let Some(next) = sql[inner..end].find("/*") else { break };
+            inner += next + 2;
+            end = find(end, "*/");
+        }
+        return (end, true);
     }
-    let quote = rest[0];
+    let in_word =
+        |i: usize| i.checked_sub(1).is_some_and(|p| b[p].is_ascii_alphanumeric() || b[p] == b'_' || b[p] > 127);
+    // `$$ … $$`, `$body$ … $body$`: function bodies.
+    if kind == Kind::Postgres && rest[0] == b'$' && !in_word(i) {
+        let tag = rest[1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+        if rest.get(1 + tag) == Some(&b'$') && !rest[1].is_ascii_digit() {
+            return (find(i + tag + 2, &sql[i..i + tag + 2]), false);
+        }
+    }
+    let close = match rest[0] {
+        c @ (b'\'' | b'"') => Some(c),
+        b'`' if kind != Kind::Postgres => Some(b'`'),
+        b'[' if kind == Kind::Sqlite => Some(b']'),
+        _ => None,
+    };
     let mut end = i + 1;
-    if matches!(quote, b'\'' | b'"' | b'`') {
+    if let Some(close) = close {
+        let escapes = match kind {
+            Kind::MySql => close != b'`',
+            // `E'…'`
+            Kind::Postgres => close == b'\'' && i > 0 && b[i - 1].eq_ignore_ascii_case(&b'e') && !in_word(i - 1),
+            Kind::Sqlite => false,
+        };
         // A doubled quote reads as two strings in a row: same result.
-        while end < b.len() && b[end] != quote {
-            end += if b[end] == b'\\' && quote != b'`' { 2 } else { 1 };
+        while end < b.len() && b[end] != close {
+            end += if escapes && b[end] == b'\\' { 2 } else { 1 };
         }
         end = (end + 1).min(b.len());
     }
-    (end, quote.is_ascii_whitespace())
+    (end, rest[0].is_ascii_whitespace())
 }
 
 /// The statement's words in lower case, without comments, quoted text and what's in parentheses.
-fn bare_words(sql: &str) -> Vec<String> {
-    unquoted_words(sql, false)
+pub fn bare_words(kind: Kind, sql: &str) -> Vec<String> {
+    unquoted_words(kind, sql, false)
 }
 
-fn unquoted_words(sql: &str, parens: bool) -> Vec<String> {
+fn unquoted_words(kind: Kind, sql: &str, parens: bool) -> Vec<String> {
     let (mut out, mut depth, mut i) = (Vec::new(), 0usize, 0);
     while i < sql.len() {
-        let (end, blank) = token(sql, i);
+        let (end, blank) = token(kind, sql, i);
         let c = sql.as_bytes()[i];
         match c {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        let skip = blank || (depth > 0 && !parens) || matches!(c, b'\'' | b'"' | b'`' | b'(' | b')');
+        let skip = blank || (depth > 0 && !parens) || end > i + 1 || matches!(c, b'\'' | b'"' | b'`' | b'(' | b')');
         out.push(if skip { b' ' } else { c });
         i = end;
     }
@@ -1170,7 +1479,7 @@ fn unquoted_words(sql: &str, parens: bool) -> Vec<String> {
 }
 
 /// What the statement does: its first word, or the one after `WITH …` and `SET STATEMENT … FOR`.
-fn verb(words: &[String]) -> &str {
+pub fn verb(words: &[String]) -> &str {
     let first = words.first().map_or("", String::as_str);
     // Where the statement itself starts; elsewhere REPLACE is a function.
     let from = match first {
@@ -1180,7 +1489,7 @@ fn verb(words: &[String]) -> &str {
         }
         _ => return first,
     };
-    let verbs = ["select", "table", "values", "insert", "update", "delete", "replace", "truncate"];
+    let verbs = ["select", "table", "values", "insert", "update", "delete", "replace", "merge", "truncate"];
     words[from..].iter().map(String::as_str).find(|w| verbs.contains(w)).unwrap_or(first)
 }
 
@@ -1195,8 +1504,8 @@ fn runs_hidden_sql(sql: &str) -> bool {
 const LOGS: &str = "It deletes binary logs: replicas and restoring from a backup need them.";
 
 /// What to know before confirming a statement that writes.
-pub fn write_warning(sql: &str) -> Option<&'static str> {
-    let words = bare_words(sql);
+pub fn write_warning(kind: Kind, sql: &str) -> Option<&'static str> {
+    let words = bare_words(kind, sql);
     let has = |w: &str| words.iter().any(|x| x == w);
     match verb(&words) {
         "update" | "delete" if !has("where") => Some(match has("limit") || has("join") {
@@ -1204,6 +1513,10 @@ pub fn write_warning(sql: &str) -> Option<&'static str> {
             false => "No WHERE: it changes every row.",
         }),
         "truncate" => Some("It deletes every row of the table."),
+        // Our write connection enforces foreign keys, so a dropped table's rows are deleted by their rules.
+        "drop" if kind == Kind::Sqlite => {
+            Some("It deletes what it names, with the data in it, and rows of other tables that cascade from it.")
+        }
         "drop" => Some("It deletes what it names, with the data in it."),
         "purge" => Some(LOGS),
         "reset" if has("master") || has("binary") => Some(LOGS),
@@ -1211,12 +1524,12 @@ pub fn write_warning(sql: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether a typed statement runs without a confirmation: it's known to read, or to change only this session. The
+/// MySQL: whether a typed statement runs without a confirmation: it's known to read, or to change only this session. The
 /// server's read-only transaction refuses writes in it, but not what goes around transactions. `sql`: from
 /// `statement_at`.
 /// ponytail: a function that does more than read (SET GLOBAL in a stored one, a UDF) isn't seen.
 fn only_reads(sql: &str) -> bool {
-    let words = bare_words(sql);
+    let words = bare_words(Kind::MySql, sql);
     let word = |i: usize| words.get(i).map_or("", String::as_str);
     let lower = sql.to_ascii_lowercase();
     let has = |parts: &[&str]| parts.iter().any(|p| lower.contains(p));
@@ -1225,7 +1538,7 @@ fn only_reads(sql: &str) -> bool {
     // With ANSI_QUOTES a backslash escapes no `"`: what looks quoted here may not be.
     if has(&["/*!", "/*m!"])
         || (sql.contains('\\') && has(&["outfile", "dumpfile"]))
-        || unquoted_words(sql, true).iter().any(file)
+        || unquoted_words(Kind::MySql, sql, true).iter().any(file)
     {
         return false;
     }
@@ -1244,8 +1557,12 @@ fn only_reads(sql: &str) -> bool {
 }
 
 /// Final when it ran: the server commits it by itself (DDL), or it isn't part of a transaction (FLUSH, SET GLOBAL).
-fn commits_itself(sql: &str) -> bool {
-    let words = bare_words(sql);
+fn commits_itself(kind: Kind, sql: &str) -> bool {
+    // The others roll back a DROP too.
+    if kind != Kind::MySql {
+        return false;
+    }
+    let words = bare_words(kind, sql);
     match verb(&words) {
         "create" | "drop" => words.get(1).is_none_or(|w| w != "temporary"),
         "insert" | "update" | "delete" | "replace" | "load" | "call" | "do" => false,
@@ -1254,11 +1571,70 @@ fn commits_itself(sql: &str) -> bool {
     }
 }
 
+/// PostgreSQL: effects that no transaction holds, so a read-only one doesn't refuse them and a rollback keeps them.
+/// ponytail: only the well-known functions by name; one that hides in a function or a view runs without a confirmation.
+pub fn outside(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    match verb(&bare_words(Kind::Postgres, sql)) {
+        "checkpoint" | "load" => return true,
+        "do" if lower.contains("copy") => return true,
+        _ => {}
+    }
+    calls(&lower, |f| {
+        ["setval", "nextval", "lo_export"].contains(&f)
+            || f.starts_with("dblink")
+            || f.strip_prefix("pg_").is_some_and(|f| {
+                ["terminate_backend", "cancel_backend", "reload_conf", "rotate_logfile", "promote", "switch_wal"]
+                    .contains(&f)
+                    || ["replication_slot", "logical_slot_get", "stat_reset", "file_"]
+                        .iter()
+                        .any(|part| f.contains(part))
+            })
+    })
+}
+
+/// Whether `lower` calls a function that `is` knows: its name, then `(` (or a comment before it).
+pub fn calls(lower: &str, is: impl Fn(&str) -> bool) -> bool {
+    let mut from = 0;
+    for word in lower.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let end = from + word.len();
+        let next = lower[end..].trim_start_matches('"').trim_start();
+        if is(word) && ["(", "/*", "--"].iter().any(|s| next.starts_with(s)) {
+            return true;
+        }
+        from = end + lower[end..].chars().next().map_or(0, char::len_utf8);
+    }
+    false
+}
+
+/// Statements that no transaction can hold, and here everything runs in one.
+pub fn needs_no_transaction(kind: Kind, sql: &str) -> bool {
+    let words = bare_words(kind, sql);
+    let second = words.get(1).map_or("", String::as_str);
+    match (kind, verb(&words)) {
+        (Kind::MySql, _) => false,
+        (_, "vacuum") => true,
+        (Kind::Sqlite, _) => false,
+        (_, "create" | "drop") => {
+            ["database", "tablespace"].contains(&second) || words.iter().any(|w| w == "concurrently")
+        }
+        (_, "alter") => second == "system",
+        (_, "reindex") => words.iter().any(|w| ["concurrently", "database", "system"].contains(&w.as_str())),
+        _ => false,
+    }
+}
+
+/// The answer to those.
+pub const NO_TRANSACTION: &str =
+    "This statement can't run inside a transaction, so it doesn't run here. Use the database's own client.";
+
 /// What the confirmation says about taking it back.
-pub fn undo_hint(sql: &str) -> &'static str {
-    if commits_itself(sql) {
+pub fn undo_hint(kind: Kind, sql: &str) -> &'static str {
+    if kind == Kind::Postgres && outside(sql) {
+        "Then you commit or roll back, but not everything it does can be rolled back."
+    } else if commits_itself(kind, sql) {
         "It takes effect at once: it can't be rolled back."
-    } else if ["call", "do", "select"].contains(&verb(&bare_words(sql))) {
+    } else if kind == Kind::MySql && ["call", "do", "select"].contains(&verb(&bare_words(kind, sql))) {
         "Then you commit or roll back, but a procedure or a function can do what can't be rolled back."
     } else {
         "You see how many rows changed, then you commit or roll back."
@@ -1271,9 +1647,11 @@ pub const QUERY_ROWS: usize = 1000;
 const PROMPT_ROWS: usize = 50;
 
 /// What "Send to Claude" pastes: the statement and its result (a Markdown table of the first rows) or its error.
-pub fn prompt(db: &str, sql: &str, result: &Result<Page, String>) -> String {
-    let mut out = String::from("A query against the MySQL database");
-    if !db.is_empty() {
+pub fn prompt(kind: Kind, db: &str, sql: &str, result: &Result<Page, String>) -> String {
+    let mut out = format!("A query against the {} database", kind.name());
+    if kind == Kind::Postgres && !db.is_empty() {
+        out.push_str(&format!(", schema `{db}`"));
+    } else if kind == Kind::MySql && !db.is_empty() {
         out.push_str(&format!(" `{db}`"));
     }
     out.push_str(&format!(":\n\n```sql\n{}\n```\n\n", sql.trim()));
@@ -1306,13 +1684,27 @@ pub fn prompt(db: &str, sql: &str, result: &Result<Page, String>) -> String {
 /// One row more than a page: tells whether another page follows. Ordered by `key` (the primary key's columns) if
 /// any, after the view's sort (rows equal there keep one order across pages). `searched`: the columns the view's
 /// filter looks in.
-pub fn page_sql(db: &str, table: &str, key: &[String], view: &View, searched: &[String], offset: usize) -> String {
+pub fn page_sql(
+    kind: Kind,
+    db: &str,
+    table: &str,
+    key: &[String],
+    view: &View,
+    searched: &[String],
+    offset: usize,
+) -> String {
+    let quote = |name: &str| quote(kind, name);
     let filter = match (view.filter.as_str(), searched) {
         ("", _) => String::new(),
         (_, []) => " WHERE FALSE".to_string(),
         // LOCATE, not LIKE: `%` and `_` are ordinary characters to find.
         (f, cols) => {
-            let find = |c: &String| format!("LOCATE({}, CONVERT({} USING utf8mb4)) > 0", literal(f), quote(c));
+            let text = literal(kind, f);
+            let find = |c: &String| match kind {
+                Kind::MySql => format!("LOCATE({text}, CONVERT({} USING utf8mb4)) > 0", quote(c)),
+                Kind::Postgres => format!("strpos(lower({}::text), lower({text})) > 0", quote(c)),
+                Kind::Sqlite => format!("instr(lower(CAST({} AS TEXT)), lower({text})) > 0", quote(c)),
+            };
             format!(" WHERE {}", cols.iter().map(find).collect::<Vec<_>>().join(" OR "))
         }
     };
@@ -1354,7 +1746,7 @@ pub fn one_line(s: &str, max: usize) -> String {
     cut(s, max).replace("\r\n", " ↵ ").replace('\n', " ↵ ")
 }
 
-fn cut(s: &str, max: usize) -> String {
+pub(crate) fn cut(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_string(),
@@ -1367,33 +1759,75 @@ pub fn cut_at(cell: &str) -> Option<usize> {
     (n == MAX_CELL || n == SHORT_CELL).then_some(n)
 }
 
-/// A string literal: quotes doubled, backslashes too (the server's default mode reads `\` as an escape).
-pub fn literal(s: &str) -> String {
-    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+/// A string literal: quotes doubled, in MySQL backslashes too (its default mode reads `\` as an escape).
+pub fn literal(kind: Kind, s: &str) -> String {
+    if kind == Kind::Postgres && s.contains('\\') {
+        // Right whatever standard_conforming_strings says: our SET comes too late for the message it's sent in.
+        return format!(" E'{}'", s.replace('\\', "\\\\").replace('\'', "''"));
+    }
+    let s = if kind == Kind::MySql { s.replace('\\', "\\\\") } else { s.to_string() };
+    format!("'{}'", s.replace('\'', "''"))
 }
 
-/// A table's columns in order: type, nullability, default, key, extra, comment.
-pub fn columns_sql(db: &str, table: &str) -> String {
-    format!(
-        "SELECT COLUMN_NAME AS `Column`, COLUMN_TYPE AS `Type`, IS_NULLABLE AS `Null`, COLUMN_DEFAULT AS `Default`, \
-         COLUMN_KEY AS `Key`, EXTRA AS `Extra`, COLUMN_COMMENT AS `Comment` FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
-        literal(db),
-        literal(table)
-    )
+/// PostgreSQL: a table's oid, from its quoted name in a literal.
+pub fn regclass(db: &str, table: &str) -> String {
+    let name = format!("{}.{}", quote(Kind::Postgres, db), quote(Kind::Postgres, table));
+    format!("{}::regclass", literal(Kind::Postgres, &name))
+}
+
+/// A table's columns in order: type, nullability, default, key and what else the kind knows.
+pub fn columns_sql(kind: Kind, db: &str, table: &str) -> String {
+    let (schema, name) = (literal(kind, db), literal(kind, table));
+    match kind {
+        Kind::MySql => format!(
+            "SELECT COLUMN_NAME AS `Column`, COLUMN_TYPE AS `Type`, IS_NULLABLE AS `Null`, COLUMN_DEFAULT AS `Default`, \
+             COLUMN_KEY AS `Key`, EXTRA AS `Extra`, COLUMN_COMMENT AS `Comment` FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {name} ORDER BY ORDINAL_POSITION"
+        ),
+        Kind::Postgres => format!(
+            "SELECT a.attname AS \"Column\", format_type(a.atttypid, a.atttypmod) AS \"Type\", \
+             CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS \"Null\", \
+             COALESCE(pg_get_expr(d.adbin, d.adrelid), CASE WHEN a.attidentity <> '' THEN 'identity' END) AS \"Default\", \
+             CASE WHEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary \
+             AND a.attnum = ANY (i.indkey)) THEN 'PRI' ELSE '' END AS \"Key\", \
+             col_description(a.attrelid, a.attnum) AS \"Comment\" FROM pg_attribute a \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = {} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+            regclass(db, table)
+        ),
+        Kind::Sqlite => format!(
+            "SELECT name AS \"Column\", type AS \"Type\", CASE \"notnull\" WHEN 0 THEN 'YES' ELSE 'NO' END AS \"Null\", \
+             dflt_value AS \"Default\", CASE pk WHEN 0 THEN '' ELSE 'PRI' END AS \"Key\" \
+             FROM pragma_table_info({name}) ORDER BY cid"
+        ),
+    }
 }
 
 /// A table's indexes, one row each (the primary key first): columns in order, a prefix length as `name(10)`.
-pub fn indexes_sql(db: &str, table: &str) -> String {
-    format!(
-        "SELECT INDEX_NAME AS `Index`, GROUP_CONCAT(COALESCE(CONCAT(COLUMN_NAME, IF(SUB_PART IS NULL, '', \
-         CONCAT('(', SUB_PART, ')'))), '(expression)') ORDER BY SEQ_IN_INDEX SEPARATOR ', ') AS `Columns`, \
-         IF(NON_UNIQUE = 0, 'YES', 'NO') AS `Unique`, INDEX_TYPE AS `Type` FROM information_schema.STATISTICS \
-         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE \
-         ORDER BY INDEX_NAME <> 'PRIMARY', INDEX_NAME",
-        literal(db),
-        literal(table)
-    )
+pub fn indexes_sql(kind: Kind, db: &str, table: &str) -> String {
+    let (schema, name) = (literal(kind, db), literal(kind, table));
+    match kind {
+        Kind::MySql => format!(
+            "SELECT INDEX_NAME AS `Index`, GROUP_CONCAT(COALESCE(CONCAT(COLUMN_NAME, IF(SUB_PART IS NULL, '', \
+             CONCAT('(', SUB_PART, ')'))), '(expression)') ORDER BY SEQ_IN_INDEX SEPARATOR ', ') AS `Columns`, \
+             IF(NON_UNIQUE = 0, 'YES', 'NO') AS `Unique`, INDEX_TYPE AS `Type` FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {name} GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE \
+             ORDER BY INDEX_NAME <> 'PRIMARY', INDEX_NAME"
+        ),
+        Kind::Postgres => format!(
+            "SELECT c.relname AS \"Index\", (SELECT string_agg(pg_get_indexdef(i.indexrelid, k, true), ', ' ORDER BY k) \
+             FROM generate_series(1, i.indnkeyatts) k) AS \"Columns\", \
+             CASE WHEN i.indisunique THEN 'YES' ELSE 'NO' END AS \"Unique\", m.amname AS \"Type\", \
+             pg_get_expr(i.indpred, i.indrelid) AS \"Where\" FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+             JOIN pg_am m ON m.oid = c.relam WHERE i.indrelid = {} ORDER BY NOT i.indisprimary, c.relname",
+            regclass(db, table)
+        ),
+        Kind::Sqlite => format!(
+            "SELECT l.name AS \"Index\", (SELECT group_concat(COALESCE(i.name, '(expression)'), ', ') \
+             FROM pragma_index_info(l.name) i) AS \"Columns\", CASE l.\"unique\" WHEN 0 THEN 'NO' ELSE 'YES' END \
+             AS \"Unique\" FROM pragma_index_list({name}) l ORDER BY l.origin <> 'pk', l.name"
+        ),
+    }
 }
 
 fn is_numeric(t: mysql::consts::ColumnType) -> bool {
@@ -1544,7 +1978,7 @@ mod tests {
         let t = parse_url("mariadb://root:a@b@127.0.0.1/x").unwrap();
         assert_eq!((t.pass.as_str(), t.host.as_str(), t.port), ("a@b", "127.0.0.1", 3306));
         assert_eq!(t.tls, Tls::Off, "local: no TLS unless asked");
-        assert!(parse_url("postgresql://u:p@h/db").is_none());
+        assert!(parse_url("mongodb://u:p@h/db").is_none());
         assert!(parse_url("mysql://u:p@h:port/db").is_none());
         // The password never shows in Debug (logs).
         assert!(!format!("{t:?}").contains("a@b"));
@@ -1570,7 +2004,7 @@ mod tests {
             env("DB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3310\nDB_DATABASE=app\nDB_USERNAME=me\nDB_PASSWORD=");
         let t = from_vars(&v).unwrap();
         assert_eq!((t.port, t.db.as_str(), t.user.as_str(), t.pass.as_str()), (3310, "app", "me", ""));
-        assert!(from_vars(&env("DB_CONNECTION=pgsql\nDB_HOST=h")).is_none());
+        assert!(from_vars(&env("DB_CONNECTION=sqlsrv\nDB_HOST=h")).is_none());
         assert!(from_vars(&env("APP_ENV=dev")).is_none());
     }
 
@@ -1589,10 +2023,10 @@ mod tests {
             more: false,
             note: None,
         };
-        let text = prompt("shop", " SELECT 1 ", &Ok(p));
+        let text = prompt(Kind::MySql, "shop", " SELECT 1 ", &Ok(p));
         assert!(text.starts_with("A query against the MySQL database `shop`:\n\n```sql\nSELECT 1\n```"));
         assert!(text.contains("Result (2 rows):\n\n| id | note |\n| --- | --- |\n| 1 | a\\|b |\n| 2 | NULL |\n"));
-        assert!(prompt("", "x", &Err("boom".into())).ends_with("It failed: boom\n"));
+        assert!(prompt(Kind::MySql, "", "x", &Err("boom".into())).ends_with("It failed: boom\n"));
     }
 
     #[test]
@@ -1601,7 +2035,7 @@ mod tests {
         let at = |s: &str| {
             let cursor = s.find('|').unwrap();
             let sql = s.replacen('|', "", 1);
-            statement_at(&sql, cursor).map(|r| sql[r].to_string())
+            statement_at(Kind::MySql, &sql, cursor).map(|r| sql[r].to_string())
         };
         let is = |s: &str, want: &str| assert_eq!(at(s).as_deref(), Some(want), "{s}");
         is("SELECT 1|", "SELECT 1");
@@ -1631,11 +2065,11 @@ mod tests {
         let v = View { sort: Some(("b`c".into(), true)), filter: r"it's 5%\".into() };
         let key = ["id".to_string(), "b`c".to_string()];
         assert_eq!(
-            page_sql("s", "t", &key, &v, &["id".into(), "name".into()], 0),
+            page_sql(Kind::MySql, "s", "t", &key, &v, &["id".into(), "name".into()], 0),
             "SELECT * FROM `s`.`t` WHERE LOCATE('it''s 5%\\\\', CONVERT(`id` USING utf8mb4)) > 0 OR \
              LOCATE('it''s 5%\\\\', CONVERT(`name` USING utf8mb4)) > 0 ORDER BY `b``c` DESC, `id` LIMIT 201 OFFSET 0"
         );
-        assert!(page_sql("s", "t", &[], &v, &[], 0).contains(" WHERE FALSE ORDER BY `b``c` DESC LIMIT"));
+        assert!(page_sql(Kind::MySql, "s", "t", &[], &v, &[], 0).contains(" WHERE FALSE ORDER BY `b``c` DESC LIMIT"));
     }
 
     #[test]
@@ -1791,11 +2225,23 @@ mod tests {
             s.push(q);
         }
         assert_eq!(s.history, ["SELECT 1", "SELECT 2"]);
-        for q in ["CREATE USER a IDENTIFIED BY 'x'", "set password = 'x'", "SELECT PASSWORD('x')"] {
+        for q in [
+            "CREATE USER a IDENTIFIED BY 'x'",
+            "set password = 'x'",
+            "SELECT PASSWORD('x')",
+            "ALTER ROLE a WITH PASSWORD 'x'",
+            "CREATE USER a PASSWORD\n$$x$$",
+            "CHANGE MASTER TO MASTER_PASSWORD='x'",
+            "CREATE USER a ENCRYPTED PASSWORD E'x'",
+            "CREATE SUBSCRIPTION s CONNECTION 'host=h password=x' PUBLICATION p",
+            "SELECT * FROM dblink('postgresql://u:x@h/db', 'SELECT 1')",
+        ] {
             s.push(q);
             s.set_draft(q);
         }
         assert_eq!((s.history.len(), s.draft.as_str()), (2, ""), "no passwords in the state file");
+        s.set_draft("SELECT 'https://a.b/c', 'x@y.z:1'");
+        assert!(!s.draft.is_empty());
         s.set_draft("SELECT ';' ;");
         assert_eq!(s.draft, "SELECT ';' ;", "a draft stays as typed");
         (0..99).for_each(|i| s.push(&format!("SELECT {i}")));
@@ -1910,7 +2356,7 @@ mod tests {
             "WITH c AS (SELECT 1 WHERE 1) DELETE FROM t",
             "SET STATEMENT max_statement_time = 1 FOR DELETE FROM t",
         ] {
-            assert!(write_warning(sql).is_some(), "{sql}");
+            assert!(write_warning(Kind::MySql, sql).is_some(), "{sql}");
         }
         for sql in [
             "",
@@ -1919,7 +2365,7 @@ mod tests {
             "DELETE FROM `t` WHERE a = '('",
             "INSERT INTO t VALUES (1)",
         ] {
-            assert!(write_warning(sql).is_none(), "{sql}");
+            assert!(write_warning(Kind::MySql, sql).is_none(), "{sql}");
         }
     }
 
@@ -1971,7 +2417,10 @@ mod tests {
         ] {
             assert!(!only_reads(sql), "{sql}");
         }
-        assert!(write_warning("RESET MASTER").is_some() && write_warning("RESET QUERY CACHE").is_none());
+        assert!(
+            write_warning(Kind::MySql, "RESET MASTER").is_some()
+                && write_warning(Kind::MySql, "RESET QUERY CACHE").is_none()
+        );
     }
 
     #[test]
@@ -1986,12 +2435,12 @@ mod tests {
             "SET GLOBAL sql_mode = REPLACE(@@GLOBAL.sql_mode, 'x', '')",
             "WITH c AS (SELECT 1) SELECT REPLACE(a, 'x', '') FROM c INTO OUTFILE '/tmp/x'",
         ] {
-            assert!(commits_itself(sql), "{sql}");
+            assert!(commits_itself(Kind::MySql, sql), "{sql}");
         }
         for sql in ["CREATE TEMPORARY TABLE t (a INT)", "SET @a = 1", "UPDATE t SET a = 1", "CALL p()"] {
-            assert!(!commits_itself(sql), "{sql}");
+            assert!(!commits_itself(Kind::MySql, sql), "{sql}");
         }
-        assert!(undo_hint("CALL p()").contains("procedure"));
+        assert!(undo_hint(Kind::MySql, "CALL p()").contains("procedure"));
     }
 
     /// In a table of its own (`dirigent_write_probe`) it creates and drops.
@@ -2221,18 +2670,78 @@ mod tests {
     }
 
     #[test]
+    fn other_kinds_come_from_the_env() {
+        let url = |u: &str| from_vars(&HashMap::from([("DATABASE_URL".to_string(), u.to_string())]));
+        let t = url("postgresql+psycopg2://app:p%40ss@db.example.com/shop?sslmode=require&schema=public").unwrap();
+        assert_eq!((t.kind, t.port, t.user.as_str(), t.pass.as_str()), (Kind::Postgres, 5432, "app", "p@ss"));
+        assert_eq!((t.db.as_str(), t.tls), ("shop", Tls::Unverified));
+        assert_eq!(url("postgres://u@localhost/x?sslmode=prefer").unwrap().tls, Tls::Off);
+        for (u, file) in [
+            ("sqlite:///%kernel.project_dir%/var/data.db", "var/data.db"),
+            ("sqlite:///%kernel.project_dir%/var/data_%kernel.environment%.db", "var/data_dev.db"),
+            ("sqlite:./dev.db", "./dev.db"),
+            ("sqlite:////abs/x.db?mode=ro", "//abs/x.db"),
+            ("file:./dev.db", "./dev.db"),
+        ] {
+            let t = url(u).unwrap();
+            assert_eq!((t.kind, t.db.as_str()), (Kind::Sqlite, file), "{u}");
+            assert_eq!(Saved::of(&t).key(), file);
+        }
+        assert!(url("sqlite::memory:").is_none() && url("mongodb://h/x").is_none());
+        let laravel = from_vars(&env("DB_CONNECTION=sqlite")).unwrap();
+        assert_eq!((laravel.kind, laravel.db.as_str()), (Kind::Sqlite, "database/database.sqlite"));
+        let t = from_vars(&env("DB_CONNECTION=pgsql\nDB_HOST=db\nDB_DATABASE=shop")).unwrap();
+        assert_eq!((t.kind, t.port), (Kind::Postgres, 5432));
+        // An older state.json has no kind, and MySQL doesn't write one.
+        let old = r#"{"host":"h","port":3306,"user":"u"}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!(saved.kind, Kind::MySql);
+        assert!(!serde_json::to_string(&saved).unwrap().contains("kind"));
+    }
+
+    #[test]
+    fn statements_end_where_the_dialect_says() {
+        let first = |kind, sql: &str| statement_at(kind, sql, 0).map(|r| sql[r].to_string()).unwrap();
+        for (kind, sql) in [
+            (Kind::Postgres, "DO $$ BEGIN a; END $$"),
+            (Kind::Postgres, "DO $b$ a; $$ ; $b$"),
+            (Kind::Postgres, "SELECT E'\\'; ' , $1"),
+            (Kind::Postgres, "SELECT 1 /* a; /* b; */ c; */ + 1"),
+            (Kind::Postgres, "SELECT 'a\\'"),
+            (Kind::Postgres, "SELECT a #> b"),
+            (Kind::Sqlite, "SELECT [a;b], 'a\\'"),
+            (Kind::Sqlite, "SELECT 1 --a;"),
+            (Kind::MySql, "SELECT 'a\\'; b'"),
+        ] {
+            assert_eq!(first(kind, &format!("{sql}\n; x")), sql, "{kind:?}");
+        }
+        assert!(write_warning(Kind::Postgres, "DELETE FROM t --WHERE").is_some());
+        assert!(!commits_itself(Kind::Postgres, "DROP TABLE t"));
+        assert_eq!(literal(Kind::Postgres, "a\\'b"), " E'a\\\\''b'");
+        assert!(outside("DO $$ BEGIN COPY t TO '/x'; END $$"));
+        assert!(outside("SELECT setval('s', 5)") && !outside("SELECT * FROM pg_replication_slots, programs"));
+        assert!(outside("SELECT pg_catalog.\"setval\" ('s', 5)") && outside("SELECT nextval/**/('s')"));
+        assert!(outside("SELECT pg_drop_replication_slot('é')") && outside("CHECKPOINT"));
+        assert!(!outside("INSERT INTO AssetValue (a) VALUES (1)") && !outside("SELECT * FROM \"AssetValue\""));
+        for sql in ["VACUUM t", "create database x", "CREATE UNIQUE INDEX CONCURRENTLY i ON t (a)"] {
+            assert!(needs_no_transaction(Kind::Postgres, sql), "{sql}");
+        }
+        assert!(!needs_no_transaction(Kind::Postgres, "CREATE INDEX i ON t (a)"));
+    }
+
+    #[test]
     fn identifiers_are_quoted() {
-        assert_eq!(quote("odd`name"), "`odd``name`");
+        assert_eq!(quote(Kind::MySql, "odd`name"), "`odd``name`");
         assert_eq!(
-            page_sql("shop", "a`b", &[], &View::default(), &[], 400),
+            page_sql(Kind::MySql, "shop", "a`b", &[], &View::default(), &[], 400),
             "SELECT * FROM `shop`.`a``b` LIMIT 201 OFFSET 400"
         );
         assert_eq!(
-            page_sql("shop", "t", &["a".into(), "b`c".into()], &View::default(), &[], 0),
+            page_sql(Kind::MySql, "shop", "t", &["a".into(), "b`c".into()], &View::default(), &[], 0),
             "SELECT * FROM `shop`.`t` ORDER BY `a`, `b``c` LIMIT 201 OFFSET 0"
         );
-        assert_eq!(literal(r"it's a\b"), r"'it''s a\\b'");
-        assert!(columns_sql("shop", "o'k").contains("TABLE_SCHEMA = 'shop' AND TABLE_NAME = 'o''k'"));
-        assert!(indexes_sql("sh\\op", "t").contains("TABLE_SCHEMA = 'sh\\\\op' AND TABLE_NAME = 't'"));
+        assert_eq!(literal(Kind::MySql, r"it's a\b"), r"'it''s a\\b'");
+        assert!(columns_sql(Kind::MySql, "shop", "o'k").contains("TABLE_SCHEMA = 'shop' AND TABLE_NAME = 'o''k'"));
+        assert!(indexes_sql(Kind::MySql, "sh\\op", "t").contains("TABLE_SCHEMA = 'sh\\\\op' AND TABLE_NAME = 't'"));
     }
 }

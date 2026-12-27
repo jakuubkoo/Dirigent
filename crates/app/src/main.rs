@@ -11,6 +11,8 @@ mod complete;
 mod db;
 mod db_docker;
 mod db_panel;
+mod db_pg;
+mod db_sqlite;
 mod diff_syntax;
 mod editor;
 mod file_tree;

@@ -10,18 +10,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Copies stdin and stdout to port `$1` of the container itself, until either side closes. `wait -n` needs bash 4.3,
+/// Copies stdin and stdout to port `$1` of the container itself, until either side closes. `dd`, not `cat`: Alpine's cat
+/// (sendfile) waits for a full buffer from a pipe, and PostgreSQL's client is the one that speaks first. `wait -n` needs bash 4.3,
 /// `mysql:5.7` has 4.2. The last `wait`: the database is process 1 in there and never collects what others leave behind.
 const PIPE: &str = r#"exec 3<>"/dev/tcp/127.0.0.1/$1" 4<&0 || exit 1
 exec 2>/dev/null
-cat <&3 & a=$!
-cat <&4 >&3 & b=$!
+dd bs=64k <&3 & a=$!
+dd bs=64k <&4 >&3 & b=$!
 if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403)); then wait -n
 else while kill -0 $a && kill -0 $b; do sleep .5; done 2>/dev/null; fi
 kill $a $b 2>/dev/null
 wait"#;
 
-/// `PIPE` with bash (the MySQL and MariaDB images have it), else `nc` (Alpine).
+/// `PIPE` with bash (the official database images have it), else `nc` (Alpine).
 const ENTRY: &str = r#"command -v bash >/dev/null && exec bash -c "$0" bash "$1"; exec nc 127.0.0.1 "$1""#;
 
 const PS: &str =
