@@ -6,6 +6,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
 ### Added
 
 - macOS on Apple Silicon (experimental): `Dirigent.app` from CI (ad-hoc signed). Started from Finder or the Dock
@@ -538,7 +540,8 @@ The first release: a native Linux app (Wayland and X11) for running many Claude 
   - Prebuilt Linux x86_64 tarballs with `install.sh --prebuilt` and SHA256 checksums.
   - CI checks formatting, clippy, tests, licenses and RustSec advisories.
 
-[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.4.0...v0.5.0
