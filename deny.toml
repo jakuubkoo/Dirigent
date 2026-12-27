@@ -53,6 +53,10 @@ ignore = [
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: folded into zbus upstream; we and gpui use zbus 5" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant: folded into zbus upstream; we and gpui use zbus 5" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: folded into zbus upstream; we and gpui use zbus 5" },
+    # A vulnerability, unlike the others: a crafted message on the session bus cuts Dirigent off from D-Bus (notifications,
+    # saved passwords) until a restart. Fixed only in zbus 6.9. Drop it once gpui is off zbus 5, and move our own zbus and
+    # oo7 to 6 then.
+    { id = "RUSTSEC-2026-0724", reason = "zbus: no fixed release of zbus 5, which gpui's accesskit_unix uses" },
     { id = "RUSTSEC-2026-0543", reason = "chrono: gpui and its scheduler use it; follows gpui" },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: mysql's TLS reads PEM files with it; follows mysql" },
 ]
