@@ -280,25 +280,17 @@ impl Client {
 
     /// `db::hides` in this database.
     fn hides(&mut self, text: &str) -> Result<bool, String> {
-        db::hides(text, db::source_outside, |text| {
-            let text = db::literal(Kind::Postgres, text);
-            // Extensions' functions in C are most of all, and their source is no SQL: `outside` knows some by name.
-            let rows = self.rows(&format!(
-                "SELECT p.proname, false, CASE WHEN l.lanpltrusted THEN pg_get_functiondef(p.oid) END FROM pg_proc p \
-                 JOIN pg_language l ON l.oid = p.prolang JOIN pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE l.lanname NOT IN ('c', 'internal') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-                 AND strpos({text}, lower(p.proname)) > 0 \
-                 UNION ALL SELECT c.relname, true, pg_get_viewdef(c.oid) FROM pg_class c \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-                 AND strpos({text}, lower(c.relname)) > 0"
-            ))?;
-            let source = |r: Vec<Option<String>>| {
-                let [name, view, text] = <[_; 3]>::try_from(r).ok()?;
-                Some(db::Source { name: name?, view: view.as_deref() == Some("t"), text })
-            };
-            Ok(rows.into_iter().filter_map(source).collect())
-        })
+        db::hides(text, db::source_outside, self)
+    }
+
+    /// `f`, stopped by a cancel: also our own questions about the catalog can wait for someone's lock.
+    fn gated<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if !self.gate.start(&self.job) {
+            return Err(CANCELLED.into());
+        }
+        let done = f(self);
+        self.gate.end();
+        if self.job.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { done }
     }
 
     /// Before a typed statement: the first one in `sql`, a transaction for it begun, and whether it has an effect
@@ -315,11 +307,11 @@ impl Client {
         if db::needs_no_transaction(Kind::Postgres, sql) {
             return Err(db::NO_TRANSACTION.into());
         }
-        // A server that can't tell (one that only speaks PostgreSQL's protocol): as if it had.
+        // A server that can't tell (one that only speaks PostgreSQL's protocol): as if it had. Not one that was stopped.
         let outside = db::outside(sql)
-            || self.hides(&db::without_strings(Kind::Postgres, sql)).or_else(|e| match self.lost() {
-                true => Err(e),
-                false => Ok(true),
+            || self.gated(|c| c.hides(&db::code(Kind::Postgres, sql, false))).or_else(|e| {
+                let stopped = self.lost() || e == CANCELLED || e.starts_with("Stopped after");
+                if stopped { Err(e) } else { Ok(true) }
             })?;
         let mut setup = format!("BEGIN READ {}; {LOCAL}", if write { "WRITE" } else { "ONLY" });
         if write {
@@ -486,6 +478,54 @@ impl Client {
     }
 }
 
+impl db::Catalog for Client {
+    /// Only names: a definition waits for locks. Extensions' functions in C are most of all, and their source is no SQL:
+    /// `outside` knows some by name.
+    fn named(&mut self, text: &str) -> Result<Vec<db::Named>, String> {
+        let text = db::literal(Kind::Postgres, text);
+        let rows = self.rows(&format!(
+            "SELECT p.oid, p.proname, false FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang \
+             JOIN pg_namespace n ON n.oid = p.pronamespace WHERE l.lanname NOT IN ('c', 'internal') \
+             AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND strpos({text}, lower(p.proname)) > 0 \
+             UNION ALL SELECT c.oid, c.relname, true FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+             AND strpos({text}, lower(c.relname)) > 0"
+        ))?;
+        let named = |r: Vec<Option<String>>| {
+            let [id, name, view] = <[_; 3]>::try_from(r).ok()?;
+            Some(db::Named { id: id?, name: name?, view: view.as_deref() == Some("t") })
+        };
+        Ok(rows.into_iter().filter_map(named).collect())
+    }
+
+    fn sources(&mut self, of: &[db::Named]) -> Result<Vec<(bool, Option<String>)>, String> {
+        let ids = |view: bool| {
+            let ids: Vec<&str> = of.iter().filter(|n| n.view == view).map(|n| n.id.as_str()).collect();
+            if ids.is_empty() { "0".to_string() } else { ids.join(", ") }
+        };
+        if self.job.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        // A body, and what the arguments left out are; one in BEGIN ATOMIC is only in the whole definition.
+        let rows = self.rows(&format!(
+            "SELECT false, l.lanname IN ('sql', 'plpgsql'), CASE WHEN l.lanpltrusted THEN concat_ws(E';\\n', \
+             CASE p.prosrc WHEN '' THEN pg_get_functiondef(p.oid) ELSE p.prosrc END, \
+             pg_get_expr(p.proargdefaults, 0)) END \
+             FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.oid IN ({}) \
+             UNION ALL SELECT true, true, pg_get_viewdef(oid) FROM pg_class WHERE oid IN ({})",
+            ids(false),
+            ids(true)
+        ))?;
+        let source = |r: Vec<Option<String>>| {
+            let [view, sql, text] = <[_; 3]>::try_from(r).ok()?;
+            // Another language has other comments.
+            let text = text.map(|t| if sql.as_deref() == Some("t") { db::without(Kind::Postgres, &t, &[]) } else { t });
+            Some((view.as_deref() == Some("t"), text))
+        };
+        Ok(rows.into_iter().filter_map(source).collect())
+    }
+}
+
 /// How `read` gets at a query's rows without holding all of them.
 #[derive(Clone, Copy, PartialEq)]
 enum Rows {
@@ -636,9 +676,11 @@ impl Db for Client {
         };
         // Opening a view is only a click, and what a function in it does may stay.
         let view_of = format!("SELECT pg_get_viewdef(oid) FROM pg_class WHERE oid = {class} AND relkind = 'v'");
-        if let Some(text) = self.strings(&view_of)?.first()
-            && (db::source_outside(&text.to_lowercase()) || self.hides(text)?)
-        {
+        let risky = self.gated(|c| match c.strings(&view_of)?.first() {
+            Some(text) => Ok(db::source_outside(&text.to_lowercase(), true) || c.hides(text)?),
+            None => Ok(false),
+        })?;
+        if risky {
             return Err(db::RISKY_VIEW.into());
         }
         *sql = db::page_sql(Kind::Postgres, schema, table, &key, view, &searched, offset);
@@ -1068,14 +1110,24 @@ mod tests {
                  CREATE FUNCTION takes_too() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT \"Takes One\"(); END; \
                  CREATE FUNCTION plain_double(i int) RETURNS int LANGUAGE sql AS 'SELECT i * 2'; \
                  CREATE VIEW risky_view AS SELECT takes_too() AS id; CREATE VIEW nested_view AS SELECT * FROM risky_view; \
-                 CREATE VIEW plain_view AS SELECT plain_double(a) AS b FROM ht",
+                 CREATE VIEW plain_view AS SELECT plain_double(a) AS b FROM ht; \
+                 CREATE FUNCTION by_default(i bigint DEFAULT nextval('probe_hidden.hidden_seq')) RETURNS bigint \
+                 LANGUAGE sql AS 'SELECT i -- the id'; \
+                 CREATE FUNCTION to_file() RETURNS int LANGUAGE plpgsql AS \
+                 $$ BEGIN COPY (SELECT 1)\nTO\n'/tmp/dirigent-probe'; RETURN 1; END $$; \
+                 CREATE FUNCTION copyright_line() RETURNS text LANGUAGE plpgsql SET search_path TO 'public' AS \
+                 $$ BEGIN -- on a copy of the row\n IF 'a' IS DISTINCT FROM 'b' THEN RETURN 'c'; END IF; END $$; \
+                 CREATE VIEW copies AS SELECT a AS copy, copyright_line() AS c FROM ht WHERE a IS DISTINCT FROM '5'",
             )
             .unwrap();
-        let mut taken =
-            || -> bool { admin.query_one("SELECT is_called FROM probe_hidden.hidden_seq", &[]).unwrap().get(0) };
+        let taken = |admin: &mut postgres::Client| -> bool {
+            admin.query_one("SELECT is_called FROM probe_hidden.hidden_seq", &[]).unwrap().get(0)
+        };
         for sql in [
             "SELECT \"Takes One\"()",
             "SELECT probe_hidden.takes_too()",
+            "SELECT by_default()",
+            "SELECT to_file()",
             "SELECT * FROM risky_view",
             "SELECT * FROM nested_view -- all",
             "WITH x AS (SELECT * FROM nested_view) SELECT * FROM x",
@@ -1087,16 +1139,34 @@ mod tests {
             assert_eq!(c.page(s, view, &View::default(), 0, &mut sql), Err(db::RISKY_VIEW.to_string()));
             assert_eq!(c.query("", &db::columns_sql(Kind::Postgres, s, view)).unwrap().rows.len(), 1);
         }
-        assert!(!taken());
+        assert!(!taken(&mut admin));
         // What only reads isn't asked about.
         assert_eq!(c.query(s, "SELECT plain_double(a), 'takes_too()' FROM ht").unwrap().rows.len(), 1);
         assert_eq!(c.query(s, "SELECT * FROM plain_view").unwrap().rows, [[Some("2".to_string())]]);
         assert_eq!(c.page(s, "plain_view", &View::default(), 0, &mut sql).unwrap().rows.len(), 1);
+        assert_eq!(c.query(s, "SELECT * FROM copies -- takes_too()").unwrap().rows.len(), 1);
+        assert_eq!(c.page(s, "copies", &View::default(), 0, &mut sql).unwrap().rows.len(), 1);
+        // A view someone has locked holds up only who reads it, and a cancel ends that.
+        admin.batch_execute("BEGIN; LOCK TABLE probe_hidden.ht IN ACCESS EXCLUSIVE MODE").unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(c.query(s, "SELECT 1 AS plain_view_total").unwrap().rows.len(), 1);
+        let (halt, job) = (c.halt(), c.job.clone());
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            halt.cancel(&job)
+        });
+        assert_eq!(c.query(s, "SELECT * FROM plain_view"), Err(CANCELLED.to_string()));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        cancel.join().unwrap().unwrap();
+        admin.batch_execute("ROLLBACK").unwrap();
+        c.job = Job::default();
         // Confirmed, it runs, and Roll back says that something stays.
         let job = c.job.clone();
         assert_eq!(c.write(s, "SELECT * FROM nested_view").unwrap().rows.len(), 1);
         assert!(c.finish(&job, false).unwrap_err().contains("not everything"));
-        assert!(taken());
+        assert!(taken(&mut admin));
+        c.write(s, "DO $$ BEGIN PERFORM probe_hidden.takes_too(); END $$").unwrap();
+        assert!(c.finish(&job, false).unwrap_err().contains("not everything"));
         c.write(s, "UPDATE ht SET a = plain_double(a)").unwrap();
         c.finish(&job, false).unwrap();
         admin.batch_execute("DROP SCHEMA probe_hidden CASCADE").unwrap();
