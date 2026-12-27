@@ -3,7 +3,7 @@
 //! a click. Queries run on the background executor, one at a time per connection.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -55,24 +55,34 @@ struct Schema {
 }
 
 #[cfg(windows)]
-const KEYRING_HINT: &str = "Your last connection here (.env describes another one). Its password is in the Windows \
+const KEYRING_HINT: &str = "A connection you used in this project. Its password is in the Windows \
                             Credential Manager, never in Dirigent's files.";
 #[cfg(not(windows))]
-const KEYRING_HINT: &str = "Your last connection here (.env describes another one). Its password is in your keyring, never in Dirigent's files.";
+const KEYRING_HINT: &str =
+    "A connection you used in this project. Its password is in your keyring, never in Dirigent's files.";
+
+/// Where the form's connection comes from.
+#[derive(Clone, PartialEq)]
+enum Source {
+    New,
+    Env,
+    /// Its password comes from the keyring.
+    Saved(db::Saved),
+}
 
 pub struct DbPanel {
     project: Option<PathBuf>,
     /// The last project that was known: a new session has none for a moment.
     form_of: Option<PathBuf>,
-    /// The project's `.env` named this target (the form shows where it came from).
-    from_env: bool,
+    source: Source,
     /// What `.env` says (None: no `.env` connection): a connection that differs gets saved.
     env: Option<Target>,
-    /// The project's saved connection; `from_saved`: the form shows it (its password comes from the keyring).
-    saved: Option<db::Saved>,
-    from_saved: bool,
+    /// The project's saved connections.
+    saved: db::Connections,
     /// Typed into since the last prefill: a project switch keeps the form.
     edited: bool,
+    /// Picked in the list (or just disconnected): the form stays until the project changes.
+    picked: bool,
     fields: [LineEdit; 6],
     tls: db::Tls,
     /// Picked by hand: a host edit no longer picks it.
@@ -92,11 +102,11 @@ impl DbPanel {
         Self {
             project: None,
             form_of: None,
-            from_env: false,
+            source: Source::New,
             env: None,
-            saved: None,
-            from_saved: false,
+            saved: Default::default(),
             edited: false,
+            picked: false,
             fields: Default::default(),
             tls: db::Tls::Off,
             tls_set: false,
@@ -111,62 +121,91 @@ impl DbPanel {
         }
     }
 
-    /// The active session's project and its saved connection: while disconnected (and the form untouched), that or
-    /// its `.env` prefills the form.
-    pub fn set_project(&mut self, root: Option<PathBuf>, saved: Option<db::Saved>, cx: &mut Context<Self>) {
+    /// The active session's project and its saved connections: while disconnected (and the form untouched), the last
+    /// one or its `.env` prefills the form.
+    pub fn set_project(&mut self, root: Option<PathBuf>, saved: db::Connections, cx: &mut Context<Self>) {
         if root != self.project {
             (self.project, self.saved) = (root, saved);
+            (self.env, self.picked) = (None, false);
             // Typed for the other project, where `db` is another database.
             if self.project.is_some() && self.project != self.form_of {
                 self.form_of = self.project.clone();
                 if crate::db_docker::is_name(self.fields[0].text.trim()) {
                     self.edited = false;
                 }
+                if self.edited && matches!(self.conn, Conn::Off) {
+                    self.source = Source::New; // no longer that project's
+                }
             }
-            self.prefill(cx);
+            if !self.edited && matches!(self.conn, Conn::Off) {
+                self.fill(Source::New, cx); // until `prefill` has read this project's
+            }
+            self.prefill(None, cx);
         }
     }
 
-    /// Reads the project's `.env` off the UI thread and fills the form from it (defaults without one).
-    fn prefill(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.conn, Conn::Off) || self.edited {
-            return;
-        }
+    /// Reads the project's `.env` off the UI thread; then, unless the form is in use, shows `source` in it (None: the
+    /// connection used last, else `.env`'s).
+    fn prefill(&mut self, source: Option<Source>, cx: &mut Context<Self>) {
         let root = self.project.clone();
         self._prefill = Some(cx.spawn(async move |this, cx| {
             let r = root.clone();
             let t = cx.background_executor().spawn(async move { r.as_deref().and_then(db::from_project) }).await;
             let _ = this.update(cx, |p, cx| {
-                if !matches!(p.conn, Conn::Off) || p.edited || p.project != root {
+                if p.project != root {
                     return;
                 }
-                p.env = t.clone();
-                p.from_saved = p.saved.is_some();
-                p.from_env = t.is_some() && !p.from_saved;
-                let t = match &p.saved {
-                    Some(s) => Target {
-                        host: s.host.clone(),
-                        port: s.port,
-                        user: s.user.clone(),
-                        pass: String::new(),
-                        db: s.db.clone(),
-                        tls: s.tls,
-                        ssh: s.ssh.clone(),
-                    },
-                    None => t.unwrap_or_else(|| Target {
-                        host: "127.0.0.1".into(),
-                        port: db::DEFAULT_PORT,
-                        ..Default::default()
-                    }),
-                };
-                let port = t.port.to_string();
-                for (f, v) in p.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db, &t.ssh]) {
-                    *f = LineEdit::new(v.as_str());
-                }
-                (p.tls, p.tls_set, p.error) = (t.tls, p.from_saved, None);
+                p.env = t;
                 cx.notify();
+                if !matches!(p.conn, Conn::Off) || p.edited || p.picked {
+                    return;
+                }
+                let source = source.unwrap_or_else(|| match (&p.saved.last, &p.env) {
+                    (Some(s), _) => Source::Saved(s.clone()),
+                    (None, Some(_)) => Source::Env,
+                    // `.env` was used last and is gone.
+                    (None, None) => p.saved.others.first().cloned().map_or(Source::New, Source::Saved),
+                });
+                p.fill(source, cx);
             });
         }));
+    }
+
+    /// A click in the list.
+    fn choose(&mut self, source: Source, cx: &mut Context<Self>) {
+        if source == Source::Env {
+            // Read again: it may have been corrected since.
+            (self.edited, self.picked) = (false, false);
+            self.prefill(Some(source), cx);
+        } else {
+            self.fill(source, cx);
+            self.picked = true;
+        }
+    }
+
+    /// Shows `source` in the form.
+    fn fill(&mut self, source: Source, cx: &mut Context<Self>) {
+        let new = || Target { host: "127.0.0.1".into(), port: db::DEFAULT_PORT, ..Default::default() };
+        let t = match &source {
+            Source::Saved(s) => Target {
+                host: s.host.clone(),
+                port: s.port,
+                user: s.user.clone(),
+                pass: String::new(),
+                db: s.db.clone(),
+                tls: s.tls,
+                ssh: s.ssh.clone(),
+            },
+            Source::Env => self.env.clone().unwrap_or_else(new),
+            Source::New => new(),
+        };
+        let port = t.port.to_string();
+        for (f, v) in self.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db, &t.ssh]) {
+            *f = LineEdit::new(v.as_str());
+        }
+        (self.tls, self.tls_set, self.error) = (t.tls, matches!(source, Source::Saved(_)), None);
+        (self.source, self.edited) = (source, false);
+        cx.notify();
     }
 
     fn target(&self) -> Result<Target, String> {
@@ -201,10 +240,12 @@ impl DbPanel {
         cx.notify();
         let wanted = t.db.clone();
         // The saved connection's password, unless one was typed over it.
-        let key = (self.from_saved && t.pass.is_empty()).then(|| db::Saved::of(&t).key());
+        let key = (matches!(self.source, Source::Saved(_)) && t.pass.is_empty()).then(|| db::Saved::of(&t).key());
         // A WSL project tunnels with the distro's ssh (its keys and config).
         let dir = self.project.clone();
         let root = dir.clone();
+        // Another project may be active once it's connected.
+        let (env, read) = (self.env.clone(), key.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -220,10 +261,7 @@ impl DbPanel {
                 .await;
             let _ = this.update(cx, |p, cx| match result {
                 Ok((c, dbs, t)) => {
-                    // Another project is active by now: this connection isn't its.
-                    if p.project == root {
-                        p.remember(&t, c.container.as_deref(), cx);
-                    }
+                    p.remember(root.as_deref(), env.as_ref(), read.as_deref(), &t, c.container.as_deref(), cx);
                     let (stop, container) = (c.stop.clone(), c.container.clone());
                     p.conn = Conn::On(Arc::new(Link { client: Mutex::new(Some(c)), stop, project: root, container }));
                     p.schemas = dbs.into_iter().map(|name| Schema { name, open: false, tables: None }).collect();
@@ -237,8 +275,13 @@ impl DbPanel {
                     if p.project == root {
                         return p.fail(e, cx);
                     }
-                    // The form shows another project's connection by now.
-                    p.prefill(cx);
+                    // The form is another project's by now.
+                    if !p.edited {
+                        p.fill(Source::New, cx);
+                    } else if p.project.is_some() {
+                        p.source = Source::New;
+                    }
+                    p.prefill(None, cx);
                     cx.notify();
                     let _ = p.workspace.update(cx, |w, cx| w.flash(format!("Database: {e}"), cx));
                 }
@@ -246,63 +289,68 @@ impl DbPanel {
         }));
     }
 
-    /// After a connect: a connection `.env` doesn't describe is saved for the project (the password typed into the
-    /// form goes to the keyring); one it does describe forgets the saved one.
+    /// After a connect: a connection the project's `env` doesn't describe is saved for the project in `root`, a
+    /// password that wasn't `read` from the keyring under its key goes there.
     /// `container`: saved as the host, since each project may call its own one `db`.
-    fn remember(&mut self, t: &Target, container: Option<&str>, cx: &mut Context<Self>) {
-        let new = (self.env.as_ref() != Some(t)).then(|| {
+    fn remember(
+        &mut self,
+        root: Option<&Path>,
+        env: Option<&Target>,
+        read: Option<&str>,
+        t: &Target,
+        container: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = root else { return };
+        let new = (env != Some(t)).then(|| {
             let saved = db::Saved::of(t);
             db::Saved { host: container.map_or(saved.host, String::from), ..saved }
         });
-        let typed = !self.fields[3].text.is_empty();
-        if new == self.saved && !typed {
-            return;
+        let used = new.clone();
+        if let Ok(dbs) = self.workspace.update(cx, |w, cx| w.change_dbs(root, |d| d.used(used), cx))
+            && self.project.as_deref() == Some(root)
+        {
+            self.saved = dbs;
         }
-        let (old, write) = db::keyring_changes(self.saved.as_ref(), new.as_ref(), typed, &t.pass);
-        let write = write.map(|key| (key, t.pass.clone()));
-        self.store(new, old, write, cx);
+        if let Some(new) = new.as_ref().filter(|n| db::unsaved_password(read, &n.key(), &t.pass)) {
+            let (key, pass) = (new.key(), t.pass.clone());
+            self.keyring("The password wasn't saved", async move { crate::keyring::write(&key, &pass).await }, cx);
+        }
+        self.source = new.map_or(Source::Env, Source::Saved);
     }
 
-    /// Back to the project's `.env` (or the defaults): drops the saved connection and its password.
-    fn forget(&mut self, cx: &mut Context<Self>) {
-        let old = self.saved.as_ref().map(db::Saved::key);
-        self.store(None, old, None, cx);
-        (self.edited, self.from_saved) = (false, false);
-        self.prefill(cx);
+    /// Drops a saved connection, and its password unless another one signs in with it.
+    fn forget(&mut self, gone: &db::Saved, cx: &mut Context<Self>) {
+        let Some(root) = self.project.clone() else { return };
+        let key = gone.key();
+        let Ok((dbs, used)) = self.workspace.update(cx, |w, cx| {
+            let dbs = w.change_dbs(&root, |d| d.forget(gone), cx);
+            (dbs, w.projects.db_key_used(&key))
+        }) else {
+            return;
+        };
+        self.saved = dbs;
+        if !used {
+            self.keyring("The password wasn't deleted", async move { crate::keyring::delete(&key).await }, cx);
+        }
+        if self.source == Source::Saved(gone.clone()) {
+            (self.edited, self.picked) = (false, false);
+            self.prefill(None, cx);
+        }
+        cx.notify();
     }
 
-    /// Saves `saved` into the project (state.json); `delete` / `write`: keyring entries to drop / set.
-    fn store(
-        &mut self,
-        saved: Option<db::Saved>,
-        delete: Option<String>,
-        write: Option<(String, String)>,
+    /// Runs `job` off the UI thread; its error shows in the status bar after `what`.
+    fn keyring(
+        &self,
+        what: &'static str,
+        job: impl Future<Output = Result<(), String>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.saved = saved.clone();
-        if let Some(root) = self.project.clone() {
-            let _ = self.workspace.update(cx, |w, cx| w.save_db(&root, saved, cx));
-        }
-        if delete.is_none() && write.is_none() {
-            return;
-        }
         let ws = self.workspace.clone();
         cx.spawn(async move |_, cx| {
-            let r = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(k) = delete {
-                        crate::keyring::delete(&k).await?;
-                    }
-                    match write {
-                        Some((k, pass)) if pass.is_empty() => crate::keyring::delete(&k).await,
-                        Some((k, pass)) => crate::keyring::write(&k, &pass).await,
-                        None => Ok(()),
-                    }
-                })
-                .await;
-            if let Err(e) = r {
-                let _ = ws.update(cx, |w, cx| w.flash(format!("The password wasn't saved: {e}"), cx));
+            if let Err(e) = cx.background_executor().spawn(job).await {
+                let _ = ws.update(cx, |w, cx| w.flash(format!("{what}: {e}"), cx));
             }
         })
         .detach();
@@ -315,6 +363,9 @@ impl DbPanel {
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         if let Conn::On(link) = &self.conn {
+            // A form typed here stays (a typed password may not have reached the keyring), but only for this project.
+            self.picked = self.edited && link.project == self.project;
+            self.edited = false;
             let link = link.clone();
             // Off the UI thread: a running statement holds the lock until it's cancelled.
             cx.background_executor()
@@ -327,8 +378,11 @@ impl DbPanel {
                 .detach();
         }
         (self.conn, self.schemas, self.error, self._task) = (Conn::Off, Vec::new(), None, None);
-        // Another project may be active by now: its `.env`, unless the form was edited.
-        self.prefill(cx);
+        // Another project may be active by now.
+        if !self.picked {
+            self.fill(Source::New, cx);
+        }
+        self.prefill(None, cx);
         cx.notify();
     }
 
@@ -451,16 +505,15 @@ impl DbPanel {
         let connecting = matches!(self.conn, Conn::Connecting);
         // Through SSH the data is encrypted on the way too.
         let local = db::is_local(self.fields[0].text.trim()) || !self.fields[5].text.trim().is_empty();
-        let source = if self.from_saved {
-            Some(("Saved", KEYRING_HINT))
-        } else if self.from_env {
-            Some((
+        let from_saved = matches!(self.source, Source::Saved(_));
+        let source = match self.source {
+            Source::Saved(_) => Some(("Saved", KEYRING_HINT)),
+            Source::Env => Some((
                 ".env",
                 "Filled in from the project's .env. A Compose service name (like db) connects through Docker, its \
                  port needn't be published.",
-            ))
-        } else {
-            None
+            )),
+            Source::New => None,
         };
         let field = |i: usize, cx: &mut Context<Self>| {
             let edit = &self.fields[i];
@@ -486,7 +539,7 @@ impl DbPanel {
                 .child(ui::text_input(
                     shown,
                     focused && self.field == i,
-                    if i == 3 && self.from_saved { "Saved" } else { "" },
+                    if i == 3 && from_saved { "Saved" } else { "" },
                 ))
         };
         // A tinted card: the remote-host warning, a connection error.
@@ -527,26 +580,17 @@ impl DbPanel {
                     .text_color(t.text.muted)
                     .child(label)
                     .tooltip(tip(hint))
-            }))
-            .when(self.from_saved, |d| {
-                d.child(
-                    div()
-                        .id("db-forget")
-                        .text_size(z(text_size::XS))
-                        .text_color(t.text.muted)
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(t.text.primary))
-                        .child("Forget")
-                        .tooltip(tip("Drop the saved connection and its password; back to the project's .env"))
-                        .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.forget(cx))),
-                )
-            });
+            }));
         div()
+            .id("db-form")
+            .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(z(space::MD))
             .p(z(space::MD))
             .child(title)
+            .children(self.connections(!connecting, cx))
             .child(
                 div()
                     .flex()
@@ -590,6 +634,68 @@ impl DbPanel {
                             .tooltip(tip("The server refuses writes on this connection.")),
                     ),
             )
+    }
+
+    /// The project's connections (`.env`'s, the saved ones, a new one): a click fills the form. None: only a new one.
+    fn connections(&self, enabled: bool, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let t = theme::get();
+        let saved = self.saved.iter().map(|s| (Source::Saved(s.clone()), s.key(), s.db.clone()));
+        let env = self.env.as_ref().map(|e| (Source::Env, db::Saved::of(e).key(), ".env".to_string()));
+        let mut rows: Vec<_> = env.into_iter().chain(saved).collect();
+        if rows.is_empty() {
+            return None;
+        }
+        rows.push((Source::New, "New connection".into(), String::new()));
+        let rows = rows.into_iter().enumerate().map(|(i, (source, name, note))| {
+            let on = source == self.source;
+            let gone = match &source {
+                Source::Saved(s) => Some(s.clone()),
+                _ => None,
+            };
+            let glyph = if source == Source::New { icon::PLUS } else { icon::DATABASE };
+            div()
+                .id(("db-conn", i))
+                .h(z(height::list_row()))
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .px(z(space::SM))
+                .rounded(z(radius::MD))
+                .when(on, |d| d.bg(t.bg.selected))
+                .when(enabled && !on, |d| d.hover(|s| s.bg(t.bg.hover)))
+                .when(enabled, |d| d.cursor_pointer())
+                .when(!enabled, |d| d.cursor_not_allowed())
+                .child(ui::icon(glyph, 13., t.text.muted))
+                .child(div().flex_1().min_w_0().truncate().text_color(t.text.primary).child(name.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(z(110.))
+                        .truncate()
+                        .text_size(z(text_size::XS))
+                        .text_color(t.text.dim)
+                        .child(note.clone()),
+                )
+                .when(source != Source::New, |d| d.tooltip(tip(format!("{name}  {note}"))))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |p, _: &ClickEvent, _, cx| p.choose(source.clone(), cx)))
+                })
+                .children(gone.filter(|_| enabled).map(|gone| {
+                    div()
+                        .id(("db-forget", i))
+                        .p(z(space::XS))
+                        .rounded(z(radius::SM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.border.strong))
+                        .tooltip(tip("Forget this connection, and its password unless another one signs in with it"))
+                        .child(ui::icon(icon::CLOSE, 12., t.text.dim))
+                        .on_click(cx.listener(move |p, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            p.forget(&gone, cx);
+                        }))
+                }))
+        });
+        Some(div().flex().flex_col().children(rows))
     }
 
     /// Encrypt (TLS) and, with it, Verify certificate: two checkboxes.

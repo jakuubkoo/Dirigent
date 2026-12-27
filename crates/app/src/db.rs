@@ -56,17 +56,43 @@ impl std::fmt::Debug for Target {
 
 pub const DEFAULT_PORT: u16 = 3306;
 
-/// Saving `new` in place of `old`: the keyring entries to delete and to write `pass` under. `typed`: `pass` was typed
-/// into the form, otherwise it came from the keyring (`old`'s entry) or there is none.
-pub fn keyring_changes(
-    old: Option<&Saved>,
-    new: Option<&Saved>,
-    typed: bool,
-    pass: &str,
-) -> (Option<String>, Option<String>) {
-    let (old, new) = (old.map(Saved::key), new.map(Saved::key));
-    let write = new.clone().filter(|_| typed || (old != new && !pass.is_empty()));
-    (old.filter(|o| new.as_ref() != Some(o)), write)
+/// A project's saved connections.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Connections {
+    /// The one used last; None: that was `.env`'s, or none was used yet.
+    #[serde(default, rename = "db", skip_serializing_if = "Option::is_none")]
+    pub last: Option<Saved>,
+    /// The others, the most recently used first.
+    #[serde(default, rename = "dbs", skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<Saved>,
+}
+
+impl Connections {
+    pub fn iter(&self) -> impl Iterator<Item = &Saved> {
+        self.last.iter().chain(&self.others)
+    }
+
+    /// A connect worked: `now` (None: `.env`'s) becomes the last one, the one before it stays saved.
+    pub fn used(&mut self, now: Option<Saved>) {
+        if let Some(old) = self.last.take() {
+            self.others.insert(0, old);
+        }
+        if let Some(now) = &now {
+            // The same server, user and database with other TLS settings is no second connection.
+            self.others.retain(|s| s.key() != now.key() || s.db != now.db);
+        }
+        self.last = now;
+    }
+
+    pub fn forget(&mut self, gone: &Saved) {
+        self.last.take_if(|s| s == gone);
+        self.others.retain(|s| s != gone);
+    }
+}
+
+/// Whether a connect's password still has to go to the keyring under `key`; `read`: the entry it came from.
+pub fn unsaved_password(read: Option<&str>, key: &str, pass: &str) -> bool {
+    !pass.is_empty() && read != Some(key)
 }
 
 /// A project's SQL editor: what was typed last, and what ran (state.json).
@@ -108,7 +134,7 @@ impl Sql {
     }
 }
 
-/// A project's last connection that `.env` didn't describe (state.json). No password field: that one goes to the
+/// A connection that `.env` didn't describe (state.json). No password field: that one goes to the
 /// OS keyring (`crate::keyring`) under `key()`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
@@ -1041,7 +1067,10 @@ mod tests {
             pass: "hunter2".into(),
             ..Default::default()
         };
-        let p = crate::projects::Project { db: Some(Saved::of(&t)), ..Default::default() };
+        let p = crate::projects::Project {
+            dbs: Connections { last: Some(Saved::of(&t)), ..Default::default() },
+            ..Default::default()
+        };
         let json = serde_json::to_string(&p).unwrap();
         assert!(json.contains("db.example.com") && !json.contains("hunter2"), "{json}");
         assert_eq!(Saved::of(&t).key(), "app@db.example.com:3307");
@@ -1321,16 +1350,47 @@ mod tests {
     }
 
     #[test]
-    fn a_new_key_takes_its_password_along() {
-        let at = |host: &str| Saved { host: host.into(), user: "u".into(), port: 1, ..Default::default() };
-        let (db, box_) = (at("db"), at("shop-db-1"));
-        let key = |s: &Saved| s.key();
-        // Saved as `db`, now found in a container: the password came from the keyring.
-        assert_eq!(keyring_changes(Some(&db), Some(&box_), false, "p"), (Some(key(&db)), Some(key(&box_))));
-        assert_eq!(keyring_changes(Some(&db), Some(&db), false, "p"), (None, None), "nothing new");
-        assert_eq!(keyring_changes(Some(&db), Some(&db), true, "p"), (None, Some(key(&db))), "typed");
-        assert_eq!(keyring_changes(None, Some(&db), false, ""), (None, None), "no password");
-        assert_eq!(keyring_changes(Some(&db), None, false, "p"), (Some(key(&db)), None), "back to .env");
+    fn connections_keep_every_one_used() {
+        let at = |host: &str, db: &str, tls| Saved { host: host.into(), db: db.into(), tls, ..Default::default() };
+        let (a, b) = (at("a", "x", Tls::Off), at("b", "x", Tls::Off));
+        let hosts = |c: &Connections| c.iter().map(|s| format!("{}/{}", s.host, s.db)).collect::<Vec<_>>().join(" ");
+        // What an older version saved.
+        let old = format!(r#"{{"root": "/p", "db": {}}}"#, serde_json::to_string(&a).unwrap());
+        let mut c = serde_json::from_str::<crate::projects::Project>(&old).unwrap().dbs;
+        assert_eq!(c.last, Some(a.clone()));
+        c.used(Some(b.clone()));
+        c.used(Some(b.clone()));
+        assert_eq!((hosts(&c).as_str(), &c.last), ("b/x a/x", &Some(b.clone())));
+        c.used(None);
+        assert_eq!((hosts(&c).as_str(), &c.last), ("b/x a/x", &None), ".env's drops none");
+        c.used(Some(at("a", "x", Tls::Verified)));
+        assert_eq!(hosts(&c), "a/x b/x", "other TLS settings: the same connection");
+        c.used(Some(at("a", "y", Tls::Off)));
+        assert_eq!(hosts(&c), "a/y a/x b/x", "another database: another one");
+        c.forget(&b);
+        c.forget(&at("a", "y", Tls::Off));
+        assert_eq!((hosts(&c).as_str(), &c.last), ("a/x", &None));
+        let p = crate::projects::Project { dbs: c, ..Default::default() };
+        let back: crate::projects::Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+    }
+
+    #[test]
+    fn passwords_go_to_the_keyring_once() {
+        let key = |host: &str| Saved { host: host.into(), user: "u".into(), port: 1, ..Default::default() }.key();
+        assert!(unsaved_password(None, &key("a"), "typed"));
+        assert!(!unsaved_password(Some(&key("a")), &key("a"), "p"), "it's there");
+        assert!(unsaved_password(Some(&key("db")), &key("shop-db-1"), "p"), "saved as `db`, now under its container");
+        assert!(!unsaved_password(None, &key("a"), ""));
+        let at = |host: &str| crate::projects::Project {
+            dbs: Connections {
+                others: vec![Saved { host: host.into(), user: "u".into(), port: 1, ..Default::default() }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let projects = crate::projects::Projects(vec![at("a"), at("b")]);
+        assert!(projects.db_key_used(&key("b")) && !projects.db_key_used(&key("c")));
     }
 
     #[test]
