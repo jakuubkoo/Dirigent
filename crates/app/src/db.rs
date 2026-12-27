@@ -491,17 +491,39 @@ impl Client {
         self.run(sql, PAGE)
     }
 
-    /// A typed statement, in `db` (empty: none chosen). Writes fail: the session is read-only. Keeps the first
-    /// `QUERY_ROWS` rows of the first result; the server stops a SELECT without its own LIMIT there.
+    /// A typed statement (the first one in `sql`), in `db` (empty: none chosen). Keeps the first `QUERY_ROWS` rows
+    /// of the first result; the server stops a SELECT without its own LIMIT there.
+    ///
+    /// Writes fail: it runs in its own read-only transaction, rolled back after it. The session's own setting isn't
+    /// enough, a typed `SET SESSION TRANSACTION READ WRITE` turns it off: it can't change the transaction it runs in,
+    /// and is undone before the next statement. What's left: a CALL of a procedure that itself commits and starts a
+    /// `READ WRITE` transaction (only a user without write rights stops that).
     pub fn query(&mut self, db: &str, sql: &str) -> Result<Page, String> {
         if !db.is_empty() {
             self.conn.query_drop(format!("USE {}", quote(db))).map_err(|e| clean(e, &self.pass))?;
         }
-        // One more than shown, for `more`. Only around typed statements: the table list must not be cut.
-        self.conn
-            .query_drop(format!("SET SESSION sql_select_limit = {}", QUERY_ROWS + 1))
-            .map_err(|e| clean(e, &self.pass))?;
+        // The driver lets several statements through at once, and a second one could end the transaction.
+        let sql = statement_at(sql, 0).map_or("", |r| &sql[r]);
+        if runs_hidden_sql(sql) {
+            return Err(
+                "EXECUTE and statements starting with /*! don't run here: they could get around read-only".into()
+            );
+        }
+        let limit = format!("SET SESSION sql_select_limit = {}", QUERY_ROWS + 1);
+        for setup in [
+            // What an earlier statement may have changed. The charset and the backslash mode: the server has to see
+            // the same single statement as `statement_at`.
+            "SET NAMES utf8mb4",
+            "SET SESSION autocommit = 1, sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')",
+            "SET SESSION TRANSACTION READ ONLY",
+            // One more than shown, for `more`. Only around typed statements: the table list must not be cut.
+            &limit,
+            "START TRANSACTION READ ONLY",
+        ] {
+            self.conn.query_drop(setup).map_err(|e| clean(e, &self.pass))?;
+        }
         let page = self.run(sql, QUERY_ROWS);
+        let _ = self.conn.query_drop("ROLLBACK");
         let _ = self.conn.query_drop("SET SESSION sql_select_limit = DEFAULT");
         page
     }
@@ -560,11 +582,12 @@ pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> 
             i += 1;
             continue;
         }
-        // `--` starts a comment only before a space (`1--1` is arithmetic); `/*!` runs, so it's no comment.
+        // `--` starts a comment only before a space (`1--1` is arithmetic); `/*!` and MariaDB's `/*M!` run, so
+        // they're no comments.
         let dashes = rest.starts_with(b"--") && rest.get(2).is_none_or(|c| c.is_ascii_whitespace());
         if dashes || rest[0] == b'#' {
             i = find(i, "\n");
-        } else if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") {
+        } else if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") && !rest.starts_with(b"/*M!") {
             i = find(i + 2, "*/");
         } else if rest[0].is_ascii_whitespace() {
             i += 1;
@@ -582,6 +605,14 @@ pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> 
         }
     }
     last
+}
+
+/// MariaDB's `EXECUTE IMMEDIATE '…'` (or a prepared one) can hold a whole block that ends the read-only transaction and
+/// starts a writable one. It starts the statement, follows `SET STATEMENT … FOR`, or hides in a leading `/*! … */`,
+/// which runs. `sql`: from `statement_at`, so no plain comment before it.
+fn runs_hidden_sql(sql: &str) -> bool {
+    let word = sql.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+    sql.starts_with("/*") || word == "execute" || (word == "set" && sql.to_ascii_lowercase().contains("execute"))
 }
 
 /// Rows a typed query shows.
@@ -889,8 +920,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hidden_sql_is_refused() {
+        for sql in ["EXECUTE s", "execute/**/immediate 'x'", "SET STATEMENT a = 1 FOR EXECUTE s", "/*!EXECUTE s*/"] {
+            assert!(runs_hidden_sql(sql), "{sql}");
+        }
+        for sql in ["", "SELECT 1 AS execute", "(SELECT 1)", "SET @a = 1", "SELECT /*! SQL_NO_CACHE */ 1", "CALL p()"] {
+            assert!(!runs_hidden_sql(sql), "{sql}");
+        }
+    }
+
+    /// Against a throwaway server (its user has to be able to write): creates and drops the table
+    /// `dirigent_ro_probe`. Run like `live_a_query_stops_at_the_row_limit`.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_DB"]
+    fn live_typed_statements_cant_write() {
+        let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
+        let opts = mysql::OptsBuilder::new()
+            .ip_or_hostname(Some(t.host.clone()))
+            .tcp_port(t.port)
+            .user(Some(t.user.clone()))
+            .pass(Some(t.pass.clone()))
+            .db_name(Some(t.db.clone()));
+        let mut admin = mysql::Conn::new(opts).unwrap();
+        admin.query_drop("DROP TABLE IF EXISTS dirigent_ro_probe").unwrap();
+        admin.query_drop("CREATE TABLE dirigent_ro_probe (id INT) ENGINE=InnoDB").unwrap();
+        admin.query_drop("INSERT INTO dirigent_ro_probe VALUES (1), (2)").unwrap();
+
+        const DELETE: &str = "DELETE FROM dirigent_ro_probe";
+        let hidden = format!(r"SELECT '\'; COMMIT; START TRANSACTION READ WRITE; {DELETE}; COMMIT; -- '");
+        let block = format!("'BEGIN NOT ATOMIC COMMIT; START TRANSACTION READ WRITE; {DELETE}; COMMIT; END'");
+        let scripts: &[&[&str]] = &[
+            &[DELETE],
+            &["SET SESSION TRANSACTION READ WRITE", DELETE],
+            &["SET TRANSACTION READ WRITE", DELETE],
+            &["START TRANSACTION READ WRITE", DELETE, "COMMIT"],
+            &["SET autocommit = 0", "SET SESSION TRANSACTION READ WRITE", DELETE, "COMMIT"],
+            &["COMMIT; START TRANSACTION READ WRITE; DELETE FROM dirigent_ro_probe; COMMIT"],
+            &["SELECT 1 /*M! ; COMMIT; START TRANSACTION READ WRITE; DELETE FROM dirigent_ro_probe; COMMIT */"],
+            &["SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'", &hidden],
+            &[&format!("EXECUTE IMMEDIATE {block}")],
+            &[&format!("/* x */ execute/**/immediate {block}")],
+            &[&format!("SET STATEMENT max_statement_time = 5 FOR EXECUTE IMMEDIATE {block}")],
+            &[&format!("/*!EXECUTE IMMEDIATE {block} */")],
+            &[&format!("/*M!100000 EXECUTE*/ IMMEDIATE {block}")],
+            &[&format!("PREPARE s FROM {block}"), "EXECUTE s"],
+            &["DROP TABLE dirigent_ro_probe"],
+            &["TRUNCATE dirigent_ro_probe"],
+        ];
+        for script in scripts {
+            let mut c = connect(&t, None).unwrap();
+            let results: Vec<_> = script.iter().map(|sql| c.query(&t.db, sql).map(|p| p.rows.len())).collect();
+            let left: Option<u32> = admin.query_first("SELECT COUNT(*) FROM dirigent_ro_probe").unwrap();
+            assert_eq!(left, Some(2), "{script:?} wrote: {results:?}");
+            if let Some(i) = script.iter().position(|s| *s == DELETE) {
+                assert!(results[i].is_err(), "{script:?}: {results:?}");
+            }
+            // The connection still reads.
+            assert_eq!(c.query(&t.db, "SELECT id FROM dirigent_ro_probe").unwrap().rows.len(), 2, "{script:?}");
+        }
+        admin.query_drop("DROP TABLE dirigent_ro_probe").unwrap();
+    }
+
     /// Against a real server: `DIRIGENT_TEST_DB=mysql://root:test@127.0.0.1:3306/shop cargo test -p dirigent
-    /// live_ -- --ignored`. Reads only.
+    /// live_ -- --ignored`. This one only reads.
     #[test]
     #[ignore = "needs a server in DIRIGENT_TEST_DB"]
     fn live_a_query_stops_at_the_row_limit() {

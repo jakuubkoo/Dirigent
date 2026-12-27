@@ -18,6 +18,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Fixed
 
+- SQL editor (#99): a typed `SET SESSION TRANSACTION READ WRITE` or `START TRANSACTION READ WRITE` no longer lets the
+  next statement write. Each statement runs in its own read-only transaction, rolled back after it.
 - Comments in SQL have their color (`.sql` files in the editor, previews and diffs too).
 
 ## [0.8.0] - 2026-12-27
