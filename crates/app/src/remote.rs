@@ -1098,6 +1098,19 @@ fn host_client(
         }
     };
     let mut searching = Arc::new(AtomicBool::new(false));
+    // One thread for all: a small image must not overtake a big one sent before it.
+    let (images, to_save) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+    {
+        let (send, ui) = (send.clone(), ui.clone());
+        let _ = std::thread::Builder::new().name("attach-files".into()).spawn(move || {
+            for (tab, bytes) in to_save {
+                match save_image(&crate::agent::runtime_dir(), tab, &bytes) {
+                    Ok(path) => drop(ui.send_blocking(HostReq::PasteFile(tab, path))),
+                    Err(e) => drop(send(&Msg::Note(format!("Image not pasted: {e}")))),
+                }
+            }
+        });
+    }
     let mut dbs = db_remote::Host::new(send.clone());
     loop {
         // A new session is attached right away.
@@ -1309,13 +1322,7 @@ fn host_client(
                 }
             }
             Ok(Msg::Image(tab, bytes)) => {
-                let (send, ui) = (send.clone(), ui.clone());
-                let _ = std::thread::Builder::new().name("attach-files".into()).spawn(move || {
-                    match save_image(&crate::agent::runtime_dir(), tab, &bytes) {
-                        Ok(path) => drop(ui.send_blocking(HostReq::PasteFile(tab, path))),
-                        Err(e) => drop(send(&Msg::Note(format!("Image not pasted: {e}")))),
-                    }
-                });
+                let _ = images.send((tab, bytes));
             }
             Ok(Msg::Banner(tab, resume)) => {
                 if ui.send_blocking(HostReq::Banner(tab, resume)).is_err() {
@@ -1513,16 +1520,18 @@ impl Client {
         self.host.get().is_some_and(|c| c.reads.contains(&COMMIT_FILES))
     }
 
-    /// Sends a clipboard image for `tab`'s program, converted off the UI thread; the receiver says why it can't.
-    pub fn paste_image(&self, tab: u64, bytes: Vec<u8>) -> async_channel::Receiver<String> {
-        let (tx, rx) = async_channel::bounded(1);
+    /// Sends images for `tab`'s program, in their order, converted off the UI thread; the receiver says why one can't.
+    pub fn paste_images(&self, tab: u64, images: Vec<Vec<u8>>) -> async_channel::Receiver<String> {
+        let (tx, rx) = async_channel::unbounded();
         let to = self.w.clone();
         std::thread::spawn(move || {
-            let sent = sendable_image(bytes)
-                .and_then(|b| encode(&Msg::Image(tab, b)).map_err(|e| e.to_string()))
-                .and_then(|b| to.try_send(b).map_err(|_| "the connection is busy or gone".to_string()));
-            if let Err(e) = sent {
-                let _ = tx.send_blocking(format!("Image not pasted: {e}"));
+            for bytes in images {
+                let sent = sendable_image(bytes)
+                    .and_then(|b| encode(&Msg::Image(tab, b)).map_err(|e| e.to_string()))
+                    .and_then(|b| to.try_send(b).map_err(|_| "the connection is busy or gone".to_string()));
+                if let Err(e) = sent {
+                    let _ = tx.send_blocking(format!("Image not pasted: {e}"));
+                }
             }
         });
         rx
@@ -2124,6 +2133,7 @@ mod tests {
         let viewer = s.viewer();
         let (resized_tx, resized) = std::sync::mpsc::channel();
         let (renamed_tx, renamed) = std::sync::mpsc::channel();
+        let (pasted_tx, pasted) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(req) = reqs.recv_blocking() {
                 match req {
@@ -2132,7 +2142,7 @@ mod tests {
                     HostReq::Changes(_, tx) => drop(tx.send(None)),
                     HostReq::Close(_) | HostReq::Banner(..) => {}
                     HostReq::Rename(id, name) => drop(renamed_tx.send((id, name))),
-                    HostReq::PasteFile(..) => {}
+                    HostReq::PasteFile(_, path) => drop(pasted_tx.send(path)),
                     HostReq::Root(_, tx) => drop(tx.send(None)),
                     HostReq::New(_, tx) => drop(tx.send(None)),
                     HostReq::Defaults(_, tx) => drop(tx.send(Default::default())),
@@ -2164,6 +2174,21 @@ mod tests {
         // Not an image, whatever the client calls it.
         write(&mut w, &Msg::Image(1, b"#!/bin/sh".to_vec())).unwrap();
         assert!(matches!(read(&mut r).unwrap(), Msg::Note(_)));
+        // Pasted in the order they came, a big one before the small ones after it.
+        std::fs::create_dir_all(crate::agent::runtime_dir()).unwrap();
+        let sizes = [6 << 20, 100, 1 << 20, 200, 300];
+        for size in sizes {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.resize(size, 0);
+            write(&mut w, &Msg::Image(1, png)).unwrap();
+        }
+        let saved = sizes.map(|_| {
+            let path = pasted.recv_timeout(Duration::from_secs(5)).unwrap();
+            let len = std::fs::metadata(&path).unwrap().len() as usize;
+            std::fs::remove_file(path).unwrap();
+            len
+        });
+        assert_eq!(saved, sizes);
         write(&mut w, &Msg::Attach(9)).unwrap();
         assert_eq!(read(&mut r).unwrap(), Msg::Ended(9), "no such session");
         write(&mut w, &Msg::Attach(1)).unwrap();

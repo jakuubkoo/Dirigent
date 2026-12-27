@@ -362,6 +362,10 @@ pub struct BrowserView {
     frame: Option<Arc<RenderImage>>,
     /// Pictures shown before: the window's image cache lets them go at the next render.
     stale: Vec<Arc<RenderImage>>,
+    /// Pictures Chrome waits to hear about. Told when one is drawn: a window nobody sees gets no more of them.
+    owed: Vec<i64>,
+    /// Chrome's own blank page is still the first in the history.
+    fresh: bool,
     /// Where the page is drawn.
     area: Rc<Cell<Bounds<Pixels>>>,
     /// The size the page was last told.
@@ -402,6 +406,8 @@ impl BrowserView {
             details: false,
             frame: None,
             stale: Vec::new(),
+            owed: Vec::new(),
+            fresh: false,
             area: Rc::default(),
             size: (0, 0),
             shown: false,
@@ -497,7 +503,7 @@ impl BrowserView {
                 Ok((chrome, events)) => {
                     let ready = this.update(cx, |v, cx| {
                         v.state = State::Ready(chrome);
-                        v.size = (0, 0);
+                        (v.size, v.fresh) = ((0, 0), true);
                         v.send("Runtime.enable", json!({}));
                         v.send(
                             "Runtime.addBinding",
@@ -544,8 +550,11 @@ impl BrowserView {
                 Err(_) => None, // it ended: `Gone` says so
             };
             // A newer address took over, or it became a download.
-            let Some(why) = why.filter(|w| w != "net::ERR_ABORTED") else { return };
+            let Some(why) = why else { return };
             let _ = this.update(cx, |v, cx| {
+                if why == "net::ERR_ABORTED" {
+                    return v.locate(cx);
+                }
                 v.loading = false;
                 v.note = Some(match why.as_str() {
                     "net::ERR_CONNECTION_REFUSED" => format!("Nothing answers at {url}. Is the dev server running?"),
@@ -560,10 +569,10 @@ impl BrowserView {
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Frame(image, no) => {
-                if let Some(c) = self.chrome() {
-                    c.seen(no);
+                self.owed.push(no);
+                if let Some(image) = image {
+                    self.stale.extend(self.frame.replace(image));
                 }
-                self.stale.extend(self.frame.replace(image));
                 if self.shown {
                     cx.notify();
                 }
@@ -573,29 +582,35 @@ impl BrowserView {
                 self.state = State::Failed("The browser ended.".into());
                 (self.loading, self.picking, self.dialog, self.moving) = (false, false, None, false);
                 self.select = None;
+                self.owed.clear();
                 self.stale.extend(self.frame.take());
             }
             Event::Page(method, p) => match method.as_str() {
                 "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
-                    self.arrived(p["frame"]["url"].as_str().unwrap_or(""));
+                    let url = p["frame"]["url"].as_str().unwrap_or("");
+                    if self.fresh && url != "about:blank" {
+                        self.fresh = false;
+                        self.send("Page.resetNavigationHistory", json!({}));
+                    }
+                    self.note = None;
+                    self.arrived(url);
                     (self.dialog, self.select) = (None, None);
+                    // Another site's process gives the same numbers to elements of its own.
+                    let draft = self.draft.iter_mut().map(|d| &mut d.note);
+                    self.notes.iter_mut().chain(draft).for_each(|n| n.node = Value::Null);
                 }
                 "Page.navigatedWithinDocument" => {
                     // A frame's own address isn't the page's: the page's shares its origin and tells it itself.
-                    let answer =
-                        self.chrome().map(|c| c.call("Runtime.evaluate", json!({ "expression": "location.href" })));
-                    cx.spawn(async move |this, cx| {
-                        let Ok(Ok(v)) = answer?.recv().await else { return None };
-                        let url = v["result"]["value"].as_str()?.to_string();
-                        this.update(cx, |v, cx| {
-                            v.arrived(&url);
-                            cx.notify();
-                        })
-                        .ok()
-                    })
-                    .detach();
+                    self.locate(cx);
                 }
                 "Page.loadEventFired" => self.loading = false,
+                // Also when it never loads: the user stayed on the page, or it was a download.
+                "Page.frameStoppedLoading" if self.chrome().is_some_and(|c| p["frameId"] == c.page.as_str()) => {
+                    self.loading = false;
+                }
+                "Page.downloadWillBegin" => {
+                    self.note = Some("Downloads don't work here: open the page in your browser.".into());
+                }
                 "Page.javascriptDialogOpening" => {
                     let text = |k: &str| p[k].as_str().unwrap_or("").to_string();
                     let dialog =
@@ -609,8 +624,17 @@ impl BrowserView {
                         self.navigate(url, cx);
                     }
                 }
-                "Target.targetCreated" if p["targetInfo"]["openerId"].is_string() => {
-                    self.send("Target.closeTarget", json!({ "targetId": p["targetInfo"]["targetId"] }));
+                "Target.targetCreated" => {
+                    let info = &p["targetInfo"];
+                    if info["type"] != "page" || self.chrome().is_none_or(|c| info["targetId"] == c.page.as_str()) {
+                        return;
+                    }
+                    self.send("Target.closeTarget", json!({ "targetId": info["targetId"] }));
+                    // A link clicked with Ctrl, Shift or the middle button: no `windowOpen` tells of it.
+                    let url = info["url"].as_str().filter(|u| u.starts_with("http"));
+                    if let Some(url) = url.filter(|_| !info["openerId"].is_string()) {
+                        self.navigate(url.to_string(), cx);
+                    }
                 }
                 "Runtime.bindingCalled" if p["name"] == "dirigentSelect" => {
                     let told = p["payload"].as_str().and_then(|t| serde_json::from_str::<Select>(t).ok());
@@ -632,6 +656,21 @@ impl BrowserView {
         cx.notify();
     }
 
+    /// Asks the page where it is.
+    fn locate(&mut self, cx: &mut Context<Self>) {
+        let answer = self.chrome().map(|c| c.call("Runtime.evaluate", json!({ "expression": "location.href" })));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(v)) = answer?.recv().await else { return None };
+            let url = v["result"]["value"].as_str()?.to_string();
+            this.update(cx, |v, cx| {
+                v.arrived(&url);
+                cx.notify();
+            })
+            .ok()
+        })
+        .detach();
+    }
+
     /// The page is at `url` now.
     fn arrived(&mut self, url: &str) {
         // Chrome's own page for an address that didn't open.
@@ -639,7 +678,6 @@ impl BrowserView {
             return;
         }
         self.at = url.to_string();
-        self.note = None;
         if !self.typing {
             self.url = LineEdit::new(url);
         }
@@ -818,6 +856,8 @@ impl BrowserView {
             let _ = this.update(cx, |v, cx| {
                 match picked {
                     Ok((picked, shot)) => {
+                        v.add_note(cx); // another one opened meanwhile
+                        v.set_picking(false, cx);
                         v.mark(Some(&node));
                         v.next_note += 1;
                         let note = Note { id: v.next_note, text: String::new(), picked, url, shot, node };
@@ -1566,6 +1606,11 @@ impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for old in self.stale.drain(..) {
             let _ = window.drop_image(old);
+        }
+        for no in std::mem::take(&mut self.owed) {
+            if let Some(c) = self.chrome() {
+                c.seen(no);
+            }
         }
         let t = theme::get();
         let scale = self.chrome().map_or(1., |c| c.scale);

@@ -936,18 +936,19 @@ impl Workspace {
         self.close_modal(window, cx);
     }
 
-    /// An image pasted into the host session on screen.
-    pub(crate) fn remote_paste_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    /// Images pasted into the host session on screen, one after the other.
+    pub(crate) fn remote_paste_images(&mut self, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
         let Some(r) = &self.remote else { return };
         let (Some((tab, _)), Some(c)) = (&r.view, &r.client) else { return };
         if !c.takes_images() {
             let text = format!("The Dirigent on {} is too old for this: update it there", r.name);
             return self.flash(text, cx);
         }
-        let failed = c.paste_image(*tab, bytes);
-        self.flash(format!("Sending the image to {}…", r.name), cx);
+        let one = images.len() == 1;
+        let failed = c.paste_images(*tab, images);
+        self.flash(format!("Sending {} to {}…", if one { "the image" } else { "the screenshots" }, r.name), cx);
         cx.spawn(async move |this, cx| {
-            if let Ok(why) = failed.recv().await {
+            while let Ok(why) = failed.recv().await {
                 let _ = this.update(cx, |w, cx| w.flash(why, cx));
             }
         })

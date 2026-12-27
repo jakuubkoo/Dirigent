@@ -1,12 +1,14 @@
 function () {
   const el = this.nodeType === 1 ? this : this.parentElement;
   const cut = (s, n) => (s.length > n ? s.slice(0, n) + "…" : s);
+  // Not `e.id`: in a form with a field named "id" that is the field.
+  const id = (e) => e.getAttribute("id");
   const label = (e) =>
-    e.localName + (e.id ? "#" + e.id : "") + [...e.classList].slice(0, 6).map((c) => "." + c).join("");
+    e.localName + (id(e) ? "#" + id(e) : "") + [...e.classList].slice(0, 6).map((c) => "." + c).join("");
   const path = [];
   for (let e = el; e; e = e.parentElement) {
-    if (e.id) {
-      path.unshift("#" + CSS.escape(e.id));
+    if (id(e)) {
+      path.unshift("#" + CSS.escape(id(e)));
       break;
     }
     const same = e.parentElement ? [...e.parentElement.children].filter((c) => c.localName === e.localName) : [];

@@ -4519,7 +4519,11 @@ impl Workspace {
             _ if self.active >= self.tabs.len() => return false,
             _ => self.ensure_spawned(self.active, window, cx),
         };
-        view.update(cx, |v, cx| v.paste(&text, cx));
+        // Only into Claude's prompt: in a shell left behind by it each line of the text would run.
+        if !view.update(cx, |v, cx| v.paste_bracketed(&text, cx)) {
+            self.flash("Claude isn't at its prompt in this session".into(), cx);
+            return false;
+        }
         self.close_overlay(window, cx);
         if self.modal.is_none() {
             self.focus_main(window, cx); // from the browser beside it: Enter is next
@@ -4576,11 +4580,14 @@ impl Workspace {
                 (1..).zip(&notes).filter(|(_, n)| n.shot.is_some()).map(|(i, _)| i.to_string()).collect();
             let mut text = crate::browser::prompt(&notes, &[], details);
             if takes && !with.is_empty() {
-                text.push_str(&format!("\nScreenshots of {} follow, in this order:\n", with.join(", ")));
+                text.push_str(&format!(
+                    "\nScreenshots of {} follow, in this order (if one doesn't fit its element, go by the sizes):\n",
+                    with.join(", ")
+                ));
             }
             if self.send_to_claude(text, window, cx) {
-                for png in notes.into_iter().filter_map(|n| n.shot).filter(|_| takes) {
-                    self.remote_paste_image(png, cx);
+                if takes && !with.is_empty() {
+                    self.remote_paste_images(notes.into_iter().filter_map(|n| n.shot).collect(), cx);
                 }
                 sent(self, cx);
             }

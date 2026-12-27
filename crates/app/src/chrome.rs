@@ -15,8 +15,8 @@ use gpui::RenderImage;
 use serde_json::{Value, json};
 
 pub enum Event {
-    /// A picture of the page; Chrome sends the next one after `seen` with this number.
-    Frame(Arc<RenderImage>, i64),
+    /// A picture of the page (None: one that can't be read); Chrome sends the next one after `seen` with this number.
+    Frame(Option<Arc<RenderImage>>, i64),
     /// Any other event of the page: its method and parameters.
     Page(String, Value),
     /// Chrome ended.
@@ -33,6 +33,8 @@ pub struct Chrome {
     next: AtomicU64,
     waiting: Waiting,
     session: String,
+    /// The page: its target's id, its main frame's too.
+    pub page: String,
     /// Device pixels per CSS pixel its pictures have, fixed at the start.
     pub scale: f32,
 }
@@ -79,6 +81,8 @@ fn find() -> Option<PathBuf> {
 fn spawn(exe: &Path, profile: &Path, scale: f32, from_us: PipeReader, to_us: PipeWriter) -> std::io::Result<Child> {
     let mut c = Command::new(exe);
     c.args(["--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check"])
+        // Fewer requests of its own.
+        .args(["--disable-background-networking", "--disable-component-update", "--disable-sync"])
         // A page's pictures come in CSS pixels otherwise: blurred on a scaled display.
         .arg(format!("--force-device-scale-factor={scale}"))
         .arg(format!("--user-data-dir={}", profile.display()))
@@ -161,15 +165,19 @@ impl Chrome {
             let _ = events.send_blocking(Event::Gone);
             let _ = child.wait();
         });
-        let mut chrome = Chrome { out, next: AtomicU64::new(1), waiting, session: String::new(), scale };
+        let mut chrome =
+            Chrome { out, next: AtomicU64::new(1), waiting, session: String::new(), page: String::new(), scale };
         let ask = |c: &Chrome, method: &str, params: Value| {
             c.call(method, params).recv_blocking().unwrap_or_else(|_| Err("it ended at once".into()))
         };
         let id = |v: &Value, key: &str| v[key].as_str().map(str::to_string).ok_or("an unexpected answer".to_string());
         let target = id(&ask(&chrome, "Target.createTarget", json!({ "url": "about:blank" }))?, "targetId")?;
         let session = ask(&chrome, "Target.attachToTarget", json!({ "targetId": target, "flatten": true }))?;
+        // They would land in Downloads unseen.
+        ask(&chrome, "Browser.setDownloadBehavior", json!({ "behavior": "deny" }))?;
         ask(&chrome, "Target.setDiscoverTargets", json!({ "discover": true }))?;
         chrome.session = id(&session, "sessionId")?;
+        chrome.page = target;
         for method in ["Page.enable", "DOM.enable", "Overlay.enable", "Inspector.enable"] {
             ask(&chrome, method, json!({}))?;
         }
@@ -223,10 +231,7 @@ fn read(mut from: impl BufRead, answers: &Waiting, events: &async_channel::Sende
         let event = match msg["method"].as_str() {
             Some("Page.screencastFrame") => {
                 let no = params["sessionId"].as_i64().unwrap_or(0);
-                match params["data"].as_str().and_then(picture) {
-                    Some(image) => Event::Frame(image, no),
-                    None => continue,
-                }
+                Event::Frame(params["data"].as_str().and_then(picture), no)
             }
             Some(method) => Event::Page(method.to_string(), params),
             None => continue,
@@ -271,6 +276,8 @@ mod tests {
         assert_eq!(ok.try_recv().unwrap().unwrap()["a"], 5);
         assert_eq!(bad.try_recv().unwrap().unwrap_err(), "No node");
         assert!(matches!(rx.try_recv(), Ok(Event::Page(m, _)) if m == "Page.loadEventFired"));
+        // Still told: one without an answer holds up those after it.
+        assert!(matches!(rx.try_recv(), Ok(Event::Frame(None, 1))));
         assert!(rx.try_recv().is_err());
     }
 
@@ -300,7 +307,7 @@ mod tests {
         };
         wait(&|e| matches!(e, Event::Page(m, _) if m == "Page.loadEventFired"));
         ask("Page.startScreencast", json!({ "format": "jpeg", "quality": 92 }));
-        let Event::Frame(image, _) = wait(&|e| matches!(e, Event::Frame(..))) else { unreachable!() };
+        let Event::Frame(Some(image), _) = wait(&|e| matches!(e, Event::Frame(Some(_), _))) else { unreachable!() };
         assert_eq!((image.size(0).width.0, image.size(0).height.0), (600, 450));
         ask("DOM.getDocument", json!({}));
         let node = ask("DOM.getNodeForLocation", json!({ "x": 60, "y": 40 }))["backendNodeId"].clone();
@@ -313,6 +320,20 @@ mod tests {
         assert_eq!((picked.label.as_str(), picked.selector.as_str()), ("div#box.card.big", "#box"));
         assert_eq!((picked.w, picked.h), (100., 50.));
         assert!(picked.styles.iter().any(|(k, v)| k == "color" && v.contains("255, 0, 0")), "{:?}", picked.styles);
+        // A download stays out of the user's folder, and the page where it is.
+        ask("Page.navigate", json!({ "url": "data:application/octet-stream,x" }));
+        let end =
+            wait(&|e| matches!(e, Event::Page(m, p) if m == "Page.downloadProgress" && p["state"] != "inProgress"));
+        assert!(matches!(end, Event::Page(_, p) if p["state"] == "canceled"));
+        // A field named "id" isn't its form's id.
+        let form = "document.body.innerHTML = '<form><input name=id><p>x</p></form>'; document.querySelector('p')";
+        let object = ask("Runtime.evaluate", json!({ "expression": form }))["result"]["objectId"].clone();
+        let told = ask(
+            "Runtime.callFunctionOn",
+            json!({ "objectId": object, "functionDeclaration": crate::browser::PICK_JS, "returnByValue": true }),
+        );
+        let picked: crate::browser::Picked = serde_json::from_str(told["result"]["value"].as_str().unwrap()).unwrap();
+        assert!(!picked.selector.contains("object") && picked.parents[0] == "form", "{picked:?}");
         drop(chrome);
         wait(&|e| matches!(e, Event::Gone));
         let _ = std::fs::remove_dir_all(&dir);
