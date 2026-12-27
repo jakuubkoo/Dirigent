@@ -98,6 +98,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - Quitting, or closing a session or a file's tab, asks about unsaved edits in a file hidden behind a host's session
   too.
 - Closing a worktree's last session with unsaved edits asks about them before it offers to remove the worktree.
+- The Files panel keeps up with changes it used to miss: in WSL projects, files and folders made by commands and
+  new folders made by the agent show up after each agent step, prompt or click on refresh. Elsewhere, opened ignored
+  folders (`target/`, `dist/`) update live, and so does the tree after a `.gitignore` edit.
 
 ## [0.7.0] - 2026-12-19
 

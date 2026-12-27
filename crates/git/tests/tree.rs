@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use git::{DirWatcher, Discovery, Update, Watcher, list_dir};
+use git::{DirWatcher, Discovery, Update, Watcher, list_dir, list_dirs};
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("dirigent-tree-{}-{name}", std::process::id()));
@@ -51,6 +51,11 @@ fn listing_matches_git_check_ignore() {
     }
     let ignored: Vec<_> = all.iter().filter(|e| e.ignored).map(|e| e.name.as_str()).collect();
     assert_eq!(ignored, vec!["target", "secret", "x.log", "local.txt"]);
+    // Many at once: the same, in the order asked; one that's gone fails alone.
+    let many = list_dirs(&[d.join("sub"), d.join("gone"), d.clone()]);
+    assert_eq!(many.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), [d.join("sub"), d.join("gone"), d.clone()]);
+    assert!(many[1].1.is_err() && *many[2].1.as_ref().unwrap() == top);
+    assert!(list_dirs(&[]).is_empty());
     // Outside a repo nothing is ignored.
     let plain = tmp("plain");
     std::fs::write(plain.join("x.log"), "").unwrap();
@@ -108,6 +113,37 @@ fn repo_watcher_reports_changed_dirs() {
 }
 
 #[test]
+fn gitignore_edits_and_refreshes_relist() {
+    let d = tmp("relist");
+    git(&d, &["init", "-q"]);
+    std::fs::write(d.join(".gitignore"), "out/\n").unwrap();
+    std::fs::create_dir_all(d.join("out/deep")).unwrap();
+    let Discovery::Repo(r) = git::discover(&d) else { panic!() };
+    let (tx, rx) = mpsc::channel::<Update>();
+    let w = Watcher::start(r.clone(), move |u| {
+        let _ = tx.send(u);
+    })
+    .unwrap();
+    assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap().relist, "nothing to correct at the start");
+    let until = |what: &str, f: &dyn Fn(&Update) -> bool| {
+        while !f(&rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{what}"))) {}
+    };
+    // Written in place: no listing changed, but the marks (ignored or not) did.
+    std::fs::write(d.join(".gitignore"), "# nothing\n").unwrap();
+    until("a .gitignore edit relists", &|u| u.relist);
+    // The directories it no longer ignores are watched from now on.
+    std::fs::write(d.join("out/deep/new.txt"), "").unwrap();
+    until("a file in an un-ignored directory is seen", &|u| u.dirs.contains(&r.root.join("out/deep")));
+    // A refresh that can't name directories (the only kind a repo inside WSL gets after a command).
+    w.touched(Vec::new());
+    until("touched relists", &|u| u.relist);
+    w.refresh();
+    until("a manual refresh relists", &|u| u.relist);
+    drop(w);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn dir_watcher_refcounts() {
     let d = tmp("plainwatch");
     std::fs::create_dir(d.join("sub")).unwrap();
@@ -133,5 +169,63 @@ fn dir_watcher_refcounts() {
     assert_eq!(w.watched(), 0);
     std::fs::write(d.join("later.txt"), "").unwrap();
     assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn dir_watcher_follows_a_recreated_directory() {
+    let d = tmp("recreate");
+    let dist = d.join("dist");
+    std::fs::create_dir(&dist).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let w = DirWatcher::start(move |dirs| {
+        let _ = tx.send(dirs);
+    })
+    .unwrap();
+    w.watch(&dist);
+    std::thread::sleep(Duration::from_millis(100));
+    std::fs::remove_dir_all(&dist).unwrap();
+    std::fs::create_dir(&dist).unwrap();
+    std::fs::write(dist.join("early.js"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    w.rewatch(&dist); // the app: its parent's listing changed
+    w.rewatch(&d); // not watched: stays so
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(rx.try_iter().last().is_some_and(|v| v == [dist.clone()]), "listed again once watched");
+    assert_eq!(w.watched(), 1);
+    std::fs::write(dist.join("late.js"), "").unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), vec![dist.clone()]);
+    // Swapped by a rename: the new directory is followed, the moved one isn't.
+    std::fs::rename(&dist, d.join("dist.old")).unwrap();
+    std::fs::create_dir(&dist).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    w.rewatch(&dist);
+    std::thread::sleep(Duration::from_millis(400));
+    while rx.try_recv().is_ok() {}
+    std::fs::write(d.join("dist.old/x.js"), "").unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "the moved one isn't followed");
+    std::fs::write(dist.join("swapped.js"), "").unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), vec![dist]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn dir_watcher_watch_all_covers_below_and_allows_renames() {
+    let d = tmp("watchall");
+    let lib = d.join("node_modules/foo/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+    let w = DirWatcher::start(move |dirs| {
+        let _ = tx.send(dirs);
+    })
+    .unwrap();
+    w.watch_all(&d.join("node_modules"));
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(lib.join("new.js"), "").unwrap();
+    let dirs = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(dirs.contains(&lib) && dirs.contains(&d.join("node_modules")), "{dirs:?}");
+    // Windows refuses this while anything below `foo` is held open.
+    std::fs::rename(d.join("node_modules/foo"), d.join("node_modules/.foo-1")).unwrap();
+    assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().contains(&d.join("node_modules")));
     let _ = std::fs::remove_dir_all(&d);
 }

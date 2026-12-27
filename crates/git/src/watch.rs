@@ -63,6 +63,9 @@ pub struct Update {
     /// Watched directories whose entries changed (created, removed, renamed; ignored entries included), for file
     /// trees. Ignored directories are never watched, so nothing below them shows up here.
     pub dirs: Vec<PathBuf>,
+    /// Any listing in the repo may have changed, not only `dirs`: a refresh nobody can tell the directories of (a
+    /// repo inside WSL, a manual refresh, lost events), or a changed .gitignore. File trees list again what they show.
+    pub relist: bool,
     /// The status after this batch (also when unchanged); None when `git status` didn't run.
     pub status: Option<Arc<Status>>,
     /// How many event batches (see `Watcher::received`) this update accounts for: once an update's `settled`
@@ -200,6 +203,8 @@ impl Watcher {
                         }
                     }
                 }
+                // (The first status has nothing to correct: trees list their directories themselves.)
+                let mut relist = force && !first;
                 first = false;
                 let paths: HashSet<(PathBuf, Change)> = std::mem::take(&mut pending).into_iter().collect();
                 #[cfg(windows)]
@@ -226,6 +231,12 @@ impl Watcher {
                     .collect::<HashSet<_>>()
                     .into_iter()
                     .collect();
+                // Other ignore rules: directories they no longer ignore need a watch.
+                // ponytail: watches every directory again (~1 s for 10k); keep the watched set if edits ever feel slow.
+                if work.iter().any(|(p, _)| p.file_name().is_some_and(|n| n == ".gitignore")) {
+                    relist = true;
+                    watch_tree(&mut w, &repo.root, &mut watch_error, &mut watched);
+                }
                 let ignored = if work.is_empty() {
                     HashSet::new()
                 } else {
@@ -240,14 +251,14 @@ impl Watcher {
                 if !force && !git_hit && relevant.is_empty() {
                     crate::perf(|| format!("git events ignored: {} paths", paths.len()));
                     // Still reported (with the unchanged status): a pending agent command waits for `settled`.
-                    on_update(Update { dirs, status: last.clone(), settled: consumed, ..Update::default() });
+                    on_update(Update { dirs, relist, status: last.clone(), settled: consumed, ..Update::default() });
                     continue;
                 }
                 force = false;
                 refreshes2.fetch_add(1, Ordering::Relaxed);
                 let started = Instant::now();
                 let Ok(mut st) = status(&repo) else {
-                    on_update(Update { dirs, settled: consumed, ..Update::default() });
+                    on_update(Update { dirs, relist, settled: consumed, ..Update::default() });
                     continue;
                 };
                 crate::perf(|| format!("git status {}: {:.1} ms", repo.root.display(), ms(started)));
@@ -262,6 +273,7 @@ impl Watcher {
                     refreshed: true,
                     status_changed: changed,
                     dirs,
+                    relist,
                     status: last.clone(),
                     settled: consumed,
                 });

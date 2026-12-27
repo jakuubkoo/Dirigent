@@ -678,15 +678,18 @@ pub struct Workspace {
     /// Listing requests in flight: directory → request id (only the newest applies).
     tree_pending: HashMap<PathBuf, u64>,
     tree_req: u64,
+    /// Repos being listed again as a whole (`relist_tree`); true: something changed meanwhile, once more.
+    tree_relists: HashMap<PathBuf, bool>,
     /// Expand all, reading the tree off the UI thread (dropped: cancelled, by collapse all or another tab).
     _expand_all: Option<Task<()>>,
     /// The active tab's flattened rows for that root; None = rebuild on the next sync.
     tree_rows: Option<(PathBuf, Arc<Vec<Row>>)>,
     /// Status marks for (root, status Arc pointer).
     tree_marks: Option<((PathBuf, usize), Arc<Marks>)>,
-    /// Watches the shown directories of trees outside any repo (repos use their own watcher).
+    /// Watches the shown directories no repo watcher covers: outside any repo, and ignored ones.
     dir_watcher: Option<git::DirWatcher>,
-    dir_watched: HashSet<PathBuf>,
+    /// What it watches; true: with everything below.
+    dir_watched: HashMap<PathBuf, bool>,
     /// Collapsed sidebar groups (repo roots; `""` = "Other"), persisted.
     collapsed: HashSet<PathBuf>,
     /// What `appearance.backdrop = auto` means here (`blur::decide`).
@@ -857,11 +860,12 @@ impl Workspace {
             tree_cache: Default::default(),
             tree_pending: HashMap::new(),
             tree_req: 0,
+            tree_relists: HashMap::new(),
             _expand_all: None,
             tree_rows: None,
             tree_marks: None,
             dir_watcher,
-            dir_watched: HashSet::new(),
+            dir_watched: HashMap::new(),
             collapsed: saved.collapsed_groups.iter().cloned().collect(),
             auto_blur,
             backdrop,
@@ -4806,15 +4810,26 @@ impl Workspace {
     }
 
     /// Brings listings and watches in line with what the spawned tabs' trees show: lists missing directories,
-    /// evicts unused ones, and (outside repos) watches exactly the shown directories that aren't ignored.
+    /// evicts unused ones, and watches the shown directories no repo watcher covers (outside repos, ignored ones).
     fn sync_tree_wants(&mut self, cx: &mut Context<Self>) {
         let mut wanted: HashSet<PathBuf> = HashSet::new();
-        let mut watch: HashSet<PathBuf> = HashSet::new();
+        let mut watch: HashMap<PathBuf, bool> = HashMap::new();
         for t in self.tabs.iter().filter(|t| t.view.is_some()) {
             let Some(root) = Self::tree_root(t) else { continue };
-            let dirs = file_tree::wanted(&root, &t.tree);
+            let dirs = file_tree::wanted(&root, &t.tree, &self.tree_cache);
             if !matches!(t.repo, TabRepo::Repo(_)) {
-                watch.extend(dirs.iter().cloned());
+                for d in &dirs {
+                    watch.entry(d.clone()).or_insert(false);
+                }
+            } else if git::wsl::of(&root).is_none() {
+                let ignored = file_tree::ignored_dirs(&dirs, &self.tree_cache);
+                for d in &ignored {
+                    if !cfg!(windows) {
+                        watch.entry(d.clone()).or_insert(false);
+                    } else if d.parent().is_none_or(|p| !ignored.contains(p)) {
+                        watch.insert(d.clone(), true); // one watch, on the topmost (`DirWatcher::watch_all`)
+                    }
+                }
             }
             wanted.extend(dirs);
         }
@@ -4832,11 +4847,15 @@ impl Workspace {
             self.request_listing(d, cx);
         }
         if let Some(dw) = &self.dir_watcher {
-            for d in self.dir_watched.difference(&watch) {
+            for (d, _) in self.dir_watched.iter().filter(|(d, all)| watch.get(*d) != Some(all)) {
                 dw.unwatch(d);
             }
-            for d in watch.difference(&self.dir_watched) {
-                dw.watch(d);
+            for (d, all) in watch.iter().filter(|(d, all)| self.dir_watched.get(*d) != Some(all)) {
+                if *all {
+                    dw.watch_all(d);
+                } else {
+                    dw.watch(d);
+                }
             }
         }
         self.dir_watched = watch;
@@ -4855,36 +4874,116 @@ impl Workspace {
                 if w.tree_pending.get(&dir) != Some(&id) {
                     return; // superseded, or no longer shown
                 }
-                w.tree_pending.remove(&dir);
-                match result {
-                    Ok(listing) => {
-                        crate::perf::event_with(|| {
-                            format!(
-                                "listed {} ({} entries) in {:.1} ms",
-                                dir.display(),
-                                listing.entries.len(),
-                                started.elapsed().as_secs_f64() * 1e3
-                            )
-                        });
-                        if w.tree_cache.get(&dir).is_some_and(|l| **l == listing) {
-                            return;
-                        }
-                        w.tree_cache.insert(dir, Arc::new(listing));
+                crate::perf::event_with(|| {
+                    format!(
+                        "listed {} ({} entries) in {:.1} ms",
+                        dir.display(),
+                        result.as_ref().map_or(0, |l| l.entries.len()),
+                        started.elapsed().as_secs_f64() * 1e3
+                    )
+                });
+                if w.apply_listing(dir, result, cx) {
+                    w.tree_rows = None;
+                    w.sync_files(false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Stores what the newest request for `dir` read; true when the tree changed.
+    fn apply_listing(&mut self, dir: PathBuf, result: std::io::Result<git::Listing>, cx: &mut Context<Self>) -> bool {
+        self.tree_pending.remove(&dir);
+        match result {
+            Ok(listing) => {
+                if self.tree_cache.get(&dir).is_some_and(|l| **l == listing) {
+                    return false;
+                }
+                self.tree_cache.insert(dir, Arc::new(listing));
+            }
+            // Deleted: gone from the tree, but open again if it comes back (a build recreating `dist/`).
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && file_tree::remove_gone(&dir, &mut self.tree_cache) =>
+            {
+                self.tree_cache.remove(&dir);
+            }
+            Err(_) => {
+                // Unreadable, or a saved expanded dir that no longer exists: forget it everywhere.
+                let had = self.tree_cache.remove(&dir).is_some();
+                let mut forgot = false;
+                for t in &mut self.tabs {
+                    forgot |= t.tree.expanded.remove(&dir);
+                }
+                if forgot {
+                    self.mark_dirty(cx);
+                }
+                // Nothing new: a deleted root would be asked for again forever.
+                return had || forgot;
+            }
+        }
+        true
+    }
+
+    /// Lists every shown directory of a repo again, one run per repo at a time (in WSL this happens after each agent
+    /// step: slow listings must not pile up).
+    fn relist_tree(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if let Some(again) = self.tree_relists.get_mut(&root) {
+            *again = true;
+            return;
+        }
+        // A first listing still on its way may have read the state before the change.
+        let first: Vec<PathBuf> = self
+            .tree_pending
+            .keys()
+            .filter(|d| d.starts_with(&root) && !self.tree_cache.contains_key(*d))
+            .cloned()
+            .collect();
+        for d in first {
+            self.request_listing(d, cx);
+        }
+        let dirs: Vec<PathBuf> = self.tree_cache.keys().filter(|d| d.starts_with(&root)).cloned().collect();
+        if dirs.is_empty() {
+            return;
+        }
+        self.tree_relists.insert(root.clone(), false);
+        self.tree_req += 1;
+        let id = self.tree_req;
+        self.tree_pending.extend(dirs.iter().map(|d| (d.clone(), id)));
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let mut listed = cx.background_executor().spawn(async move { git::list_dirs(&dirs) }).await;
+            // Children first: a deleted one is taken out of its parent's listing, which must still be there.
+            listed.sort_by(|a, b| b.0.cmp(&a.0));
+            let _ = this.update(cx, |w, cx| {
+                crate::perf::event_with(|| {
+                    format!(
+                        "listed {} again ({} dirs) in {:.1} ms",
+                        root.display(),
+                        listed.len(),
+                        started.elapsed().as_secs_f64() * 1e3
+                    )
+                });
+                // The whole repo unreadable (its distro is shutting down): keep the tree and what's expanded.
+                let unreadable = listed.iter().any(|(d, l)| *d == root && l.is_err());
+                let mut changed = false;
+                for (dir, result) in listed {
+                    // A newer request (the directory was opened meanwhile) wins.
+                    if w.tree_pending.get(&dir) != Some(&id) {
+                        continue;
                     }
-                    Err(_) => {
-                        // Gone (deleted, or a saved expanded dir that no longer exists): forget it everywhere.
-                        w.tree_cache.remove(&dir);
-                        let mut forgot = false;
-                        for t in &mut w.tabs {
-                            forgot |= t.tree.expanded.remove(&dir);
-                        }
-                        if forgot {
-                            w.mark_dirty(cx);
-                        }
+                    if unreadable {
+                        w.tree_pending.remove(&dir);
+                    } else {
+                        changed |= w.apply_listing(dir, result, cx);
                     }
                 }
-                w.tree_rows = None;
-                w.sync_files(false, cx);
+                if changed {
+                    w.tree_rows = None;
+                    w.sync_files(false, cx);
+                }
+                if w.tree_relists.remove(&root) == Some(true) {
+                    w.relist_tree(root, cx);
+                }
             });
         })
         .detach();
@@ -4892,10 +4991,29 @@ impl Workspace {
 
     /// Watchers reported changed directories: re-list the ones some tree shows.
     fn tree_dirs_changed(&mut self, cx: &mut Context<Self>) {
-        for d in self.repos.take_dirty_dirs() {
-            if self.tree_cache.contains_key(&d) {
-                self.request_listing(d, cx);
+        // In this order: watchers store a relist before its directories.
+        let dirty = self.repos.take_dirty_dirs();
+        let relist = self.repos.take_relist();
+        let relisted = |d: &Path| relist.iter().any(|r| d.starts_with(r));
+        // A directory deleted and created again has lost its watch; only its parent's listing tells.
+        if let Some(dw) = &self.dir_watcher {
+            let lost = |d: &&PathBuf| relisted(d) || d.parent().is_some_and(|p| dirty.contains(p));
+            self.dir_watched.keys().filter(lost).for_each(|d| dw.rewatch(d));
+        }
+        let mut list: HashSet<PathBuf> = HashSet::new();
+        for d in dirty.iter().filter(|d| !relisted(d)) {
+            if self.dir_watched.get(d) == Some(&true) {
+                // One watch for everything below: it was recreated, or its events were lost.
+                list.extend(self.tree_cache.keys().filter(|c| c.starts_with(d)).cloned());
+            } else if self.tree_cache.contains_key(d) {
+                list.insert(d.clone());
             }
+        }
+        for d in list {
+            self.request_listing(d, cx);
+        }
+        for root in relist {
+            self.relist_tree(root, cx);
         }
     }
 
@@ -4989,7 +5107,7 @@ impl Workspace {
                     },
                     cx,
                 );
-                self.request_listing(p, cx); // fresh on every expand (ignored dirs are never watched)
+                self.request_listing(p, cx); // fresh on every expand (one inside WSL is never watched)
             }
             Action::Collapse(p) => self.change_tree(
                 |t| {
