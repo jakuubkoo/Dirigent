@@ -18,6 +18,7 @@ body:
         - Linux (X11)
         - Windows 11, WSL tab
         - Windows 11, native shell tab
+        - macOS (Apple Silicon)
     validations:
       required: true
   - type: input
