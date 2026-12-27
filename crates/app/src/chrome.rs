@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use gpui::RenderImage;
@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 
 pub enum Event {
     /// A picture of the page (None: one that can't be read); Chrome sends the next one after `seen` with this number.
-    Frame(Option<Arc<RenderImage>>, i64),
+    /// When it came: reading it takes a while.
+    Frame(Option<Arc<RenderImage>>, i64, Instant),
     /// Any other event of the page: its method and parameters.
     Page(String, Value),
     /// Chrome ended.
@@ -231,7 +232,8 @@ fn read(mut from: impl BufRead, answers: &Waiting, events: &async_channel::Sende
         let event = match msg["method"].as_str() {
             Some("Page.screencastFrame") => {
                 let no = params["sessionId"].as_i64().unwrap_or(0);
-                Event::Frame(params["data"].as_str().and_then(picture), no)
+                let came = Instant::now();
+                Event::Frame(params["data"].as_str().and_then(picture), no, came)
             }
             Some(method) => Event::Page(method.to_string(), params),
             None => continue,
@@ -277,7 +279,7 @@ mod tests {
         assert_eq!(bad.try_recv().unwrap().unwrap_err(), "No node");
         assert!(matches!(rx.try_recv(), Ok(Event::Page(m, _)) if m == "Page.loadEventFired"));
         // Still told: one without an answer holds up those after it.
-        assert!(matches!(rx.try_recv(), Ok(Event::Frame(None, 1))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Frame(None, 1, _))));
         assert!(rx.try_recv().is_err());
     }
 
@@ -307,7 +309,7 @@ mod tests {
         };
         wait(&|e| matches!(e, Event::Page(m, _) if m == "Page.loadEventFired"));
         ask("Page.startScreencast", json!({ "format": "jpeg", "quality": 92 }));
-        let Event::Frame(Some(image), _) = wait(&|e| matches!(e, Event::Frame(Some(_), _))) else { unreachable!() };
+        let Event::Frame(Some(image), ..) = wait(&|e| matches!(e, Event::Frame(Some(_), ..))) else { unreachable!() };
         assert_eq!((image.size(0).width.0, image.size(0).height.0), (600, 450));
         ask("DOM.getDocument", json!({}));
         let node = ask("DOM.getNodeForLocation", json!({ "x": 60, "y": 40 }))["backendNodeId"].clone();

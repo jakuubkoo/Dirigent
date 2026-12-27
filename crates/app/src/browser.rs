@@ -334,6 +334,9 @@ struct Draft {
     at: Option<(f32, f32)>,
 }
 
+/// So many pictures without one drawn: nobody sees the window, and Chrome gets no more answers (they would pile up).
+const UNDRAWN: u32 = 10;
+
 pub struct BrowserView {
     focus: FocusHandle,
     workspace: WeakEntity<Workspace>,
@@ -362,8 +365,11 @@ pub struct BrowserView {
     frame: Option<Arc<RenderImage>>,
     /// Pictures shown before: the window's image cache lets them go at the next render.
     stale: Vec<Arc<RenderImage>>,
-    /// Pictures Chrome waits to hear about. Told when one is drawn: a window nobody sees gets no more of them.
-    owed: Vec<i64>,
+    /// Pictures that came since the last one drawn.
+    undrawn: u32,
+    /// The start (`cast`) the last picture came from, by Chrome's number.
+    cast_no: i64,
+    settle: Option<gpui::Task<()>>,
     /// Chrome's own blank page is still the first in the history.
     fresh: bool,
     /// Where the page is drawn.
@@ -406,7 +412,9 @@ impl BrowserView {
             details: false,
             frame: None,
             stale: Vec::new(),
-            owed: Vec::new(),
+            undrawn: 0,
+            cast_no: 0,
+            settle: None,
             fresh: false,
             area: Rc::default(),
             size: (0, 0),
@@ -455,8 +463,10 @@ impl BrowserView {
         cx.notify();
     }
 
+    /// Asks for pictures, anew: Chrome ignores a start while it sends them.
     fn cast(&self) {
         if self.shown {
+            self.send("Page.stopScreencast", json!({}));
             self.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 92 }));
         }
     }
@@ -568,8 +578,20 @@ impl BrowserView {
 
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Frame(image, no) => {
-                self.owed.push(no);
+            Event::Frame(image, no, came) => {
+                self.undrawn += 1;
+                if let Some(c) = self.chrome().filter(|_| self.undrawn < UNDRAWN) {
+                    c.seen(no);
+                }
+                // Chrome drops a picture made before it heard about the one before, maybe the last one before the page
+                // rests: after a slow one asked for once more then. The first of a start is that one.
+                let first = std::mem::replace(&mut self.cast_no, no) != no;
+                if !first && came.elapsed() > Duration::from_millis(20) {
+                    self.settle = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        let _ = this.update(cx, |v, _| v.cast());
+                    }));
+                }
                 if let Some(image) = image {
                     self.stale.extend(self.frame.replace(image));
                 }
@@ -582,7 +604,6 @@ impl BrowserView {
                 self.state = State::Failed("The browser ended.".into());
                 (self.loading, self.picking, self.dialog, self.moving) = (false, false, None, false);
                 self.select = None;
-                self.owed.clear();
                 self.stale.extend(self.frame.take());
             }
             Event::Page(method, p) => match method.as_str() {
@@ -592,7 +613,9 @@ impl BrowserView {
                         self.fresh = false;
                         self.send("Page.resetNavigationHistory", json!({}));
                     }
-                    self.note = None;
+                    if !url.starts_with("chrome-error:") {
+                        self.note = None; // else it says why
+                    }
                     self.arrived(url);
                     (self.dialog, self.select) = (None, None);
                     // Another site's process gives the same numbers to elements of its own.
@@ -696,7 +719,7 @@ impl BrowserView {
             "Emulation.setDeviceMetricsOverride",
             json!({ "width": now.0, "height": now.1, "deviceScaleFactor": 0, "mobile": false }),
         );
-        // Anew: Chrome may stop sending pictures for good when a highlight goes right before a new size.
+        // After a screenshot (`pick`) Chrome may send none of the new size otherwise.
         self.cast();
     }
 
@@ -1607,10 +1630,8 @@ impl Render for BrowserView {
         for old in self.stale.drain(..) {
             let _ = window.drop_image(old);
         }
-        for no in std::mem::take(&mut self.owed) {
-            if let Some(c) = self.chrome() {
-                c.seen(no);
-            }
+        if std::mem::take(&mut self.undrawn) >= UNDRAWN {
+            self.cast(); // seen again
         }
         let t = theme::get();
         let scale = self.chrome().map_or(1., |c| c.scale);
