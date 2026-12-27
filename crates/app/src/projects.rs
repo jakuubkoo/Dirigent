@@ -43,9 +43,9 @@ pub struct Project {
     /// Index into the theme's project palette (group header dot, branch icons); picked when first remembered.
     #[serde(default)]
     pub color: Option<u8>,
-    /// The Database panel's last connection, when `.env` didn't describe it (the password is in the OS keyring).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub db: Option<crate::db::Saved>,
+    /// The Database panel's connections that `.env` doesn't describe (their passwords are in the OS keyring).
+    #[serde(flatten)]
+    pub dbs: crate::db::Connections,
     /// The SQL editor's text and the statements it ran.
     #[serde(default, skip_serializing_if = "is_default")]
     pub sql: crate::db::Sql,
@@ -133,6 +133,11 @@ impl Projects {
                 self.0[i].color = Some(self.next_color());
             }
         }
+    }
+
+    /// Whether a saved database connection of any project has its password under `key`.
+    pub fn db_key_used(&self, key: &str) -> bool {
+        self.0.iter().any(|p| p.dbs.iter().any(|s| s.key() == key))
     }
 
     /// Forgets it (never touches files).

@@ -3917,21 +3917,27 @@ impl Workspace {
         .detach();
     }
 
-    /// The Database panel's connection for the project holding `dir` (None: forget it).
-    pub(crate) fn save_db(&mut self, dir: &Path, db: Option<crate::db::Saved>, cx: &mut Context<Self>) {
+    /// Changes the saved connections of the project holding `dir`; what they are then.
+    pub(crate) fn change_dbs(
+        &mut self,
+        dir: &Path,
+        f: impl FnOnce(&mut crate::db::Connections),
+        cx: &mut Context<Self>,
+    ) -> crate::db::Connections {
         let root = self.projects.of_dir(dir).map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
-        if self.projects.get(&root).is_none() {
-            if db.is_none() {
-                return;
+        let mut dbs = self.projects.get(&root).map(|p| p.dbs.clone()).unwrap_or_default();
+        let before = dbs.clone();
+        f(&mut dbs);
+        if dbs != before {
+            if self.projects.get(&root).is_none() {
+                self.projects.touch(&root, now_secs());
             }
-            self.projects.touch(&root, now_secs());
-        }
-        if let Some(p) = self.projects.get_mut(&root)
-            && p.db != db
-        {
-            p.db = db;
+            if let Some(p) = self.projects.get_mut(&root) {
+                p.dbs = dbs.clone();
+            }
             self.mark_dirty(cx);
         }
+        dbs
     }
 
     /// The SQL editor's text and history of the project holding `dir`.
@@ -5181,8 +5187,8 @@ impl Workspace {
         };
         self.files_panel.update(cx, |p, cx| p.set(data, reveal, cx));
         let root = self.tabs.get(self.active).and_then(Self::tree_root);
-        let saved = root.as_deref().and_then(|r| self.projects.of_dir(r)).and_then(|p| p.db.clone());
-        self.db_panel.update(cx, |p, cx| p.set_project(root, saved, cx));
+        let dbs = root.as_deref().and_then(|r| self.projects.of_dir(r)).map(|p| p.dbs.clone()).unwrap_or_default();
+        self.db_panel.update(cx, |p, cx| p.set_project(root, dbs, cx));
     }
 
     fn change_tree(&mut self, f: impl FnOnce(&mut file_tree::TreeState), cx: &mut Context<Self>) {

@@ -23,6 +23,8 @@ All notable changes to Dirigent are recorded here. The format follows
 - Databases in Docker without a published port (#99): a Compose service name as the host (`db` in the project's `.env`)
   or a container's name connects through `docker exec`. A service name means the Compose project
   in the project's folder (or the nearest one above or below it), never another project's.
+- Several database connections per project (#99): the connection form lists the project's `.env` connection and every
+  other one you connected to; a click fills the form in, the x forgets one. One is open at a time.
 
 ### Changed
 
