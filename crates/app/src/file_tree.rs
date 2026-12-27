@@ -12,7 +12,8 @@ pub type Cache = HashMap<PathBuf, Arc<Listing>>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TreeState {
-    /// Absolute paths of expanded directories (persisted; entries outside the current root are kept but unused).
+    /// Absolute paths of expanded directories (persisted; entries outside the current root, or that
+    /// don't exist now, are kept but unused: a build deletes and recreates its output).
     pub expanded: BTreeSet<PathBuf>,
     pub selected: Option<PathBuf>,
 }
@@ -35,18 +36,48 @@ impl Row {
 }
 
 /// Directories whose listing the tree needs: the root and every expanded directory whose ancestors (up to the root)
-/// are all expanded too.
-pub fn wanted(root: &Path, state: &TreeState) -> Vec<PathBuf> {
+/// are all expanded too, except those their parent's listing says are gone.
+pub fn wanted(root: &Path, state: &TreeState, cache: &Cache) -> Vec<PathBuf> {
     let mut v = vec![root.to_path_buf()];
+    let mut shown = HashSet::from([root]);
     for dir in state.expanded.range(root.to_path_buf()..) {
         if !dir.starts_with(root) {
             break; // BTreeSet order: everything under `root` follows it contiguously
         }
-        if dir != root && dir.ancestors().skip(1).take_while(|a| *a != root).all(|a| state.expanded.contains(a)) {
+        // A parent comes before its children (BTreeSet order).
+        let Some(parent) = dir.parent().filter(|p| dir != root && shown.contains(p)) else { continue };
+        // By name first: comparing whole paths is slow with hundreds of siblings (this runs on every sync).
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        if cache.get(parent).is_none_or(|l| l.entries.iter().any(|e| e.is_dir && e.name == name && e.path == *dir)) {
+            shown.insert(dir);
             v.push(dir.clone());
         }
     }
     v
+}
+
+/// `dir` turned out not to exist: takes it out of its parent's listing. False: the parent isn't listed.
+pub fn remove_gone(dir: &Path, cache: &mut Cache) -> bool {
+    let Some(listing) = dir.parent().and_then(|p| cache.get_mut(p)) else { return false };
+    if listing.entries.iter().any(|e| e.path == dir) {
+        Arc::make_mut(listing).entries.retain(|e| e.path != dir);
+    }
+    true
+}
+
+/// The `wanted` directories that are ignored or inside an ignored one: a repo's watcher doesn't cover them.
+pub fn ignored_dirs(wanted: &[PathBuf], cache: &Cache) -> HashSet<PathBuf> {
+    let mut found = HashSet::new();
+    for dir in wanted.iter().skip(1) {
+        // A parent comes before its children in `wanted`.
+        let Some(parent) = dir.parent() else { continue };
+        if found.contains(parent)
+            || cache.get(parent).is_some_and(|l| l.entries.iter().any(|e| e.ignored && e.path == *dir))
+        {
+            found.insert(dir.clone());
+        }
+    }
+    found
 }
 
 /// The visible rows, depth-first. An expanded directory without a listing yet shows no children (loading).
@@ -266,15 +297,39 @@ mod tests {
         // util stays expanded in the state while src is collapsed: not shown, not wanted.
         let s = state(&["/r/src/util", "/other"], None);
         assert_eq!(names(&flatten(root, &s, &cache(), true)), vec!["src", "target", "Cargo.toml"]);
-        assert_eq!(wanted(root, &s), vec![PathBuf::from("/r")]);
+        assert_eq!(wanted(root, &s, &cache()), vec![PathBuf::from("/r")]);
         let s = state(&["/r/src", "/r/src/util", "/r/target"], None);
         let rows = flatten(root, &s, &cache(), true);
         let ignored: Vec<_> = rows.iter().filter(|r| r.ignored).map(|r| r.entry().name.as_str()).collect();
         assert_eq!(ignored, vec!["target", "debug"], "inside an ignored dir counts as ignored");
         assert_eq!(
-            wanted(root, &s),
+            wanted(root, &s, &cache()),
             vec![PathBuf::from("/r"), "/r/src".into(), "/r/src/util".into(), "/r/target".into()]
         );
+        let s = state(&["/r/src", "/r/target", "/r/target/debug"], None);
+        let want = ["/r/target", "/r/target/debug"].map(PathBuf::from).into();
+        assert_eq!(
+            ignored_dirs(&wanted(root, &s, &cache()), &cache()),
+            want,
+            "watched by the app, not the repo's watcher"
+        );
+    }
+
+    #[test]
+    fn a_deleted_directory_opens_again_when_it_is_back() {
+        let root = Path::new("/r");
+        let s = state(&["/r/src", "/r/target", "/r/target/debug"], None);
+        let mut c = cache();
+        let before = wanted(root, &s, &c);
+        assert!(before.contains(&"/r/target/debug".into()));
+        let old = c[Path::new("/r")].clone();
+        c.remove(Path::new("/r/target"));
+        assert!(remove_gone(Path::new("/r/target"), &mut c));
+        assert_eq!(wanted(root, &s, &c), ["/r", "/r/src"].map(PathBuf::from), "not asked for again and again");
+        assert!(!names(&flatten(root, &s, &c, true)).contains(&"target".to_string()));
+        assert!(!remove_gone(Path::new("/r/target/debug"), &mut c), "its parent isn't listed");
+        c.insert("/r".into(), old);
+        assert_eq!(wanted(root, &s, &c), before);
     }
 
     #[test]

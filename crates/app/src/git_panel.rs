@@ -29,6 +29,8 @@ pub struct Repos {
     ping: Sender<()>,
     /// Directories whose listing changed (from all repo watchers and the app's `DirWatcher`), for file trees.
     dirty: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Repos where any listing may have changed (`git::Update::relist`).
+    relist: Arc<Mutex<HashSet<PathBuf>>>,
     /// Gets every status (per-agent changed files), on the watcher threads.
     tracker: Arc<crate::changes::Tracker>,
 }
@@ -48,7 +50,7 @@ pub type IndexSlot = Arc<Mutex<Option<git::index::Index>>>;
 impl Repos {
     pub fn new(tracker: Arc<crate::changes::Tracker>) -> (Self, Receiver<()>) {
         let (ping, rx) = async_channel::bounded(1);
-        (Self { map: HashMap::new(), ping, dirty: Default::default(), tracker }, rx)
+        (Self { map: HashMap::new(), ping, dirty: Default::default(), relist: Default::default(), tracker }, rx)
     }
 
     pub fn acquire(&mut self, repo: git::Repo) {
@@ -57,7 +59,7 @@ impl Repos {
             return;
         }
         let report = self.reporter();
-        let (tracker, root) = (self.tracker.clone(), repo.root.clone());
+        let (tracker, root, relist) = (self.tracker.clone(), repo.root.clone(), self.relist.clone());
         let index: IndexSlot = Default::default();
         let ix = index.clone();
         let on_update = move |u: git::Update| {
@@ -67,8 +69,11 @@ impl Repos {
             {
                 ix.refresh(&u.dirs);
             }
+            if u.relist {
+                relist.lock().unwrap().insert(root.clone());
+            }
             // Batches of only ignored paths are reported for the tracker; the UI has nothing to do then.
-            if u.refreshed || !u.dirs.is_empty() {
+            if u.refreshed || u.relist || !u.dirs.is_empty() {
                 report(u.dirs);
             }
         };
@@ -105,8 +110,13 @@ impl Repos {
         }
     }
 
-    pub fn take_dirty_dirs(&self) -> Vec<PathBuf> {
-        self.dirty.lock().unwrap().drain().collect()
+    pub fn take_dirty_dirs(&self) -> HashSet<PathBuf> {
+        std::mem::take(&mut *self.dirty.lock().unwrap())
+    }
+
+    /// Repos whose shown directories all need listing again.
+    pub fn take_relist(&self) -> Vec<PathBuf> {
+        self.relist.lock().unwrap().drain().collect()
     }
 
     pub fn status(&self, root: &Path) -> Option<Arc<Status>> {

@@ -142,6 +142,7 @@ fn repos_inside_wsl_refresh_when_touched() {
     let u = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(u.status.unwrap().files.iter().any(|f| f.path == "sub-new.txt"));
     assert_eq!(u.dirs, std::slice::from_ref(&win));
+    assert!(u.relist, "file trees list again what they show");
     assert!(u.settled >= w.received().load(Ordering::Relaxed));
     drop(w);
     wsh(&d, &format!("rm -rf {linux}"));

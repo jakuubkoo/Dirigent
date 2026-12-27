@@ -1,4 +1,4 @@
-//! Directory listings for the file tree, and a watcher for expanded directories outside any repo.
+//! Directory listings for the file tree, and a watcher for expanded directories no repo watcher covers.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -59,6 +59,17 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Listing> {
     Ok(Listing { entries })
 }
 
+/// `list_dir` of many directories, on a few threads: inside WSL each takes ~30 ms, nearly all of it waiting for 9P.
+pub fn list_dirs(dirs: &[PathBuf]) -> Vec<(PathBuf, std::io::Result<Listing>)> {
+    const THREADS: usize = 8;
+    std::thread::scope(|s| {
+        let list = |part: &[PathBuf]| part.iter().map(|d| (d.clone(), list_dir(d))).collect::<Vec<_>>();
+        let parts: Vec<_> =
+            dirs.chunks(dirs.len().div_ceil(THREADS).max(1)).map(|part| s.spawn(move || list(part))).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    })
+}
+
 /// Case-insensitive with numbers compared by value: `file_2` < `file_10`. Ties (only case or leading zeros differ)
 /// fall back to plain byte order so the result is stable.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -97,14 +108,17 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 enum Msg {
-    Watch(PathBuf),
+    Watch(PathBuf, RecursiveMode),
+    Rewatch(PathBuf),
+    /// Events were lost (a full queue): anything may have changed.
+    Lost,
     Unwatch(PathBuf),
     Changed(Vec<PathBuf>),
     Stop,
 }
 
-/// Watches individual directories (NonRecursive, refcounted) for entries appearing, disappearing or being renamed:
-/// the expanded directories of file trees that aren't in a repo (a repo's `Watcher` covers its own). One notify
+/// Watches individual directories (refcounted) for entries appearing, disappearing or being renamed: the expanded
+/// directories of file trees outside repos, and ignored ones (a repo's `Watcher` covers the rest). One notify
 /// instance and thread for the whole app; watch/unwatch never block the caller.
 pub struct DirWatcher {
     tx: Sender<Msg>,
@@ -120,6 +134,10 @@ impl DirWatcher {
         std::thread::Builder::new().name("dir-watch".into()).spawn(move || {
             let handler = move |res: notify::Result<Event>| {
                 let Ok(ev) = res else { return };
+                if ev.need_rescan() {
+                    let _ = tx2.send(Msg::Lost);
+                    return;
+                }
                 if changes_listing(&ev.kind) {
                     let dirs = ev.paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
                     let _ = tx2.send(Msg::Changed(dirs));
@@ -127,7 +145,7 @@ impl DirWatcher {
             };
             let config = Config::default().with_event_kinds(EventKindMask::CORE);
             let Ok(mut w) = notify::RecommendedWatcher::new(handler, config) else { return };
-            let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+            let mut counts: HashMap<PathBuf, (usize, RecursiveMode)> = HashMap::new();
             let mut dirty: HashSet<PathBuf> = HashSet::new();
             let mut burst: Option<Instant> = None;
             loop {
@@ -137,15 +155,33 @@ impl DirWatcher {
                 };
                 let timed_out = matches!(msg, Err(RecvTimeoutError::Timeout));
                 match msg {
-                    Ok(Msg::Watch(d)) => {
-                        let n = counts.entry(d.clone()).or_default();
+                    Ok(Msg::Watch(d, mode)) => {
+                        let (n, _) = counts.entry(d.clone()).or_insert((0, mode));
                         *n += 1;
                         if *n == 1 {
-                            let _ = w.watch(&d, RecursiveMode::NonRecursive);
+                            let _ = w.watch(&d, mode);
                         }
                     }
+                    Ok(Msg::Rewatch(d)) => {
+                        if let Some((_, mode)) = counts.get(&d) {
+                            // Dropped first: after a rename the old watch still follows the moved directory.
+                            // macOS watches paths, not directories: nothing to renew.
+                            let watching = cfg!(target_os = "macos") || {
+                                let _ = w.unwatch(&d);
+                                w.watch(&d, *mode).is_ok()
+                            };
+                            if watching {
+                                dirty.insert(d); // what appeared in it before the watch did
+                                burst.get_or_insert_with(Instant::now);
+                            }
+                        }
+                    }
+                    Ok(Msg::Lost) => {
+                        dirty.extend(counts.keys().cloned());
+                        burst.get_or_insert_with(Instant::now);
+                    }
                     Ok(Msg::Unwatch(d)) => {
-                        if let Some(n) = counts.get_mut(&d) {
+                        if let Some((n, _)) = counts.get_mut(&d) {
                             *n -= 1;
                             if *n == 0 {
                                 counts.remove(&d);
@@ -154,7 +190,16 @@ impl DirWatcher {
                         }
                     }
                     Ok(Msg::Changed(dirs)) => {
-                        dirty.extend(dirs.into_iter().filter(|d| counts.contains_key(d)));
+                        for d in dirs {
+                            let all = |a: &&Path| matches!(counts.get(*a), Some((_, RecursiveMode::Recursive)));
+                            if let Some(top) = d.ancestors().find(all) {
+                                // Reported too: Windows drops events of a big burst without a word.
+                                dirty.insert(top.to_path_buf());
+                                dirty.insert(d);
+                            } else if counts.contains_key(&d) {
+                                dirty.insert(d);
+                            }
+                        }
                         burst.get_or_insert_with(Instant::now);
                     }
                     Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
@@ -174,7 +219,18 @@ impl DirWatcher {
     }
 
     pub fn watch(&self, dir: &Path) {
-        let _ = self.tx.send(Msg::Watch(dir.to_path_buf()));
+        let _ = self.tx.send(Msg::Watch(dir.to_path_buf(), RecursiveMode::NonRecursive));
+    }
+
+    /// Watches `dir` and everything below it; a change below reports `dir` too. For Windows: a watch holds its directory open, and nothing above an
+    /// open directory can be renamed (`npm install` renames packages).
+    pub fn watch_all(&self, dir: &Path) {
+        let _ = self.tx.send(Msg::Watch(dir.to_path_buf(), RecursiveMode::Recursive));
+    }
+
+    /// Watches `dir` again if it's watched (a directory deleted and created again lost its watch) and reports it.
+    pub fn rewatch(&self, dir: &Path) {
+        let _ = self.tx.send(Msg::Rewatch(dir.to_path_buf()));
     }
 
     pub fn unwatch(&self, dir: &Path) {

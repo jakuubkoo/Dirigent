@@ -18,7 +18,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub use fs::{DirWatcher, Entry, FileWatcher, Listing, list_dir};
+pub use fs::{DirWatcher, Entry, FileWatcher, Listing, list_dir, list_dirs};
 pub use watch::{Toucher, UNWATCHED, Update, Watcher};
 
 /// Files listed per repo; the rest are counted in `Status::more`.
