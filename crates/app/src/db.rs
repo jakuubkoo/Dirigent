@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mysql::prelude::Queryable;
@@ -51,6 +53,45 @@ impl std::fmt::Debug for Target {
 }
 
 pub const DEFAULT_PORT: u16 = 3306;
+
+/// A project's SQL editor: what was typed last, and what ran (state.json).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sql {
+    pub draft: String,
+    /// Newest first, each once.
+    pub history: Vec<String>,
+}
+
+impl Sql {
+    /// Statements kept, and the longest text (bytes): state.json is written whole on every change.
+    const KEPT: usize = 50;
+    const LONGEST: usize = 16 << 10;
+
+    /// Passwords never go to Dirigent's files, also not inside a statement.
+    fn savable(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        text.len() <= Self::LONGEST
+            && !["identified ", "set password", "password("].iter().any(|secret| lower.contains(secret))
+    }
+
+    pub fn set_draft(&mut self, text: &str) {
+        if Self::savable(text) {
+            self.draft = text.to_string();
+        }
+    }
+
+    /// `text` becomes the newest entry (without its last `;`).
+    pub fn push(&mut self, text: &str) {
+        let text = text.trim().trim_end_matches(';').trim_end();
+        if text.is_empty() || !Self::savable(text) {
+            return;
+        }
+        self.history.retain(|h| h != text);
+        self.history.insert(0, text.to_string());
+        self.history.truncate(Self::KEPT);
+    }
+}
 
 /// A project's last connection that `.env` didn't describe (state.json). No password field: that one goes to the
 /// OS keyring (`crate::keyring`) under `key()`.
@@ -282,9 +323,76 @@ pub struct Table {
     pub rows: Option<u64>,
 }
 
+/// One request to a connection; true: cancelled.
+pub type Job = Arc<AtomicBool>;
+
+/// The error of a cancelled job.
+pub const CANCELLED: &str = "Cancelled";
+
+/// Cancels a connection's running statement: `KILL QUERY` over a second connection, as the first one is busy.
+pub struct Stop {
+    opts: mysql::Opts,
+    pass: String,
+    id: u32,
+    /// Which server `id` counts on: behind a load balancer the second connection may reach another one, where the
+    /// same number is someone else's query.
+    server: Option<String>,
+    /// The job whose statement is on the server.
+    running: Mutex<Option<Job>>,
+}
+
+const SERVER: &str = "SELECT CONCAT_WS(':', @@hostname, @@port, @@server_id)";
+
+impl Stop {
+    fn running(&self) -> MutexGuard<'_, Option<Job>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stops `job`: before it starts, or on the server. Returns once it's stopped; an error leaves it running.
+    pub fn cancel(&self, job: &Job) -> Result<(), String> {
+        job.store(true, Ordering::Relaxed);
+        let runs = |r: &Option<Job>| r.as_ref().is_some_and(|r| Arc::ptr_eq(r, job));
+        if !runs(&self.running()) {
+            return Ok(());
+        }
+        let kill = || {
+            let mut conn = mysql::Conn::new(self.opts.clone()).map_err(|e| clean(e, &self.pass))?;
+            let server: Option<String> = conn.query_first(SERVER).map_err(|e| clean(e, &self.pass))?;
+            if server.is_none() || server != self.server {
+                return Err("a second connection reached another server".to_string());
+            }
+            // Again until it's gone: a KILL that arrives before the statement does nothing.
+            for _ in 0..25 {
+                {
+                    // Held during the KILL: it can't hit the statement after this one.
+                    let running = self.running();
+                    if !runs(&running) {
+                        return Ok(());
+                    }
+                    conn.query_drop(format!("KILL QUERY {}", self.id)).map_err(|e| clean(e, &self.pass))?;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err("the server didn't stop it".to_string())
+        };
+        kill().inspect_err(|_| job.store(false, Ordering::Relaxed))
+    }
+
+    /// Whatever runs now.
+    pub fn cancel_running(&self) {
+        let job = self.running().clone();
+        if let Some(job) = job {
+            let _ = self.cancel(&job);
+        }
+    }
+}
+
 pub struct Client {
     conn: mysql::Conn,
     pass: String,
+    /// What the next statement belongs to.
+    pub job: Job,
+    pub stop: Arc<Stop>,
     /// Last: dropped after the connection.
     _tunnel: Option<Tunnel>,
 }
@@ -427,7 +535,7 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
     };
     // Through the tunnel the name can't match the certificate's (127.0.0.1): only the chain is checked.
     let tunnelled = tunnel.is_some();
-    let opts = mysql::OptsBuilder::new()
+    let opts: mysql::Opts = mysql::OptsBuilder::new()
         .ip_or_hostname(Some(host))
         .tcp_port(port)
         .user(Some(t.user.clone()).filter(|u| !u.is_empty()))
@@ -441,12 +549,20 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
             Tls::Off => None,
             Tls::Verified => Some(mysql::SslOpts::default().with_danger_skip_domain_validation(tunnelled)),
             Tls::Unverified => Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true)),
-        });
-    let mut conn = mysql::Conn::new(opts).map_err(|e| clean(e, &t.pass))?;
+        })
+        .into();
+    let mut conn = mysql::Conn::new(opts.clone()).map_err(|e| clean(e, &t.pass))?;
     // One of the two exists; the other fails harmlessly.
     let _ = conn.query_drop("SET SESSION max_execution_time = 15000");
     let _ = conn.query_drop("SET SESSION max_statement_time = 15");
-    Ok(Client { conn, pass: t.pass.clone(), _tunnel: tunnel })
+    let stop = Stop {
+        opts,
+        pass: t.pass.clone(),
+        id: conn.connection_id(),
+        server: conn.query_first(SERVER).ok().flatten(),
+        running: Mutex::new(None),
+    };
+    Ok(Client { conn, pass: t.pass.clone(), job: Job::default(), stop: Arc::new(stop), _tunnel: tunnel })
 }
 
 /// The driver's error as text, the password masked (errors may echo what was sent).
@@ -561,10 +677,26 @@ impl Client {
         page
     }
 
+    /// `read`, unless its job is cancelled before or meanwhile.
+    fn run(&mut self, sql: &str, cap: usize) -> Result<Page, String> {
+        let job = self.job.clone();
+        {
+            let mut running = self.stop.running();
+            if job.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            *running = Some(job.clone());
+        }
+        let page = self.read(sql, cap);
+        *self.stop.running() = None;
+        // Also over a result: a killed `SELECT SLEEP(9)` returns a row.
+        if job.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { page }
+    }
+
     /// Plain text protocol: every cell arrives as text. Reads `cap` rows and one more (for `more`).
     /// ponytail: the rest of a bigger result (a typed LIMIT above `cap`, SHOW) is still read off the wire and
-    /// dropped (the statement timeout bounds it); cancel the query (KILL QUERY on a second connection) if that gets slow.
-    fn run(&mut self, sql: &str, cap: usize) -> Result<Page, String> {
+    /// dropped (the statement timeout bounds it); `Stop` it at the cap if that gets slow.
+    fn read(&mut self, sql: &str, cap: usize) -> Result<Page, String> {
         let mut result = self.conn.query_iter(sql).map_err(|e| clean(e, &self.pass))?;
         let cols = result.columns();
         let cols = cols.as_ref();
@@ -1083,6 +1215,60 @@ mod tests {
         let p = c.page(&t.db, "dirigent_view_probe", &View::default(), 0, &mut String::new()).unwrap();
         assert_eq!(p.rows[2][1].as_ref().unwrap(), &long, "the whole text");
         admin.query_drop("DROP TABLE dirigent_view_probe").unwrap();
+    }
+
+    /// Only reads.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_DB"]
+    fn live_a_running_query_is_cancelled() {
+        let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
+        let mut c = connect(&t, None).unwrap();
+        let stop = c.stop.clone();
+        // Sorting 10 million rows, and a SLEEP (killed, it returns a row instead of an error).
+        let d = "(SELECT 0 n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 \
+                 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9)";
+        let from: Vec<String> = (0..8).map(|i| format!("{d} t{i}")).collect();
+        for sql in ["SELECT SLEEP(12)".to_string(), format!("SELECT SUM(RAND()) x FROM {}", from.join(", "))] {
+            c.job = Job::default();
+            let (stop, job) = (stop.clone(), c.job.clone());
+            let cancel = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                stop.cancel(&job)
+            });
+            let started = std::time::Instant::now();
+            assert_eq!(c.query("", &sql), Err(CANCELLED.to_string()));
+            assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+            cancel.join().unwrap().unwrap();
+            // The next one runs, and the row limit around typed statements is gone again.
+            c.job = Job::default();
+            assert_eq!(c.query("", "SELECT 1").unwrap().rows.len(), 1);
+            let limit: Option<u64> = c.conn.query_first("SELECT @@sql_select_limit").unwrap();
+            assert!(limit.unwrap() > 1 << 31, "{limit:?}");
+        }
+        // Another job's cancel leaves this one alone; a job cancelled before its turn never starts.
+        let old = Job::default();
+        stop.cancel(&old).unwrap();
+        assert!(c.query("", "SELECT 1").is_ok());
+        c.job = old;
+        assert_eq!(c.query("", "SELECT 1"), Err(CANCELLED.to_string()));
+    }
+
+    #[test]
+    fn sql_history_keeps_each_statement_once() {
+        let mut s = Sql::default();
+        for q in ["SELECT 1;", "SELECT 2", " SELECT 1 ", "", " ; "] {
+            s.push(q);
+        }
+        assert_eq!(s.history, ["SELECT 1", "SELECT 2"]);
+        for q in ["CREATE USER a IDENTIFIED BY 'x'", "set password = 'x'", "SELECT PASSWORD('x')"] {
+            s.push(q);
+            s.set_draft(q);
+        }
+        assert_eq!((s.history.len(), s.draft.as_str()), (2, ""), "no passwords in the state file");
+        s.set_draft("SELECT ';' ;");
+        assert_eq!(s.draft, "SELECT ';' ;", "a draft stays as typed");
+        (0..99).for_each(|i| s.push(&format!("SELECT {i}")));
+        assert_eq!((s.history.len(), s.history[0].as_str()), (Sql::KEPT, "SELECT 98"));
     }
 
     /// A connection that can write, to the test server.

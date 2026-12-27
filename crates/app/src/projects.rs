@@ -46,6 +46,13 @@ pub struct Project {
     /// The Database panel's last connection, when `.env` didn't describe it (the password is in the OS keyring).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<crate::db::Saved>,
+    /// The SQL editor's text and the statements it ran.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sql: crate::db::Sql,
+}
+
+fn is_default(sql: &crate::db::Sql) -> bool {
+    *sql == Default::default()
 }
 
 /// Colors in a theme's project palette (`Theme::project`).

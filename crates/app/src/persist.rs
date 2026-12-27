@@ -252,13 +252,15 @@ fn backup(path: &Path, why: &str) -> State {
     State::default()
 }
 
-/// Atomic: write `<file>.tmp`, fsync, rename over the old file. A crash leaves either the old or the new state.
+/// Atomic: write `<file>.tmp`, fsync, rename over the old file. A crash leaves either the old or the new state. Only
+/// its owner can read it: typed SQL is in there.
 pub fn save(path: &Path, state: &State) -> std::io::Result<()> {
-    write_atomic(path, &serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?)
+    write_atomic(path, &serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?, true)
 }
 
-/// `<file>.tmp`, fsync, rename over `path` (creating its directory).
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// `<file>.tmp`, fsync, rename over `path` (creating its directory). `private`: mode 0600 (on Windows the user's
+/// profile already keeps others out).
+pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -267,6 +269,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let mut f = std::fs::File::create(&tmp)?;
+    #[cfg(unix)]
+    if private {
+        // Before the content: also over a leftover .tmp with other rights.
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = private;
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)
@@ -312,6 +322,18 @@ mod tests {
         assert!(migrate(&old, &new).is_none(), "the new one exists: untouched");
         assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "{}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_reads_the_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp("mode");
+        std::fs::write(&p, "{}").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save(&p, &State::default()).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]

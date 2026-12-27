@@ -821,7 +821,7 @@ pub fn save(path: &Path, text: &str, broken: bool) -> std::io::Result<()> {
 }
 
 fn write(path: &Path, text: &str) -> std::io::Result<()> {
-    crate::persist::write_atomic(path, text.as_bytes())
+    crate::persist::write_atomic(path, text.as_bytes(), false)
 }
 
 /// Watches the file's directory (an editor may replace the file by rename or write it in place) and sends one

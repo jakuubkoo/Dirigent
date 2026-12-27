@@ -3841,6 +3841,22 @@ impl Workspace {
         }
     }
 
+    /// The SQL editor's text and history of the project holding `dir`.
+    pub(crate) fn sql(&self, dir: &Path) -> crate::db::Sql {
+        self.projects.of_dir(dir).map(|p| p.sql.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn change_sql(&mut self, dir: &Path, f: impl FnOnce(&mut crate::db::Sql), cx: &mut Context<Self>) {
+        let root = self.projects.of_dir(dir).map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
+        if self.projects.get(&root).is_none() {
+            self.projects.touch(&root, now_secs());
+        }
+        if let Some(p) = self.projects.get_mut(&root) {
+            f(&mut p.sql);
+            self.mark_dirty(cx);
+        }
+    }
+
     pub(crate) fn flash(&mut self, text: String, cx: &mut Context<Self>) {
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
@@ -4209,7 +4225,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (m, ws) = (self.metrics.clone(), cx.entity().downgrade());
-        let view = cx.new(|cx| crate::db_panel::TableView::new(client, ws, db, table, &m, cx));
+        let draft = client.project.as_deref().map(|p| self.sql(p).draft).unwrap_or_default();
+        let view = cx.new(|cx| crate::db_panel::TableView::new(client, ws, db, table, &draft, &m, cx));
         self.show_overlay(Overlay::Table(view), window, cx);
     }
 
