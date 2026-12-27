@@ -8,6 +8,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Added
 
+- Review comments (#63): comment on a range of lines (drag from the "+", or Shift+click a second one), and press C to
+  comment on the line under the pointer. Send goes to the session whose agent changed the commented files; the arrow
+  beside it picks another session or starts a new one.
 - SQL editor (#99): SQL has syntax colors.
 - Database grid (#99): click a column's header to sort by it (again: descending, then back). A table is sorted by the
   server, all of it; a query's result sorts the rows shown. Filter (Ctrl+F) finds a table's rows with a text in any
@@ -25,6 +28,9 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ### Changed
 
+- Review comments (#63) stay after Send, marked as sent, so you can check the fix: Resolve closes one, and those still
+  open go out with the next batch. The Changes panel says how many are open and goes through their files, also when none
+  has changes left.
 - SQL editor (#99): Ctrl+Enter and Run run only the statement at the cursor instead of everything typed.
 - SQL editor (#99): a `SELECT` without a `LIMIT` stops on the server after the 1000 rows shown; the rest of a big
   table is no longer downloaded and thrown away.

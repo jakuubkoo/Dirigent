@@ -5,6 +5,9 @@ use super::*;
 use crate::commit_box::{CommitBox, Props};
 use crate::git_ops::{Done, Failed, Job, OpError};
 
+/// The Send ▾ menu's actions, one per session (menu actions are static).
+const SEND_TO: [&str; 9] = ["send0", "send1", "send2", "send3", "send4", "send5", "send6", "send7", "send8"];
+
 impl Workspace {
     /// The repo's commit box (created on first use; the draft lives as long as the app).
     pub(super) fn commit_box(&mut self, root: &Path, cx: &mut Context<Self>) -> Entity<CommitBox> {
@@ -400,6 +403,28 @@ impl Workspace {
                 }
                 v
             }
+            GitMenu::SendTo => {
+                let best = self.send_targets(root, cx).first().copied();
+                let label = |i: usize| {
+                    let hint = if Some(i) == best { "Send's own choice" } else { "" };
+                    (self.tab_title(i).into(), if i == self.active { "The session shown now" } else { hint })
+                };
+                let to = self.send_menu(root, cx);
+                let mut v: Vec<projects_ui::Item> = SEND_TO
+                    .iter()
+                    .zip(to)
+                    .map(|(&a, i)| {
+                        let (name, hint) = label(i);
+                        (a, name, hint)
+                    })
+                    .collect();
+                v.push((
+                    "send_new",
+                    "New session with claude".into(),
+                    "Starts in this repo with the comments as its first prompt",
+                ));
+                v
+            }
             GitMenu::DiffView => {
                 let Some(Overlay::Diff(d)) = &self.overlay else { return Vec::new() };
                 let (split, narrow, style, structural, why) = d.read(cx).view_state();
@@ -447,6 +472,13 @@ impl Workspace {
         }
     }
 
+    /// The Send ▾ menu's sessions: those that can take a prompt now, best first.
+    fn send_menu(&self, root: &Path, cx: &gpui::App) -> Vec<usize> {
+        let mut v = self.send_targets(root, cx);
+        v.retain(|&i| self.agent(i).state != agent::State::NeedsYou);
+        v
+    }
+
     pub(super) fn git_menu_action(&mut self, root: PathBuf, action: &str, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             "fetch" => self.run_git(root, Job::Fetch, cx),
@@ -491,6 +523,19 @@ impl Workspace {
             "classic" => self.set_split_style(crate::settings::SplitStyle::Classic, cx),
             "structural" => self.set_diff_engine(crate::settings::DiffEngine::Auto, cx),
             "word" => self.set_diff_engine(crate::settings::DiffEngine::Word, cx),
+            a if SEND_TO.contains(&a) => {
+                let i = SEND_TO.iter().position(|s| *s == a).and_then(|n| self.send_menu(&root, cx).get(n).copied());
+                if i.is_some() {
+                    self.send_comments(root, i, window, cx);
+                }
+            }
+            "send_new" => {
+                if let Some(prompt) = self.comment_batch(&root, cx) {
+                    let project = self.tab_group(self.active);
+                    let opts = SessionOpts { claude: Some(true), prompt: Some(prompt), project, ..Default::default() };
+                    self.new_session_with(root, opts, window, cx);
+                }
+            }
             "review_staged" => self.confirm_review(root, crate::review::Scope::Staged, window, cx),
             "review_agent" => {
                 let files = self.agent_files(&root).into_iter().map(|f| f.path).collect();

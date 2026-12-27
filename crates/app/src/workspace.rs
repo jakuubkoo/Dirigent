@@ -226,11 +226,9 @@ enum Modal {
     },
     /// A review comment on a diff line (new, or editing the one there; empty deletes it).
     Comment {
-        root: PathBuf,
-        path: String,
-        old: bool,
-        line: u32,
-        quote: String,
+        at: Box<crate::review::Comment>,
+        /// The saved comment it edits.
+        was: Option<Box<crate::review::Comment>>,
         edit: LineEdit,
     },
     /// Per-project defaults: start claude in new sessions, its flags (typed; filtered on save).
@@ -283,6 +281,8 @@ pub enum GitMenu {
     DiffView,
     /// The repo bar's Review…: what a review session looks at.
     Review,
+    /// The diff header's Send ▾: which session gets the review comments.
+    SendTo,
 }
 
 /// A repo's PR strip: for which branch, the last answer, a lookup running.
@@ -2457,27 +2457,11 @@ impl Workspace {
                     }
                     self.close_modal(window, cx);
                 }
-                Some(Modal::Comment { root, path, old, line, quote, edit }) => {
-                    let text = edit.text.trim().to_string();
-                    let at = |c: &crate::review::Comment| {
-                        c.root == root && c.path == path && c.old == old && c.line == line && !c.outdated
-                    };
-                    match self.comments.iter().position(at) {
-                        Some(i) if text.is_empty() => drop(self.comments.remove(i)),
-                        Some(i) => self.comments[i].text = text,
-                        None if text.is_empty() => {}
-                        None => self.comments.push(crate::review::Comment {
-                            root,
-                            path,
-                            line,
-                            old,
-                            quote,
-                            text,
-                            outdated: false,
-                        }),
-                    }
+                Some(Modal::Comment { mut at, was, edit }) => {
+                    at.text = edit.text.trim().to_string();
+                    crate::review::save(&mut self.comments, was.as_deref(), *at);
                     self.mark_dirty(cx);
-                    self.push_comments(cx);
+                    self.sync_panel(cx);
                     self.close_modal(window, cx);
                 }
                 Some(Modal::ProjectDefaults(d)) => {
@@ -3578,7 +3562,8 @@ impl Workspace {
                     let status = self.repos.status(root);
                     let pr = self.prs.get(root).filter(|p| status.as_ref().is_some_and(|s| s.branch == p.branch));
                     let pr = pr.and_then(|p| p.view.clone()).map(Box::new);
-                    PanelView::Repo { root: root.clone(), status, agent, ops, commit, pr }
+                    let comments = self.comments.iter().filter(|c| c.root == *root).count();
+                    PanelView::Repo { root: root.clone(), status, agent, ops, commit, pr, comments }
                 }
             },
         };
@@ -3629,76 +3614,184 @@ impl Workspace {
         self.push_comments(cx);
     }
 
-    /// The open diff's repo comments, and why Send is off (no Claude here, or it is asking something).
+    /// The sessions in `root` with a running Claude, in the order Send prefers them (`review::rank`).
+    pub(super) fn send_targets(&self, root: &Path, cx: &gpui::App) -> Vec<usize> {
+        let paths: HashSet<&str> = self.comments.iter().filter(|c| c.root == root).map(|c| c.path.as_str()).collect();
+        let sessions: Vec<_> = (0..self.tabs.len())
+            .filter(|&i| matches!(&self.tabs[i].repo, TabRepo::Repo(r) if r == root) && self.agent_running(i, cx))
+            .map(|i| (i, self.tracker.view(self.tabs[i].id as u32)))
+            .collect();
+        crate::review::rank(root, &paths.into_iter().collect::<Vec<_>>(), &sessions, self.active)
+    }
+
+    /// The open diff's repo comments, and where Send takes them or why it's off (no Claude here, or it is asking
+    /// something).
     fn push_comments(&self, cx: &mut Context<Self>) {
         let Some(Overlay::Diff(d)) = &self.overlay else { return };
-        let root = d.read(cx).root.clone();
-        let here: Vec<_> = self.comments.iter().filter(|c| c.root == root).cloned().collect();
-        let blocked = match self.agent(self.active).state {
-            agent::State::NoAgent => Some("No Claude runs in this session: start it first"),
-            agent::State::NeedsYou => Some("Claude is asking you something: answer it first"),
-            _ => None,
+        let (root, file) = (d.read(cx).root.clone(), d.read(cx).file.path.clone());
+        let comments: Vec<_> = self.comments.iter().filter(|c| c.root == root).cloned().collect();
+        // A file without changes (committed, reverted) has no diff to open: its comments show here.
+        let status = self.repos.status(&root).filter(|s| s.more == 0);
+        let changed = |p: &str| status.as_ref().is_none_or(|s| s.files.iter().any(|f| f.path == p));
+        let gone = |c: &&crate::review::Comment| if c.path == file { c.outdated } else { !changed(&c.path) };
+        let gone = comments.iter().filter(gone).cloned().collect();
+        let targets = self.send_targets(&root, cx);
+        let asking = |i: usize| self.agent(i).state == agent::State::NeedsYou;
+        let review = git_panel::Review {
+            gone,
+            target: targets.first().filter(|&&i| i != self.active).map(|&i| self.tab_title(i)),
+            blocked: match targets.first() {
+                None => Some("No Claude runs in this repo's sessions: start it first"),
+                Some(&i) if asking(i) => Some("Claude is asking you something: answer it first"),
+                _ => None,
+            },
+            style: self.settings.comment_style,
+            comments,
         };
         let draft = match &self.modal {
-            Some(Modal::Comment { root: r, path, old, line, edit, .. }) if *r == root => {
-                Some(git_panel::Draft { path: path.clone(), key: (*old, *line), edit: edit.clone() })
+            Some(Modal::Comment { at, was, edit }) if at.root == root => {
+                Some(git_panel::Draft { at: (**at).clone(), was: was.as_deref().cloned(), edit: edit.clone() })
             }
             _ => None,
         };
-        let style = self.settings.comment_style;
-        d.update(cx, |v, cx| v.set_comments(Arc::new(here), blocked, draft, style, cx));
+        d.update(cx, |v, cx| v.set_comments(review, draft, cx));
     }
 
-    /// "+" on a diff line, or its comment clicked: the comment field (prefilled when the line has one).
+    /// "+" on a diff line (or lines), or its comment clicked: the comment field, prefilled when the line has one.
+    /// `extend`: the field that's open gets this range and keeps its text.
     pub fn open_comment(
         &mut self,
-        root: PathBuf,
-        path: String,
-        (old, line): (bool, u32),
-        quote: String,
+        mut at: crate::review::Comment,
+        extend: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self
-            .comments
-            .iter()
-            .find(|c| c.root == root && c.path == path && c.old == old && c.line == line && !c.outdated)
-            .map_or_else(String::new, |c| c.text.clone());
-        self.modal = Some(Modal::Comment { root, path, old, line, quote, edit: LineEdit::new(text) });
+        match &mut self.modal {
+            Some(Modal::Comment { at: open, was, .. }) if extend => {
+                // Not onto another comment's line: this one would take its place.
+                if self.comments.iter().all(|c| !c.same_place(&at) || Some(c) == was.as_deref()) {
+                    **open = at;
+                } else {
+                    self.flash("That line has its own comment".into(), cx);
+                }
+            }
+            _ => {
+                self.keep_draft(cx);
+                // Two can share a line (their lines became one): the very one, if it was clicked.
+                let was = self.comments.iter().find(|c| **c == at);
+                let was = was.or_else(|| self.comments.iter().find(|c| c.same_place(&at))).cloned();
+                let text = was.as_ref().map_or_else(String::new, |c| c.text.clone());
+                if let Some(c) = was.clone().filter(|_| at.code.is_empty()) {
+                    at = c; // the line alone: its comment as it is, range included
+                }
+                self.modal =
+                    Some(Modal::Comment { at: Box::new(at), was: was.map(Box::new), edit: LineEdit::new(text) });
+            }
+        }
         window.focus(&self.focus, cx);
-        self.push_comments(cx); // the field is drawn in the diff, under its line
+        self.sync_panel(cx); // the field is drawn in the diff, under its line; the one before it may be saved now
         cx.notify();
     }
 
-    /// Deletes a comment (the outdated list's ×).
+    /// Saves the comment being written, if it has a text: another one is opened, or all are sent.
+    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.modal, Some(Modal::Comment { .. })) {
+            return;
+        }
+        let Some(Modal::Comment { mut at, was, edit }) = self.modal.take() else { return };
+        at.text = edit.text.trim().to_string();
+        if !at.text.is_empty() {
+            crate::review::save(&mut self.comments, was.as_deref(), *at);
+            self.mark_dirty(cx);
+        }
+    }
+
+    /// Deletes a comment, or resolves a sent one.
     pub fn delete_comment(&mut self, c: crate::review::Comment, cx: &mut Context<Self>) {
         self.comments.retain(|x| *x != c);
         self.mark_dirty(cx);
-        self.push_comments(cx);
+        self.sync_panel(cx);
     }
 
-    /// The diff header's Send: every comment in the repo, as one prompt, pasted into the active session's Claude
-    /// (not submitted: Enter is the user's). The comments are done then.
-    pub fn send_comments(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.agent(self.active).state, agent::State::NoAgent | agent::State::NeedsYou) {
+    /// The Changes panel's "N open review comments": the diff of a commented file with changes, the next one with each
+    /// click; without any, the first commented file's (empty, with all of them listed above it).
+    pub fn show_comments(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let status = self.repos.status(&root);
+        let commented = |p: &str| self.comments.iter().any(|c| c.root == root && c.path == p);
+        let files: Vec<_> = status.iter().flat_map(|s| &s.files).filter(|f| commented(&f.path)).collect();
+        let shown = match &self.overlay {
+            Some(Overlay::Diff(d)) if d.read(cx).root == root => Some(d.read(cx).file.path.clone()),
+            _ => None,
+        };
+        let at = files.iter().position(|f| Some(&f.path) == shown.as_ref());
+        let Some(first) = self.comments.iter().find(|c| c.root == root) else { return };
+        let file = match files.get(at.map_or(0, |i| (i + 1) % files.len())) {
+            Some(f) => (*f).clone(),
+            None => git::FileChange {
+                path: first.path.clone(),
+                orig: None,
+                kind: 'M',
+                staged: false,
+                unstaged: false,
+                lines: Some((0, 0)),
+            },
+        };
+        if shown.as_ref() == Some(&file.path) {
+            return; // the only one, open already (`toggle_diff` would close it)
+        }
+        self.toggle_diff(root, file, window, cx);
+    }
+
+    /// The diff header's Send: every open comment in the repo, as one prompt, pasted into the Claude of tab `to` (by
+    /// default the best of `send_targets`), which is shown: Enter is the user's. The comments stay, marked sent,
+    /// until they are resolved.
+    pub fn send_comments(&mut self, root: PathBuf, to: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = to.or_else(|| self.send_targets(&root, cx).first().copied()) else { return };
+        if !self.agent_running(i, cx) || self.agent(i).state == agent::State::NeedsYou {
             return;
         }
-        let sent: Vec<&crate::review::Comment> = self.comments.iter().filter(|c| c.root == root).collect();
-        if sent.is_empty() || self.active >= self.tabs.len() {
-            return;
+        self.keep_draft(cx); // after the target is picked (as the button says), before the diff closes
+        if i != self.active {
+            self.activate(i, window, cx);
+            if i != self.active {
+                return; // it asked about unsaved edits first
+            }
         }
-        let text = crate::review::prompt(&sent);
-        let view = self.ensure_spawned(self.active, window, cx);
+        let view = self.ensure_spawned(i, window, cx);
+        let Some(text) = self.comment_batch(&root, cx) else { return };
         view.update(cx, |v, cx| v.paste(&text, cx));
-        self.comments.retain(|c| c.root != root);
-        self.mark_dirty(cx);
         self.close_overlay(window, cx);
+    }
+
+    /// The prompt with every open comment of the repo, which are marked sent.
+    pub(super) fn comment_batch(&mut self, root: &Path, cx: &mut Context<Self>) -> Option<String> {
+        self.keep_draft(cx);
+        let open: Vec<&crate::review::Comment> = self.comments.iter().filter(|c| c.root == root).collect();
+        let text = (!open.is_empty()).then(|| crate::review::prompt(&open))?;
+        for c in self.comments.iter_mut().filter(|c| c.root == root) {
+            c.sent = true;
+        }
+        self.mark_dirty(cx);
+        Some(text)
     }
 
     /// A diff was read: its comments move with their lines.
     fn reanchor(&mut self, root: &Path, path: &str, layout: &git::layout::Layout, cx: &mut Context<Self>) {
         let before = self.comments.clone();
         crate::review::anchor(&mut self.comments, root, path, layout);
+        let mut moved = false;
+        if let Some(Modal::Comment { at, was, .. }) = &mut self.modal {
+            // The one being written, and the one it replaces.
+            let old = at.clone();
+            crate::review::anchor(std::slice::from_mut(&mut **at), root, path, layout);
+            moved = *at != old;
+            if let Some(was) = was {
+                crate::review::anchor(std::slice::from_mut(&mut **was), root, path, layout);
+            }
+        }
+        if moved {
+            self.push_comments(cx);
+        }
         if self.comments != before {
             self.mark_dirty(cx);
             self.push_comments(cx);
