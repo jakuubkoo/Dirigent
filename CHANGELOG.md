@@ -9,6 +9,14 @@ All notable changes to Dirigent are recorded here. The format follows
 ### Added
 
 - SQL editor (#99): SQL has syntax colors.
+- Database grid (#99): click a column's header to sort by it (again: descending, then back). A table is sorted by the
+  server, all of it; a query's result sorts the rows shown. Filter (Ctrl+F) finds a table's rows with a text in any
+  column, on Enter. Click a cell to see its whole value under the grid; Ctrl+C copies it.
+- Database queries can be cancelled (#99): Cancel (or Esc) stops the running statement on the server. Closing the editor
+  or the table, and Disconnect, stop it too.
+- SQL history (#99): the editor opens with the text it was closed with, also after a restart, and History lists the last
+  50 statements of the project. They are kept as plain text in Dirigent's state file, which only your user can read
+  (Linux, macOS: now mode 0600); statements that set a password aren't kept.
 
 ### Changed
 
