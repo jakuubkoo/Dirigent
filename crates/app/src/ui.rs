@@ -444,13 +444,14 @@ pub fn line_text(edit: &LineEdit, focused: bool, placeholder: &'static str) -> D
 }
 
 /// A multi-line `TextArea` box: `min`..`max` lines high, then it scrolls; `wrap` soft-wraps long lines (else
-/// they are cut). Mouse: click places the caret, Shift+click
-/// and drag select. `get` finds the area in the owner, `on_press` runs on a press (focus the field). `layouts` keeps
-/// this frame's line layouts for the mouse. The caller adds font, keys and a placeholder.
+/// they are cut). Mouse: click places the caret, Shift+click and drag select. `colors`: syntax colors per line, of
+/// exactly this text (empty: plain). `get` finds the area in the owner, `on_press` runs on a press (focus the
+/// field). `layouts` keeps this frame's line layouts for the mouse. The caller adds font, keys and a placeholder.
 #[allow(clippy::too_many_arguments)]
 pub fn text_area_box<V: 'static>(
     id: &'static str,
     area: &TextArea,
+    colors: &[crate::editor::Spans],
     layouts: &Rc<RefCell<Vec<TextLayout>>>,
     focused: bool,
     (min, max): (usize, usize),
@@ -479,8 +480,12 @@ pub fn text_area_box<V: 'static>(
                 HighlightStyle { background_color: Some(t.bg.selected_focus.into()), ..Default::default() },
             ));
         }
+        let syntax = colors.get(i).into_iter().flatten().filter_map(|(r, class)| {
+            let color = Some(t.syntax.color(*class)?.into());
+            Some((r.start as usize..r.end as usize, HighlightStyle { color, ..Default::default() }))
+        });
         // A trailing space keeps empty lines measurable and shows a selected newline.
-        let text = StyledText::new(format!("{line} ")).with_highlights(hl);
+        let text = StyledText::new(format!("{line} ")).with_highlights(gpui::combine_highlights(syntax, hl));
         let layout = text.layout().clone();
         lay.push(layout.clone());
         let cursor = (focused && i == cur_line).then_some(cur_col);

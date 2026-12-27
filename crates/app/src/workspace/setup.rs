@@ -905,6 +905,7 @@ impl Workspace {
             ui::text_area_box(
                 "setup-prompt",
                 &s.prompt,
+                &[],
                 &s.prompt_layouts,
                 focused,
                 (3, 10),
