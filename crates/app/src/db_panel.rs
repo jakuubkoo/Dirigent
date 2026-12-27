@@ -1,4 +1,4 @@
-//! The "Database" dock tab: a MySQL / MariaDB connection (prefilled from the project's `.env`, editable), its
+//! The "Database" dock tab: a MySQL / MariaDB, PostgreSQL or SQLite connection (prefilled from the project's `.env`, editable), its
 //! databases and tables; a table opens over the terminal as a read-only, paged grid (`TableView`), a typed statement
 //! that writes runs only once confirmed. Connects only on
 //! a click. Queries run on the background executor, one at a time per connection.
@@ -13,7 +13,7 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 
-use crate::db::{self, Target};
+use crate::db::{self, Kind, Target};
 use crate::files_panel::{Grid, MAX_COLUMN_CHARS, table_grid};
 use crate::line_edit::{Edit, LineEdit};
 use crate::scrollbar;
@@ -24,23 +24,24 @@ use crate::workspace::Workspace;
 
 /// The panel's connection, shared with the tables it opened: Disconnect empties `client`, so they stop too.
 pub struct Link {
-    client: Mutex<Option<db::Client>>,
+    client: Mutex<Option<Box<dyn db::Db>>>,
     /// Outside the lock, which a running statement holds.
-    stop: Arc<db::Stop>,
+    stop: Arc<dyn db::Halt>,
     /// The project it was opened for: its SQL draft and history.
     pub project: Option<PathBuf>,
     /// The Docker container it goes through.
     container: Option<String>,
-    /// The server, for the confirmation of a write.
+    /// The server, for the header and the confirmation of a write.
     label: String,
+    pub kind: Kind,
 }
 
 pub type Shared = Arc<Link>;
 
 /// Runs `f` on the connection (blocking: call it off the UI thread).
-fn with<T>(c: &Shared, f: impl FnOnce(&mut db::Client) -> Result<T, String>) -> Result<T, String> {
+fn with<T>(c: &Shared, f: impl FnOnce(&mut dyn db::Db) -> Result<T, String>) -> Result<T, String> {
     let mut client = c.client.lock().map_err(|_| "Connection lost".to_string())?;
-    let result = f(client.as_mut().ok_or("Disconnected")?);
+    let result = f(client.as_mut().ok_or("Disconnected")?.as_mut());
     if client.as_ref().is_some_and(|c| c.lost()) {
         *client = None;
     }
@@ -91,6 +92,7 @@ pub struct DbPanel {
     edited: bool,
     /// Picked in the list (or just disconnected): the form stays until the project changes.
     picked: bool,
+    kind: Kind,
     fields: [LineEdit; 6],
     tls: db::Tls,
     /// Picked by hand: a host edit no longer picks it.
@@ -115,6 +117,7 @@ impl DbPanel {
             saved: Default::default(),
             edited: false,
             picked: false,
+            kind: Kind::MySql,
             fields: Default::default(),
             tls: db::Tls::Off,
             tls_set: false,
@@ -138,7 +141,8 @@ impl DbPanel {
             // Typed for the other project, where `db` is another database.
             if self.project.is_some() && self.project != self.form_of {
                 self.form_of = self.project.clone();
-                if crate::db_docker::is_name(self.fields[0].text.trim()) {
+                let relative = self.kind == Kind::Sqlite && !Path::new(self.fields[4].text.trim()).is_absolute();
+                if relative || crate::db_docker::is_name(self.fields[0].text.trim()) {
                     self.edited = false;
                 }
                 if self.edited && matches!(self.conn, Conn::Off) {
@@ -193,9 +197,12 @@ impl DbPanel {
 
     /// Shows `source` in the form.
     fn fill(&mut self, source: Source, cx: &mut Context<Self>) {
-        let new = || Target { host: "127.0.0.1".into(), port: db::DEFAULT_PORT, ..Default::default() };
+        // A new one is of the kind shown so far.
+        let kind = self.kind;
+        let new = || Target { kind, host: "127.0.0.1".into(), port: kind.default_port(), ..Default::default() };
         let t = match &source {
             Source::Saved(s) => Target {
+                kind: s.kind,
                 host: s.host.clone(),
                 port: s.port,
                 user: s.user.clone(),
@@ -211,6 +218,10 @@ impl DbPanel {
         for (f, v) in self.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db, &t.ssh]) {
             *f = LineEdit::new(v.as_str());
         }
+        self.kind = t.kind;
+        if self.kind == Kind::Sqlite {
+            self.field = 4;
+        }
         (self.tls, self.tls_set, self.error) = (t.tls, matches!(source, Source::Saved(_)), None);
         (self.source, self.edited) = (source, false);
         cx.notify();
@@ -218,16 +229,66 @@ impl DbPanel {
 
     fn target(&self) -> Result<Target, String> {
         let [host, port, user, pass, db, ssh] = &self.fields;
+        if self.kind == Kind::Sqlite {
+            return Ok(Target { kind: self.kind, db: db.text.trim().to_string(), ..Default::default() });
+        }
         let port = port.text.trim();
         Ok(Target {
+            kind: self.kind,
             host: host.text.trim().to_string(),
-            port: if port.is_empty() { db::DEFAULT_PORT } else { port.parse().map_err(|_| "Port: a number")? },
+            port: if port.is_empty() {
+                self.kind.default_port()
+            } else {
+                port.parse().map_err(|_| "Port: a number")?
+            },
             user: user.text.clone(),
             pass: pass.text.clone(),
             db: db.text.trim().to_string(),
             tls: self.tls,
             ssh: ssh.text.trim().to_string(),
         })
+    }
+
+    /// The form's MySQL / PostgreSQL / SQLite.
+    fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        if self.kind == kind {
+            return;
+        }
+        if [String::new(), self.kind.default_port().to_string()].contains(&self.fields[1].text) {
+            self.fields[1] = LineEdit::new(kind.default_port().to_string());
+        }
+        if self.fields[0].text.is_empty() {
+            self.fields[0] = LineEdit::new("127.0.0.1");
+        }
+        if kind == Kind::Sqlite || self.kind == Kind::Sqlite {
+            self.fields[4] = LineEdit::new(""); // a file is no database's name
+        }
+        self.field = if kind == Kind::Sqlite { 4 } else { 0 };
+        (self.kind, self.source, self.edited, self.error) = (kind, Source::New, true, None);
+        cx.notify();
+    }
+
+    /// SQLite's file, from the system's dialog.
+    fn browse(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = picked.await else { return };
+            let Some(path) = paths.pop() else { return };
+            let _ = this.update(cx, |p, cx| {
+                if p.kind == Kind::Sqlite && matches!(p.conn, Conn::Off) {
+                    let short = p.project.as_deref().and_then(|dir| path.strip_prefix(dir).ok()).unwrap_or(&path);
+                    p.fields[4] = LineEdit::new(short.to_string_lossy());
+                    p.edited = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn set_tls(&mut self, tls: db::Tls, cx: &mut Context<Self>) {
@@ -240,15 +301,16 @@ impl DbPanel {
             return;
         }
         let t = match self.target() {
-            Ok(t) if !t.host.is_empty() => t,
+            Ok(t) if t.kind == Kind::Sqlite && t.db.is_empty() => return self.fail("File: required".into(), cx),
+            Ok(t) if t.kind == Kind::Sqlite || !t.host.is_empty() => t,
             Ok(_) => return self.fail("Host: required".into(), cx),
             Err(e) => return self.fail(e, cx),
         };
         (self.conn, self.error) = (Conn::Connecting, None);
         cx.notify();
-        let wanted = t.db.clone();
         // The saved connection's password, unless one was typed over it.
-        let key = (matches!(self.source, Source::Saved(_)) && t.pass.is_empty()).then(|| db::Saved::of(&t).key());
+        let key = (matches!(self.source, Source::Saved(_)) && t.pass.is_empty() && t.kind != Kind::Sqlite)
+            .then(|| db::Saved::of(&t).key());
         // A WSL project tunnels with the distro's ssh (its keys and config).
         let dir = self.project.clone();
         let root = dir.clone();
@@ -262,21 +324,28 @@ impl DbPanel {
                     if let Some(key) = key {
                         t.pass = crate::keyring::read(&key).await?.unwrap_or_default();
                     }
-                    let mut c = db::connect(&t, dir.as_deref())?;
+                    let mut c = db::open(&t, dir.as_deref())?;
                     let dbs = c.databases()?;
-                    Ok::<_, String>((c, dbs, t))
+                    // PostgreSQL's tree lists the schemas of the one database it's connected to.
+                    let wanted = if t.kind == Kind::MySql { t.db.clone() } else { c.database() };
+                    Ok::<_, String>((c, dbs, wanted, t))
                 })
                 .await;
             let _ = this.update(cx, |p, cx| match result {
-                Ok((c, dbs, t)) => {
-                    p.remember(root.as_deref(), env.as_ref(), read.as_deref(), &t, c.container.as_deref(), cx);
-                    let (stop, container) = (c.stop.clone(), c.container.clone());
+                Ok((c, dbs, wanted, t)) => {
+                    p.remember(root.as_deref(), env.as_ref(), read.as_deref(), &t, c.container(), cx);
+                    let (stop, container) = (c.halt(), c.container().map(String::from));
                     let label = match &container {
                         Some(name) => format!("{} in Docker ({name})", t.user),
                         None => db::Saved::of(&t).key(),
                     };
+                    // PostgreSQL's tree and editor name only the schema.
+                    let label = match t.kind {
+                        Kind::Postgres if !t.db.is_empty() => format!("{label} {}", t.db),
+                        _ => label,
+                    };
                     let client = Mutex::new(Some(c));
-                    p.conn = Conn::On(Arc::new(Link { client, stop, project: root, container, label }));
+                    p.conn = Conn::On(Arc::new(Link { client, stop, project: root, container, label, kind: t.kind }));
                     p.schemas = dbs.into_iter().map(|name| Schema { name, open: false, tables: None }).collect();
                     if let Some(i) = p.schemas.iter().position(|s| s.name == wanted) {
                         p.toggle(i, cx);
@@ -343,7 +412,7 @@ impl DbPanel {
             return;
         };
         self.saved = dbs;
-        if !used {
+        if !used && gone.kind != Kind::Sqlite {
             self.keyring("The password wasn't deleted", async move { crate::keyring::delete(&key).await }, cx);
         }
         if self.source == Source::Saved(gone.clone()) {
@@ -471,12 +540,10 @@ impl DbPanel {
     /// The header's Query: the editor, as it was left, in the expanded database (else the project's).
     fn new_query(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Conn::On(client) = &self.conn else { return };
-        let db = self
-            .schemas
-            .iter()
-            .find(|s| s.open)
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| self.fields[4].text.trim().to_string());
+        let db = self.schemas.iter().find(|s| s.open).map(|s| s.name.clone()).unwrap_or_else(|| match client.kind {
+            Kind::MySql => self.fields[4].text.trim().to_string(),
+            _ => String::new(),
+        });
         let (ws, client) = (self.workspace.clone(), client.clone());
         window.defer(cx, move |window, cx| {
             let _ = ws.update(cx, |w, cx| w.open_db_view(client, db, None, window, cx));
@@ -489,6 +556,7 @@ impl DbPanel {
         }
         let ks = &ev.keystroke;
         match ks.key.as_str() {
+            "tab" if self.kind == Kind::Sqlite => {} // one field
             "tab" => {
                 let n = FIELDS.len();
                 self.field = if ks.modifiers.shift { (self.field + n - 1) % n } else { (self.field + 1) % n };
@@ -517,14 +585,19 @@ impl DbPanel {
         let t = theme::get();
         let connecting = matches!(self.conn, Conn::Connecting);
         // Through SSH the data is encrypted on the way too.
-        let local = db::is_local(self.fields[0].text.trim()) || !self.fields[5].text.trim().is_empty();
+        let sqlite = self.kind == Kind::Sqlite;
+        let local = sqlite || db::is_local(self.fields[0].text.trim()) || !self.fields[5].text.trim().is_empty();
         let from_saved = matches!(self.source, Source::Saved(_));
         let source = match self.source {
             Source::Saved(_) => Some(("Saved", KEYRING_HINT)),
             Source::Env => Some((
                 ".env",
-                "Filled in from the project's .env. A Compose service name (like db) connects through Docker, its \
-                 port needn't be published.",
+                if self.kind == Kind::Sqlite {
+                    "Filled in from the project's .env."
+                } else {
+                    "Filled in from the project's .env. A Compose service name (like db) connects through Docker, its \
+                     port needn't be published."
+                },
             )),
             Source::New => None,
         };
@@ -548,7 +621,12 @@ impl DbPanel {
                     window.focus(&p.focus, cx);
                     cx.notify();
                 }))
-                .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(FIELDS[i]))
+                .child(
+                    div()
+                        .text_size(z(text_size::XS))
+                        .text_color(t.text.muted)
+                        .child(if i == 4 && self.kind == Kind::Sqlite { "File" } else { FIELDS[i] }),
+                )
                 .child(ui::text_input(
                     shown,
                     focused && self.field == i,
@@ -576,13 +654,7 @@ impl DbPanel {
             .items_center()
             .gap(z(space::SM))
             .child(ui::icon(icon::DATABASE, 14., t.text.muted))
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(t.text.primary)
-                    .child("MySQL / MariaDB"),
-            )
+            .child(div().flex_1().font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text.primary).child("Database"))
             .children(source.map(|(label, hint)| {
                 div()
                     .id("db-source")
@@ -604,23 +676,46 @@ impl DbPanel {
             .p(z(space::MD))
             .child(title)
             .children(self.connections(!connecting, cx))
-            .child(
-                div()
-                    .flex()
-                    .gap(z(space::SM))
-                    .child(div().flex_1().child(field(0, cx)))
-                    .child(div().w(z(80.)).child(field(1, cx))),
-            )
-            .child(field(2, cx))
-            .child(field(3, cx))
-            .child(field(4, cx))
-            .child(div().flex().flex_col().gap(z(space::XS)).child(field(5, cx)).child(
-                div().text_size(z(text_size::XS)).text_color(t.text.dim).child(
-                    "Optional: user@server or a ~/.ssh/config host. Host and Port above are then as that server \
+            .child(self.kinds(!connecting, cx))
+            .when(sqlite, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap(z(space::SM))
+                        .child(div().flex_1().min_w_0().child(field(4, cx)))
+                        .child(
+                            ui::button("db-browse", "Browse…", false, !connecting).when(!connecting, |b| {
+                                b.on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.browse(cx)))
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(z(text_size::XS))
+                        .text_color(t.text.dim)
+                        .child("A path in the project, like database/database.sqlite, or an absolute one."),
+                )
+            })
+            .when(!sqlite, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(z(space::SM))
+                        .child(div().flex_1().child(field(0, cx)))
+                        .child(div().w(z(80.)).child(field(1, cx))),
+                )
+                .child(field(2, cx))
+                .child(field(3, cx))
+                .child(field(4, cx))
+                .child(div().flex().flex_col().gap(z(space::XS)).child(field(5, cx)).child(
+                    div().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                        "Optional: user@server or a ~/.ssh/config host. Host and Port above are then as that server \
                          sees them. Key or ssh-agent sign-in only.",
-                ),
-            ))
-            .child(self.tls_row(cx))
+                    ),
+                ))
+                .child(self.tls_row(cx))
+            })
             .when(!local && self.tls == db::Tls::Off, |d| {
                 d.child(notice(
                     icon::WARNING,
@@ -652,7 +747,11 @@ impl DbPanel {
     /// The project's connections (`.env`'s, the saved ones, a new one): a click fills the form. None: only a new one.
     fn connections(&self, enabled: bool, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let t = theme::get();
-        let saved = self.saved.iter().map(|s| (Source::Saved(s.clone()), s.key(), s.db.clone()));
+        let saved = self.saved.iter().map(|s| {
+            // A file's name says it all.
+            let note = if s.kind == Kind::Sqlite { String::new() } else { s.db.clone() };
+            (Source::Saved(s.clone()), s.key(), note)
+        });
         let env = self.env.as_ref().map(|e| (Source::Env, db::Saved::of(e).key(), ".env".to_string()));
         let mut rows: Vec<_> = env.into_iter().chain(saved).collect();
         if rows.is_empty() {
@@ -709,6 +808,35 @@ impl DbPanel {
                 }))
         });
         Some(div().flex().flex_col().children(rows))
+    }
+
+    fn kinds(&self, enabled: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = theme::get();
+        let kinds = [
+            (Kind::MySql, "MySQL", "MySQL or MariaDB"),
+            (Kind::Postgres, "PostgreSQL", "PostgreSQL"),
+            (Kind::Sqlite, "SQLite", "A SQLite file"),
+        ];
+        div().flex().p(z(2.)).rounded(z(radius::MD)).bg(t.bg.hover).children(kinds.into_iter().enumerate().map(
+            |(i, (kind, label, hint))| {
+                let on = kind == self.kind;
+                div()
+                    .id(("db-kind", i))
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .py(z(space::XS))
+                    .rounded(z(radius::SM))
+                    .text_size(z(text_size::XS))
+                    .text_color(if on { t.text.primary } else { t.text.muted })
+                    .when(on, |d| d.bg(t.bg.selected))
+                    .when(enabled, |d| d.cursor_pointer())
+                    .when(!enabled, |d| d.cursor_not_allowed())
+                    .tooltip(tip(hint))
+                    .child(label)
+                    .when(enabled, |d| d.on_click(cx.listener(move |p, _: &ClickEvent, _, cx| p.set_kind(kind, cx))))
+            },
+        ))
     }
 
     /// Encrypt (TLS) and, with it, Verify certificate: two checkboxes.
@@ -855,7 +983,8 @@ impl Render for DbPanel {
             .border_color(t.border.subtle)
             .child(div().size(z(7.)).rounded_full().bg(t.state.done))
             .when(
-                !db::is_local(&target.host)
+                target.kind != Kind::Sqlite
+                    && !db::is_local(&target.host)
                     && container.is_none()
                     && target.ssh.is_empty()
                     && target.tls == db::Tls::Off,
@@ -869,11 +998,7 @@ impl Render for DbPanel {
                 },
             )
             .child({
-                let label = match (target.ssh.as_str(), &container) {
-                    ("", Some(name)) => format!("{} in Docker ({name})", target.user),
-                    ("", None) => format!("{}@{}:{}", target.user, target.host, target.port),
-                    (ssh, _) => format!("{}@{}:{} via {ssh}", target.user, target.host, target.port),
-                };
+                let label = link.label.clone();
                 div()
                     .id("db-target")
                     .flex_1()
@@ -889,7 +1014,7 @@ impl Render for DbPanel {
                     .child(label)
             })
             .child(
-                icon_button("db-refresh", icon::REFRESH, "Refresh databases and tables")
+                icon_button("db-refresh", icon::REFRESH, "Refresh the list of tables")
                     .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.refresh(cx))),
             )
             .child(
@@ -1058,7 +1183,7 @@ impl TableView {
         let Some(table) = self.table.take() else { return };
         self.mode = Mode::Rows;
         self.filtering = false;
-        let sql = format!("SELECT * FROM {} LIMIT 100", db::quote(&table));
+        let sql = format!("SELECT * FROM {} LIMIT 100", db::quote(self.client.kind, &table));
         self.query = Some(area(&sql));
         // Typing here replaces the draft.
         self.change_sql(|s| s.push(&s.draft.clone()), cx);
@@ -1147,7 +1272,7 @@ impl TableView {
     /// Runs the statement at the cursor.
     fn run(&mut self, cx: &mut Context<Self>) {
         let Some(area) = &self.query else { return };
-        let Some(range) = db::statement_at(&area.text, area.cursor()) else { return };
+        let Some(range) = db::statement_at(self.client.kind, &area.text, area.cursor()) else { return };
         let sql = area.text[range].to_string();
         if self.settling {
             return;
@@ -1264,13 +1389,13 @@ impl TableView {
         match self.mode {
             Mode::Rows => {
                 let view = self.view.clone();
-                let sql = db::page_sql(&self.db, &table, &[], &view, &[], offset);
+                let sql = db::page_sql(self.client.kind, &self.db, &table, &[], &view, &[], offset);
                 self.fetch(sql, cx, move |c, db, sql| c.page(db, &table, &view, offset, sql), offset)
             }
             Mode::Columns | Mode::Indexes => {
                 let sql = match self.mode {
-                    Mode::Columns => db::columns_sql(&self.db, &table),
-                    _ => db::indexes_sql(&self.db, &table),
+                    Mode::Columns => db::columns_sql(self.client.kind, &self.db, &table),
+                    _ => db::indexes_sql(self.client.kind, &self.db, &table),
                 };
                 self.fetch(sql, cx, |c, _, sql| c.query("", sql), self.offset)
             }
@@ -1376,7 +1501,7 @@ impl TableView {
         &mut self,
         sql: String,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut db::Client, &str, &mut String) -> Result<db::Page, String> + Send + 'static,
+        f: impl FnOnce(&mut dyn db::Db, &str, &mut String) -> Result<db::Page, String> + Send + 'static,
         offset: usize,
     ) {
         self.stop_job(cx); // replaced by this one
@@ -1391,7 +1516,7 @@ impl TableView {
                     let mut sql = sql;
                     let (mut waits, mut writes_in) = (false, String::new());
                     let page = with(&client, |c| {
-                        c.job = job.clone();
+                        c.set_job(job.clone());
                         let page = f(c, &db, &mut sql);
                         waits = c.waits(&job);
                         if page.as_ref().is_err_and(|e| e == db::WRITES) {
@@ -1441,7 +1566,7 @@ impl TableView {
     /// The statement and its result (or error) into the session's Claude prompt.
     fn send(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(raw) = &self.raw else { return };
-        let text = db::prompt(&self.db, &self.ran, raw);
+        let text = db::prompt(self.client.kind, &self.db, &self.ran, raw);
         let ws = self.workspace.clone();
         window.defer(cx, move |window, cx| {
             let _ = ws.update(cx, |w, cx| w.send_to_claude(text, window, cx));
@@ -1565,7 +1690,13 @@ impl TableView {
             Some(n) => format!("{n} rows changed, not committed yet"),
             None => "The statement ran, not committed yet".to_string(),
         };
-        let hint = format!("Rolled back by itself in {left} s, or when this closes. Until then the rows stay locked.");
+        let hint = format!(
+            "Rolled back by itself in {left} s, or when this closes. Until then {}.",
+            match self.client.kind {
+                Kind::Sqlite => "no other program can write to the file",
+                _ => "the rows stay locked",
+            }
+        );
         Some(
             div()
                 .flex()
@@ -1621,6 +1752,7 @@ impl TableView {
             _ => "Run it",
         };
         let place = match db.as_str() {
+            _ if self.client.kind == Kind::Sqlite => self.client.label.clone(),
             "" => self.client.label.clone(),
             db => format!("{db} on {}", self.client.label),
         };
@@ -1657,10 +1789,12 @@ impl TableView {
                     .child(sql.clone()),
             )
             .children(
-                db::write_warning(sql)
+                db::write_warning(self.client.kind, sql)
                     .map(|w| div().text_color(color).font_weight(gpui::FontWeight::SEMIBOLD).child(w)),
             )
-            .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(db::undo_hint(sql)))
+            .child(
+                div().text_size(z(text_size::XS)).text_color(t.text.muted).child(db::undo_hint(self.client.kind, sql)),
+            )
             .child(
                 div()
                     .flex()
