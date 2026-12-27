@@ -35,8 +35,8 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
   reloads, or asks when you have unsaved edits), with completion (Godot's language server for `.gd` files, words
   from the file elsewhere) and search in files. Pictures, PDFs, Markdown and CSV open as previews: zoomable images
   (and image diffs side by side), PDF pages, rendered Markdown and CSV tables (their text, and an SVG's, a click away).
-- **Database:** browse a MySQL or MariaDB database (connection from the project's `.env`, or the last one you
-  used there, its password in the OS keyring): its databases, tables, and a table's rows, columns and indexes over
+- **Database:** browse a MySQL or MariaDB database (connections from the project's `.env` and the ones you
+  used there, their passwords in the OS keyring): its databases, tables, and a table's rows, columns and indexes over
   the terminal, rows a page at a time, sorted and filtered by the server; a SQL editor with a history, whose statement
   and result Send to Claude pastes into Claude's prompt. Read-only, connects only on a click; TLS for servers that aren't local, or an SSH tunnel through the
   system `ssh`. A Compose service or a container needs no published port.
