@@ -786,8 +786,29 @@ impl Workspace {
         }
     }
 
-    /// A saved host removed from the Connect… dialog.
-    pub(crate) fn forget_host(&mut self, host: &str, cx: &mut Context<Self>) {
+    /// Whether forgetting the host asks first: it has something saved that can't be had back.
+    pub(crate) fn forget_asks(&self, host: &str) -> bool {
+        self.remote_projects.get(host).is_some_and(|p| forgets(p).is_some())
+    }
+
+    /// Forget, in the settings or the Connect… dialog.
+    pub(crate) fn ask_forget_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(body) = self.remote_projects.get(host).and_then(forgets) else {
+            return self.forget_host(host, cx);
+        };
+        self.modal = Some(Modal::Confirm {
+            title: format!("Forget {}?", self.host_name(host)),
+            body,
+            files: Vec::new(),
+            ok: "Forget",
+            danger: true,
+            then: Then::ForgetHost(host.to_string()),
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn forget_host(&mut self, host: &str, cx: &mut Context<Self>) {
         self.remote_hosts.retain(|h| h != host);
         self.remote_names.remove(host);
         // Its database connections, their passwords, and the SQL history.
@@ -2112,12 +2133,10 @@ impl Workspace {
                         .group_hover(gname, |s| s.opacity(1.))
                         .hover(|s| s.bg(t.bg.selected))
                         .child(ui::icon(icon::CLOSE, 12., t.text.muted))
-                        .tooltip(ui::tip(
-                            "Forget this host; its saved database connections, their passwords and SQL history go too",
-                        ))
-                        .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                        .tooltip(ui::tip(if self.forget_asks(h) { "Forget this host…" } else { "Forget this host" }))
+                        .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
-                            w.forget_host(&gone, cx);
+                            w.ask_forget_host(&gone, window, cx);
                         })),
                 )
                 .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
@@ -2176,8 +2195,37 @@ impl Workspace {
     }
 }
 
+/// What is deleted for good with a host whose projects are `p`. None: nothing.
+fn forgets(p: &crate::projects::Projects) -> Option<String> {
+    let dbs = match p.0.iter().map(|p| p.dbs.iter().count()).sum() {
+        0 => None,
+        1 => Some("1 saved database connection and its password".to_string()),
+        n => Some(format!("{n} saved database connections and their passwords")),
+    };
+    let sql = p.0.iter().any(|p| p.sql != Default::default()).then(|| "the SQL history".to_string());
+    let what: Vec<String> = dbs.into_iter().chain(sql).collect();
+    (!what.is_empty()).then(|| {
+        format!("This also deletes what is saved for its projects: {}. It can't be undone.", what.join(", and "))
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forgetting_a_host_says_what_goes_with_it() {
+        use crate::projects::{Project, Projects};
+        let says = |p: Vec<Project>| super::forgets(&Projects(p));
+        assert_eq!(says(vec![Project::default()]), None);
+        let mut db = Project::default();
+        db.dbs.used(Some(crate::db::Saved { host: "a".into(), ..Default::default() }));
+        assert!(says(vec![db.clone()]).unwrap().contains("1 saved database connection and its password."));
+        db.dbs.used(Some(crate::db::Saved { host: "b".into(), ..Default::default() }));
+        let mut sql = Project::default();
+        sql.sql.push("SELECT 1");
+        assert!(says(vec![sql.clone()]).unwrap().contains(": the SQL history."));
+        assert!(says(vec![db, sql]).unwrap().contains("2 saved database connections and their passwords, and the SQL"));
+    }
+
     #[test]
     fn saved_hosts_are_latest_first_and_once() {
         let mut h = Vec::new();

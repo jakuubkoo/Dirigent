@@ -12,6 +12,8 @@ All notable changes to Dirigent are recorded here. The format follows
   statement runs in when none is expanded.
 - Database panel, SQLite: a database file created after the panel was opened (a first migration) connects right away,
   without another click on `.env`.
+- Remote mode: Forget on a host asks first when its database connections, their passwords or its SQL history would go
+  with it.
 
 ## [0.8.1] - 2026-12-27
 
