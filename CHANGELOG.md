@@ -10,6 +10,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 - Database panel, PostgreSQL: the schema in Prisma's `DATABASE_URL` (`?schema=`) is the one that opens, and the one a
   statement runs in when none is expanded.
+- Database panel, SQLite: a database file created after the panel was opened (a first migration) connects right away,
+  without another click on `.env`.
 
 ## [0.8.1] - 2026-12-27
 

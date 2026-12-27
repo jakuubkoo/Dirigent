@@ -383,13 +383,24 @@ impl DbPanel {
         // A WSL project tunnels with the distro's ssh (its keys and config).
         let root = self.project.clone();
         let dir = root.as_ref().map(|at| at.dir.clone());
+        // `.env` names a file that may not have been there when it was read (a first migration): looked for again.
+        let find = self.source == Source::Env && !self.edited && t.kind == Kind::Sqlite;
         // Another project may be active once it's connected.
-        let (env, read) = (self.env.clone(), key.clone());
+        let (mut env, read) = (self.env.clone(), key.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let mut t = t;
+                    if let (true, Some(dir)) = (find, &dir) {
+                        let now = match &line {
+                            None => db::from_project(dir),
+                            Some(line) => line.env(dir),
+                        };
+                        if let Some(now) = now.filter(|n| n.kind == Kind::Sqlite) {
+                            t.db = now.db;
+                        }
+                    }
                     if let Some(key) = key {
                         t.pass = crate::keyring::read(&key).await?.unwrap_or_default();
                     }
@@ -405,6 +416,13 @@ impl DbPanel {
                 .await;
             let _ = this.update(cx, |p, cx| match result {
                 Ok((c, dbs, wanted, t)) => {
+                    if find {
+                        env = Some(t.clone());
+                        if p.project == root && !p.edited {
+                            p.env = env.clone();
+                            p.fields[4] = LineEdit::new(t.db.as_str());
+                        }
+                    }
                     p.remember(root.as_ref(), env.as_ref(), read.as_deref(), &t, c.container(), cx);
                     let (stop, container) = (c.halt(), c.container().map(String::from));
                     let label = match &container {
