@@ -116,6 +116,9 @@ fn main() {
     if from_finder {
         mac::adopt_login_path(); // still single-threaded
     }
+    if cmd.headless && !cfg!(target_os = "linux") {
+        fail(2, "--headless needs Linux (on Windows, run it inside WSL)".into());
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|e| fail(1, format!("no current directory: {e}")));
     let req = cli::request(&cmd, &cwd, token).unwrap_or_else(|e| fail(1, e));
     let state_path = persist::path();
@@ -127,7 +130,15 @@ fn main() {
         Ok(cli::Sent::NotRunning) => {}
         Err(e) => fail(1, e),
     };
-    send(&req);
+    let taken = || fail(1, "Dirigent runs already; quit it first to run it without a window".into());
+    match cmd.headless {
+        true => match cli::running(&sock) {
+            Ok(true) => taken(),
+            Ok(false) => {}
+            Err(e) => fail(1, e),
+        },
+        false => send(&req),
+    }
     // We are the app (not a request to a running one): two installs side by side get a hint, in the terminal and
     // the log.
     if let (Ok(exe), Some(home)) = (std::env::current_exe(), std::env::var_os("HOME").map(PathBuf::from)) {
@@ -138,8 +149,9 @@ fn main() {
             eprintln!("{hint}");
         }
     }
+    // Without a window it stays in the foreground, as a server does: Ctrl+C is how to stop it.
     #[cfg(unix)]
-    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+    if !cmd.headless && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         // Started from a terminal: the app runs on its own (own process group, output to a log), the shell returns.
         detach(&state_path);
     }
@@ -152,10 +164,16 @@ fn main() {
     }
     let listener = match cli::bind(&sock) {
         Ok(l) => Some(l),
+        // Another instance started meanwhile.
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            send(&req); // another instance started meanwhile
+            if cmd.headless {
+                taken();
+            }
+            send(&req);
             None
         }
+        // Nobody could reach it.
+        Err(e) if cmd.headless => fail(1, format!("no single-instance socket ({}): {e}", sock.display())),
         Err(e) => {
             eprintln!("dirigent: no single-instance socket ({}): {e}", sock.display());
             None
@@ -166,7 +184,7 @@ fn main() {
     if listener.is_some() {
         persist::sweep_scrollback();
     }
-    let launch = cli::Launch { req, listener, sock };
+    let launch = cli::Launch { req, listener, sock, headless: cmd.headless };
     perf::process_started();
     // The only synchronous file IO: a small file, read before any window exists.
     let state_path = persist::path();
@@ -202,7 +220,23 @@ fn main() {
     ));
     theme::set_fonts(&s.ui_font, &s.mono_font);
     loaded.parsed.notes.extend(theme::notes(&loaded.themes, &loaded.parsed.settings.theme));
-    gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
+    let app = if cmd.headless { gpui_platform::headless() } else { gpui_platform::application() };
+    app.with_assets(assets::Assets).run(move |cx: &mut App| {
+        #[cfg(target_os = "linux")]
+        if cmd.headless {
+            // No window to close: a service manager's stop (SIGTERM) or Ctrl+C quits as that does, the state saved.
+            match stop_signals() {
+                Ok(stop) => cx
+                    .spawn(async move |cx| {
+                        if stop.recv().await.is_ok() {
+                            cx.update(|cx| cx.quit());
+                        }
+                    })
+                    .detach(),
+                Err(e) => eprintln!("dirigent: SIGTERM won't save the state: {e}"),
+            }
+            eprintln!("dirigent: running without a window");
+        }
         // Toasts are shown under this AppUserModelID (gpui registers its display name under HKCU on the first one).
         #[cfg(windows)]
         cx.set_app_identity("dev.dirigent.Dirigent", "Dirigent");
@@ -286,6 +320,35 @@ fn ui_owner(window: &gpui::Window) {
     {
         git::write::set_ui_owner(w.hwnd.get());
     }
+}
+
+/// Tells when SIGTERM, SIGINT or SIGHUP (its terminal closed) arrives. The handler only writes a byte to a socket a thread waits on; programs
+/// started here get the default handling back (exec resets handlers, not a blocked mask).
+#[cfg(target_os = "linux")]
+fn stop_signals() -> std::io::Result<async_channel::Receiver<()>> {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static WAKE: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn on_signal(_: libc::c_int) {
+        // SAFETY: write(2) is async-signal-safe; the descriptor is never closed.
+        unsafe { libc::write(WAKE.load(Ordering::Relaxed), [1u8].as_ptr().cast(), 1) };
+    }
+    let (mut woken, wake) = std::os::unix::net::UnixStream::pair()?;
+    WAKE.store(wake.into_raw_fd(), Ordering::Relaxed);
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::Builder::new().name("signals".into()).spawn(move || {
+        if woken.read_exact(&mut [0]).is_ok() {
+            let _ = tx.send_blocking(());
+        }
+    })?;
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: a handler that does nothing but the write above.
+        if unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) } == libc::SIG_ERR {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(rx)
 }
 
 /// Re-runs this binary detached (own process group: Ctrl+C or closing the terminal don't reach it), stdout/stderr

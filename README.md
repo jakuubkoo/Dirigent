@@ -40,6 +40,8 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
   the terminal, rows a page at a time, sorted and filtered by the server; a SQL editor with a history, whose statement
   and result Send to Claude pastes into Claude's prompt. Read-only until you confirm a statement that does more, connects only on a click; TLS for servers that aren't local, or an SSH tunnel through the
   system `ssh`. A Compose service or a container needs no published port.
+- **Remote:** show and drive the sessions of Dirigent on other machines over your own `ssh`, several at once, also on a
+  server without a display (`dirigent --headless`), see [docs/remote.md](docs/remote.md).
 - **Layout:** two docks around the terminal; Sessions, Files, Changes, Search and Database go in either one (drag a
   tab to the other dock, or right click it). Settings → Layout sets docks and widths, and resets them.
 - **Settings:** a searchable page (Ctrl+,) over `settings.json`; hand edits of the file apply live.

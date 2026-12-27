@@ -55,6 +55,8 @@ pub struct TerminalView {
     /// rubout of readline, zsh, fish, vim and Claude Code (^H deletes one character there). A Windows shell keeps
     /// ^H, which ConPTY hands on as Ctrl+Backspace (PSReadLine deletes a word).
     pub(crate) unix: bool,
+    /// Shows a session on another machine: an image in the clipboard here is sent there.
+    pub(crate) host: bool,
     /// The program in the terminal's foreground (`Session::foreground_name`), looked at on each wakeup: the name an
     /// extra terminal's tab shows.
     pub(crate) proc_name: Option<String>,
@@ -193,6 +195,7 @@ impl TerminalView {
         let proc_name = session.foreground_name();
         Self {
             unix: cfg!(unix),
+            host: false,
             session,
             focus: cx.focus_handle(),
             metrics,
@@ -330,6 +333,11 @@ impl TerminalView {
             } else {
                 self.paste_clipboard(cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+        // A host's session: Claude there would look for the image in that machine's clipboard.
+        if m.control && !m.shift && !m.alt && ks.key.eq_ignore_ascii_case("v") && self.paste_image(cx) {
             cx.stop_propagation();
             return;
         }
@@ -494,7 +502,20 @@ impl TerminalView {
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
             self.paste(&text, cx);
+        } else {
+            self.paste_image(cx);
         }
+    }
+
+    /// A clipboard with an image and no text, in a host's session: the image goes there.
+    fn paste_image(&mut self, cx: &mut Context<Self>) -> bool {
+        let clip = self.host.then(|| cx.read_from_clipboard()).flatten().filter(|c| c.text().is_none());
+        let image = clip.into_iter().flat_map(|c| c.into_entries()).find_map(|e| match e {
+            gpui::ClipboardEntry::Image(i) => Some(i.bytes),
+            _ => None,
+        });
+        let Some(bytes) = image else { return false };
+        self.workspace.update(cx, |w, cx| w.remote_paste_image(bytes, cx)).is_ok()
     }
 
     fn paste_primary(&mut self, cx: &mut Context<Self>) {

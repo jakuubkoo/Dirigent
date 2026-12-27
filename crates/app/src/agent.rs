@@ -747,16 +747,16 @@ pub fn args_file(tab: usize) -> PathBuf {
     runtime_dir().join(format!("args-{tab}-{nanos}.json"))
 }
 
-/// Writes a first prompt or the flags file for the shim (only you can read it, never over an existing file).
-/// Blocking: call off the UI thread.
-pub fn write_prompt(path: &Path, prompt: &str) -> std::io::Result<()> {
+/// Writes a first prompt or the flags file for the shim, or a pasted image (only you can read it, never over an
+/// existing file). Blocking: call off the UI thread.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     // Windows: the runtime dir is in your profile's temp dir, which only you can read.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(path)?.write_all(prompt.as_bytes())
+    o.open(path)?.write_all(bytes)
 }
 
 /// zsh startup wrappers: each sources the user's own file, then (rc/login) puts the shim dir first in `path` and
@@ -1264,14 +1264,14 @@ mod tests {
                     .unwrap();
                 String::from_utf8(out.stdout).unwrap()
             };
-            write_prompt(&file, prompt).unwrap();
+            write_private(&file, prompt.as_bytes()).unwrap();
             assert_eq!(run(), format!("[--model][a b][--effort][high][--][{prompt}]{{unset}}"), "{shell}");
             assert!(!file.exists(), "{shell}: deleted once read");
             assert_eq!(run(), "[--model][a b][--effort][high]{unset}", "{shell}: again (history): no prompt, no error");
             ran += 1;
         }
         assert!(ran > 0, "no shell to test with");
-        assert!(write_prompt(&file, "x").is_ok() && write_prompt(&file, "y").is_err(), "never overwrites");
+        assert!(write_private(&file, b"x").is_ok() && write_private(&file, b"y").is_err(), "never overwrites");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1506,8 +1506,8 @@ mod tests {
         for (n, shell) in shells.into_iter().enumerate() {
             let out = d.join(format!("out-{shell:?}.txt"));
             let (prompt_file, args_file) = (d.join(format!("prompt-{n}.txt")), d.join(format!("args-{n}.json")));
-            write_prompt(&prompt_file, prompt).unwrap();
-            write_prompt(&args_file, &serde_json::to_string(&flags).unwrap()).unwrap();
+            write_private(&prompt_file, prompt.as_bytes()).unwrap();
+            write_private(&args_file, serde_json::to_string(&flags).unwrap().as_bytes()).unwrap();
             let mut cmd = crate::shell::command(shell);
             cmd.env("PATH", path.as_ref().unwrap());
             cmd.env("DIRIGENT_BIN", &shim);

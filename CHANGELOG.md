@@ -29,6 +29,15 @@ All notable changes to Dirigent are recorded here. The format follows
   Prisma's `file:`, Laravel's `DB_CONNECTION`), tables, sort and filter, the SQL editor, cancel, and writes that wait for
   Commit or Roll back, `DROP` and `ALTER` included. PostgreSQL also goes through SSH and Docker; its tree lists the
   schemas of the connected database. A SQLite file is opened read-only until you confirm a write.
+- Remote mode, several machines at once (#121): the server tab lists the sessions of every connected machine, and all of
+  them connect again at the next start. "Connect another machine…" is under the list.
+- Remote mode, a host without a window (#121): `dirigent --headless` runs on a Linux machine nobody is logged in to, no
+  display needed. See [docs/remote.md](docs/remote.md), with a systemd unit.
+- Remote mode, discard changes (#121): the trash button on a changed file puts it back on the host, after asking.
+- Remote mode, rename a session (#121): its pencil in the Sessions panel, or F2 while it is shown. An empty name brings
+  the automatic one back.
+- Remote mode, paste an image (#121): Ctrl+V with an image in the clipboard sends it to the host and pastes its path into
+  the session, where Claude reads it.
 
 ### Changed
 
@@ -49,6 +58,7 @@ All notable changes to Dirigent are recorded here. The format follows
 
 - SQL editor (#99): a typed `SET SESSION TRANSACTION READ WRITE` or `START TRANSACTION READ WRITE` no longer lets the
   next statement write. Each statement runs in its own read-only transaction, rolled back after it.
+- Remote mode (#121): Ctrl+Shift+W while a host's session is shown closes that one; it closed the local session behind it.
 - Comments in SQL have their color (`.sql` files in the editor, previews and diffs too).
 
 ## [0.8.0] - 2026-12-27

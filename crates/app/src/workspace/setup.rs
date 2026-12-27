@@ -324,8 +324,8 @@ impl Workspace {
                 if waiting {
                     self.modal = None;
                 }
-                self.show_remote(true, window, cx);
                 self.remote_attach(tab, cx);
+                self.show_remote(true, window, cx);
             }
             Err(e) => {
                 if waiting && let Some(Modal::Setup(s)) = &mut self.modal {
