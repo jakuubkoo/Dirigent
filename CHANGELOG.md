@@ -16,11 +16,6 @@ All notable changes to Dirigent are recorded here. The format follows
   text, where each element is, a screenshot and, when the framework's dev build tells, its component and source file; on
   request its CSS and HTML, too.
 
-### Fixed
-
-- Database panel: Send to Claude no longer pastes into a shell that Claude left behind (suspended or ended unseen), where
-  each line would have run; it says so instead.
-
 ## [0.8.2] - 2026-12-27
 
 ### Fixed

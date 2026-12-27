@@ -4488,8 +4488,9 @@ impl Workspace {
     }
 
     /// The Database view's Send to Claude: `text` into the session's Claude prompt, then back to the terminal.
-    /// False: it couldn't take it (the status bar says why).
-    pub fn send_to_claude(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// False: it couldn't take it (the status bar says why). `foreign`: a web page wrote some of it, so only into a
+    /// program that asked for bracketed paste: in a shell Claude left behind each line would run.
+    pub fn send_to_claude(&mut self, text: String, foreign: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // The session behind the view is a host's.
         let host = self.remote.as_ref().filter(|r| r.shown);
         let theirs = host.map(|r| {
@@ -4519,8 +4520,9 @@ impl Workspace {
             _ if self.active >= self.tabs.len() => return false,
             _ => self.ensure_spawned(self.active, window, cx),
         };
-        // Only into Claude's prompt: in a shell left behind by it each line of the text would run.
-        if !view.update(cx, |v, cx| v.paste_bracketed(&text, cx)) {
+        if !foreign {
+            view.update(cx, |v, cx| v.paste(&text, cx));
+        } else if !view.update(cx, |v, cx| v.paste_bracketed(&text, cx)) {
             self.flash("Claude isn't at its prompt in this session".into(), cx);
             return false;
         }
@@ -4585,7 +4587,7 @@ impl Workspace {
                     with.join(", ")
                 ));
             }
-            if self.send_to_claude(text, window, cx) {
+            if self.send_to_claude(text, true, window, cx) {
                 if takes && !with.is_empty() {
                     self.remote_paste_images(notes.into_iter().filter_map(|n| n.shot).collect(), cx);
                 }
@@ -4607,7 +4609,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let text = saved.await;
             let _ = this.update_in(cx, |w, window, cx| {
-                if w.send_to_claude(text, window, cx) {
+                if w.send_to_claude(text, true, window, cx) {
                     sent(w, cx);
                 }
             });

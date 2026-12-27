@@ -589,7 +589,12 @@ impl BrowserView {
                 if !first && came.elapsed() > Duration::from_millis(20) {
                     self.settle = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(200)).await;
-                        let _ = this.update(cx, |v, _| v.cast());
+                        let _ = this.update(cx, |v, _| {
+                            // Nobody sees the window: `render` asks anew.
+                            if v.undrawn < UNDRAWN {
+                                v.cast();
+                            }
+                        });
                     }));
                 }
                 if let Some(image) = image {
