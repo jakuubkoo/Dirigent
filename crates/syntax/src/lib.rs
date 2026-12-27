@@ -312,7 +312,8 @@ fn queries_raw(lang: Lang) -> (String, &'static str, &'static str) {
             (tree_sitter_md::HIGHLIGHT_QUERY_INLINE.into(), tree_sitter_md::INJECTION_QUERY_INLINE, "")
         }
         Lang::Bash => (tree_sitter_bash::HIGHLIGHT_QUERY.into(), "", ""),
-        Lang::Sql => (tree_sitter_sequel::HIGHLIGHTS_QUERY.into(), "", ""),
+        // `(comment) @comment @spell`: the second capture wins and has no color.
+        Lang::Sql => (tree_sitter_sequel::HIGHLIGHTS_QUERY.replace(" @spell", ""), "", ""),
         Lang::Dockerfile => {
             (tree_sitter_containerfile::HIGHLIGHTS_QUERY.into(), tree_sitter_containerfile::INJECTIONS_QUERY, "")
         }
@@ -618,6 +619,7 @@ mod tests {
             (Lang::Markdown, "# Title\n", "Title", Class::Keyword),
             (Lang::Bash, "if true; then echo hi; fi", "if", Class::Keyword),
             (Lang::Sql, "SELECT a FROM t WHERE b = 1;", "SELECT", Class::Keyword),
+            (Lang::Sql, "-- note\nSELECT 1;", "-- note", Class::Comment),
             (Lang::Dockerfile, "FROM alpine\nRUN echo hi", "FROM", Class::Keyword),
             (Lang::Cpp, "int main() { return 0; }", "return", Class::Keyword),
             (Lang::Twig, "{% if user %}{{ user.name }}{% endif %}", "if", Class::Keyword),

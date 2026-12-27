@@ -491,18 +491,46 @@ impl Client {
         self.run(sql, PAGE)
     }
 
-    /// A typed statement, in `db` (empty: none chosen). Writes fail: the session is read-only. Keeps the first
-    /// `QUERY_ROWS` rows of the first result.
+    /// A typed statement (the first one in `sql`), in `db` (empty: none chosen). Keeps the first `QUERY_ROWS` rows
+    /// of the first result; the server stops a SELECT without its own LIMIT there.
+    ///
+    /// Writes fail: it runs in its own read-only transaction, rolled back after it. The session's own setting isn't
+    /// enough, a typed `SET SESSION TRANSACTION READ WRITE` turns it off: it can't change the transaction it runs in,
+    /// and is undone before the next statement. What's left: a CALL of a procedure that itself commits and starts a
+    /// `READ WRITE` transaction (only a user without write rights stops that).
     pub fn query(&mut self, db: &str, sql: &str) -> Result<Page, String> {
         if !db.is_empty() {
             self.conn.query_drop(format!("USE {}", quote(db))).map_err(|e| clean(e, &self.pass))?;
         }
-        self.run(sql, QUERY_ROWS)
+        // The driver lets several statements through at once, and a second one could end the transaction.
+        let sql = statement_at(sql, 0).map_or("", |r| &sql[r]);
+        if runs_hidden_sql(sql) {
+            return Err(
+                "EXECUTE and statements starting with /*! don't run here: they could get around read-only".into()
+            );
+        }
+        let limit = format!("SET SESSION sql_select_limit = {}", QUERY_ROWS + 1);
+        for setup in [
+            // What an earlier statement may have changed. The charset and the backslash mode: the server has to see
+            // the same single statement as `statement_at`.
+            "SET NAMES utf8mb4",
+            "SET SESSION autocommit = 1, sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')",
+            "SET SESSION TRANSACTION READ ONLY",
+            // One more than shown, for `more`. Only around typed statements: the table list must not be cut.
+            &limit,
+            "START TRANSACTION READ ONLY",
+        ] {
+            self.conn.query_drop(setup).map_err(|e| clean(e, &self.pass))?;
+        }
+        let page = self.run(sql, QUERY_ROWS);
+        let _ = self.conn.query_drop("ROLLBACK");
+        let _ = self.conn.query_drop("SET SESSION sql_select_limit = DEFAULT");
+        page
     }
 
     /// Plain text protocol: every cell arrives as text. Reads `cap` rows and one more (for `more`).
-    /// ponytail: the rest of a bigger result is still read off the wire and dropped (the statement timeout bounds
-    /// it); cancel the query (KILL QUERY on a second connection) if that gets slow.
+    /// ponytail: the rest of a bigger result (a typed LIMIT above `cap`, SHOW) is still read off the wire and
+    /// dropped (the statement timeout bounds it); cancel the query (KILL QUERY on a second connection) if that gets slow.
     fn run(&mut self, sql: &str, cap: usize) -> Result<Page, String> {
         let mut result = self.conn.query_iter(sql).map_err(|e| clean(e, &self.pass))?;
         let cols = result.columns();
@@ -522,6 +550,69 @@ impl Client {
         rows.truncate(cap);
         Ok(Page { columns, numeric, rows, more })
     }
+}
+
+/// The statement at byte offset `cursor` (without its `;` and the comments before it). Right after a `;`, or in
+/// the rest of its line, that's the statement it ends; past the last statement, the last one. None: only comments
+/// and spaces. Semicolons in strings, quoted names and comments don't count.
+/// ponytail: no DELIMITER and no BEGIN … END bodies (creating routines is a write, refused here anyway).
+pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+    let b = sql.as_bytes();
+    let find = |from: usize, end: &str| sql[from..].find(end).map_or(b.len(), |i| from + i + end.len());
+    let mut last = None;
+    // The first byte of the current statement that isn't a space or a comment.
+    let mut start = None;
+    let mut i = 0;
+    while i <= b.len() {
+        let rest = &b[i..];
+        if rest.is_empty() || rest[0] == b';' {
+            if let Some(s) = start.take() {
+                // The cursor is before this statement, on the line where the previous one ended.
+                let after_last = last.as_ref().is_some_and(|l: &std::ops::Range<usize>| {
+                    cursor < s && !sql[l.end..cursor].contains('\n') && sql[cursor..s].contains('\n')
+                });
+                if after_last {
+                    return last;
+                }
+                last = Some(s..s + sql[s..i].trim_end().len());
+                if cursor <= i + 1 {
+                    return last;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // `--` starts a comment only before a space (`1--1` is arithmetic); `/*!` and MariaDB's `/*M!` run, so
+        // they're no comments.
+        let dashes = rest.starts_with(b"--") && rest.get(2).is_none_or(|c| c.is_ascii_whitespace());
+        if dashes || rest[0] == b'#' {
+            i = find(i, "\n");
+        } else if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") && !rest.starts_with(b"/*M!") {
+            i = find(i + 2, "*/");
+        } else if rest[0].is_ascii_whitespace() {
+            i += 1;
+        } else {
+            start.get_or_insert(i);
+            let quote = rest[0];
+            i += 1;
+            if matches!(quote, b'\'' | b'"' | b'`') {
+                // A doubled quote reads as two strings in a row: same result.
+                while i < b.len() && b[i] != quote {
+                    i += if b[i] == b'\\' && quote != b'`' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+            }
+        }
+    }
+    last
+}
+
+/// MariaDB's `EXECUTE IMMEDIATE '…'` (or a prepared one) can hold a whole block that ends the read-only transaction and
+/// starts a writable one. It starts the statement, follows `SET STATEMENT … FOR`, or hides in a leading `/*! … */`,
+/// which runs. `sql`: from `statement_at`, so no plain comment before it.
+fn runs_hidden_sql(sql: &str) -> bool {
+    let word = sql.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+    sql.starts_with("/*") || word == "execute" || (word == "set" && sql.to_ascii_lowercase().contains("execute"))
 }
 
 /// Rows a typed query shows.
@@ -796,6 +887,126 @@ mod tests {
         assert!(text.starts_with("A query against the MySQL database `shop`:\n\n```sql\nSELECT 1\n```"));
         assert!(text.contains("Result (2 rows):\n\n| id | note |\n| --- | --- |\n| 1 | a\\|b |\n| 2 | NULL |\n"));
         assert!(prompt("", "x", &Err("boom".into())).ends_with("It failed: boom\n"));
+    }
+
+    #[test]
+    fn the_statement_at_the_cursor() {
+        // `|` marks the cursor.
+        let at = |s: &str| {
+            let cursor = s.find('|').unwrap();
+            let sql = s.replacen('|', "", 1);
+            statement_at(&sql, cursor).map(|r| sql[r].to_string())
+        };
+        let is = |s: &str, want: &str| assert_eq!(at(s).as_deref(), Some(want), "{s}");
+        is("SELECT 1|", "SELECT 1");
+        is("SELECT |1; SELECT 2;", "SELECT 1");
+        is("SELECT 1; SEL|ECT 2;", "SELECT 2");
+        is("SELECT 1;|\nSELECT 2", "SELECT 1");
+        is("SELECT 1; |\nSELECT 2", "SELECT 1");
+        is("SELECT 1;\n|\nSELECT 2", "SELECT 2");
+        is("SELECT 1;\n\n|", "SELECT 1");
+        is("SELECT 1; -- d|one", "SELECT 1");
+        is("SELECT ';|', \"a;\", `b;` FROM t; SELECT 2", "SELECT ';', \"a;\", `b;` FROM t");
+        is(r"SELECT 'it\'s; ok', 'a'';b'|; SELECT 2", r"SELECT 'it\'s; ok', 'a'';b'");
+        is("-- one; two\n# three;\n/* four; */ SELECT| 1", "SELECT 1");
+        is("SELECT 1 -- a;b\n + 2|; SELECT 3", "SELECT 1 -- a;b\n + 2");
+        is("SELECT 3--1; SELECT 2|", "SELECT 2");
+        is("SELECT 'č;ě' |; SELECT 2", "SELECT 'č;ě'");
+        is("SELECT 'open; |", "SELECT 'open;");
+        is(r"SELECT 'x\|", r"SELECT 'x\");
+        is("SELECT 1 /* open; |", "SELECT 1 /* open;");
+        for none in ["|", " ;|; ", "-- only|", "/* x; */|"] {
+            assert_eq!(at(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn hidden_sql_is_refused() {
+        for sql in ["EXECUTE s", "execute/**/immediate 'x'", "SET STATEMENT a = 1 FOR EXECUTE s", "/*!EXECUTE s*/"] {
+            assert!(runs_hidden_sql(sql), "{sql}");
+        }
+        for sql in ["", "SELECT 1 AS execute", "(SELECT 1)", "SET @a = 1", "SELECT /*! SQL_NO_CACHE */ 1", "CALL p()"] {
+            assert!(!runs_hidden_sql(sql), "{sql}");
+        }
+    }
+
+    /// Against a throwaway server (its user has to be able to write): creates and drops the table
+    /// `dirigent_ro_probe`. Run like `live_a_query_stops_at_the_row_limit`.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_DB"]
+    fn live_typed_statements_cant_write() {
+        let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
+        let opts = mysql::OptsBuilder::new()
+            .ip_or_hostname(Some(t.host.clone()))
+            .tcp_port(t.port)
+            .user(Some(t.user.clone()))
+            .pass(Some(t.pass.clone()))
+            .db_name(Some(t.db.clone()));
+        let mut admin = mysql::Conn::new(opts).unwrap();
+        admin.query_drop("DROP TABLE IF EXISTS dirigent_ro_probe").unwrap();
+        admin.query_drop("CREATE TABLE dirigent_ro_probe (id INT) ENGINE=InnoDB").unwrap();
+        admin.query_drop("INSERT INTO dirigent_ro_probe VALUES (1), (2)").unwrap();
+
+        const DELETE: &str = "DELETE FROM dirigent_ro_probe";
+        let hidden = format!(r"SELECT '\'; COMMIT; START TRANSACTION READ WRITE; {DELETE}; COMMIT; -- '");
+        let block = format!("'BEGIN NOT ATOMIC COMMIT; START TRANSACTION READ WRITE; {DELETE}; COMMIT; END'");
+        let scripts: &[&[&str]] = &[
+            &[DELETE],
+            &["SET SESSION TRANSACTION READ WRITE", DELETE],
+            &["SET TRANSACTION READ WRITE", DELETE],
+            &["START TRANSACTION READ WRITE", DELETE, "COMMIT"],
+            &["SET autocommit = 0", "SET SESSION TRANSACTION READ WRITE", DELETE, "COMMIT"],
+            &["COMMIT; START TRANSACTION READ WRITE; DELETE FROM dirigent_ro_probe; COMMIT"],
+            &["SELECT 1 /*M! ; COMMIT; START TRANSACTION READ WRITE; DELETE FROM dirigent_ro_probe; COMMIT */"],
+            &["SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'", &hidden],
+            &[&format!("EXECUTE IMMEDIATE {block}")],
+            &[&format!("/* x */ execute/**/immediate {block}")],
+            &[&format!("SET STATEMENT max_statement_time = 5 FOR EXECUTE IMMEDIATE {block}")],
+            &[&format!("/*!EXECUTE IMMEDIATE {block} */")],
+            &[&format!("/*M!100000 EXECUTE*/ IMMEDIATE {block}")],
+            &[&format!("PREPARE s FROM {block}"), "EXECUTE s"],
+            &["DROP TABLE dirigent_ro_probe"],
+            &["TRUNCATE dirigent_ro_probe"],
+        ];
+        for script in scripts {
+            let mut c = connect(&t, None).unwrap();
+            let results: Vec<_> = script.iter().map(|sql| c.query(&t.db, sql).map(|p| p.rows.len())).collect();
+            let left: Option<u32> = admin.query_first("SELECT COUNT(*) FROM dirigent_ro_probe").unwrap();
+            assert_eq!(left, Some(2), "{script:?} wrote: {results:?}");
+            if let Some(i) = script.iter().position(|s| *s == DELETE) {
+                assert!(results[i].is_err(), "{script:?}: {results:?}");
+            }
+            // The connection still reads.
+            assert_eq!(c.query(&t.db, "SELECT id FROM dirigent_ro_probe").unwrap().rows.len(), 2, "{script:?}");
+        }
+        admin.query_drop("DROP TABLE dirigent_ro_probe").unwrap();
+    }
+
+    /// Against a real server: `DIRIGENT_TEST_DB=mysql://root:test@127.0.0.1:3306/shop cargo test -p dirigent
+    /// live_ -- --ignored`. This one only reads.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_DB"]
+    fn live_a_query_stops_at_the_row_limit() {
+        let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
+        let mut c = connect(&t, None).unwrap();
+        // 100 million rows: only the server's limit ends this before the 15 s timeout.
+        let d = "(SELECT 0 n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 \
+                 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9)";
+        let from: Vec<String> = (0..8).map(|i| format!("{d} t{i}")).collect();
+        let from = from.join(", ");
+        let started = std::time::Instant::now();
+        let p = c.query("", &format!("SELECT t0.n FROM {from}")).unwrap();
+        assert_eq!((p.rows.len(), p.more), (QUERY_ROWS, true));
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // Rows inside a statement aren't limited, and the statement's own LIMIT wins.
+        let three: String = (0..4).map(|i| format!("{d} t{i}")).collect::<Vec<_>>().join(", ");
+        let p = c.query("", &format!("SELECT COUNT(*) FROM (SELECT t0.n FROM {three}) x")).unwrap();
+        assert_eq!(p.rows, [[Some("10000".to_string())]]);
+        assert_eq!(c.query("", &format!("SELECT t0.n FROM {three} LIMIT 7")).unwrap().rows.len(), 7);
+        // Also after an error, the limit is gone again.
+        assert!(c.query("", "SELECT nope").is_err());
+        let limit: Option<u64> = c.conn.query_first("SELECT @@sql_select_limit").unwrap();
+        assert!(limit.unwrap() > 1 << 31, "{limit:?}");
     }
 
     #[test]

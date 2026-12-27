@@ -145,6 +145,7 @@ impl Render for CommitBox {
         let editor = ui::text_area_box(
             "commit-message",
             &self.area,
+            &[],
             &self.layouts,
             focused,
             (if idle { 1 } else { MIN_LINES }, MAX_LINES),

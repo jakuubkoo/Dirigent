@@ -742,6 +742,9 @@ pub struct TableView {
     mode: Mode,
     /// Query mode: the statement being edited.
     query: Option<TextArea>,
+    /// The statement text these syntax colors belong to (`recolor`).
+    colored: String,
+    colors: Vec<crate::editor::Spans>,
     /// This frame's editor line layouts (clicks, cursor).
     layouts: Rc<RefCell<Vec<TextLayout>>>,
     /// The statement behind `raw` (what Send to Claude sends with it).
@@ -790,6 +793,8 @@ impl TableView {
             query: table.is_none().then(TextArea::default),
             table,
             mode: Mode::Rows,
+            colored: String::new(),
+            colors: Vec::new(),
             layouts: Default::default(),
             ran: String::new(),
             raw: None,
@@ -834,11 +839,26 @@ impl TableView {
         self.run(cx);
     }
 
+    /// Runs the statement at the cursor.
     fn run(&mut self, cx: &mut Context<Self>) {
-        let Some(sql) = self.query.as_ref().map(|q| q.text.trim().to_string()).filter(|s| !s.is_empty()) else {
-            return;
-        };
+        let Some(area) = &self.query else { return };
+        let Some(range) = db::statement_at(&area.text, area.cursor()) else { return };
+        let sql = area.text[range].to_string();
         self.fetch(sql, cx, |c, db, sql| c.query(db, sql), 0);
+    }
+
+    /// Colors the editor's text if it changed since the last frame.
+    /// ponytail: on the UI thread, so only up to `MAX_COLORED` bytes; the file editor's background recolor if
+    /// longer scripts matter.
+    fn recolor(&mut self) {
+        const MAX_COLORED: usize = 16 << 10;
+        let Some(area) = self.query.as_ref().filter(|a| a.text != self.colored) else { return };
+        self.colored = area.text.clone();
+        self.colors = (area.text.len() <= MAX_COLORED && !crate::diff_syntax::syntax_off())
+            .then(|| syntax::highlight(syntax::Lang::Sql, &area.text, &Default::default()).ok())
+            .flatten()
+            .map(|h| h.lines.into_iter().map(|l| l.into_iter().map(|(r, c)| (r, u8::from(c))).collect()).collect())
+            .unwrap_or_default();
     }
 
     /// Rows from `offset`, or the table's columns / indexes (the row page kept for going back).
@@ -985,6 +1005,7 @@ fn icon_button(id: &'static str, glyph: &'static str, hint: &'static str) -> gpu
 
 impl Render for TableView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.recolor();
         let t = theme::get();
         let (shown, more) = match &self.page {
             Some(Ok((rows, _, more))) => (rows.len() - 1, *more),
@@ -1083,7 +1104,8 @@ impl Render for TableView {
             .when(querying, |d| {
                 d.child(
                     ui::button("db-run", "Run", false, !self.loading)
-                        .when(!self.loading, |b| b.on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.run(cx)))),
+                        .when(!self.loading, |b| b.on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.run(cx))))
+                        .tooltip(tip(crate::keys::sub("Run the statement at the cursor  Ctrl+Enter"))),
                 )
             })
             .child(ui::button("db-send", "Send to Claude", true, can_send).when(can_send, |b| {
@@ -1107,6 +1129,7 @@ impl Render for TableView {
                     ui::text_area_box(
                         "db-sql",
                         area,
+                        &self.colors,
                         &self.layouts,
                         focused,
                         (4, 12),
@@ -1117,14 +1140,9 @@ impl Render for TableView {
                         cx,
                     )
                     .when(area.text.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(z(space::SM))
-                                .left(z(space::MD))
-                                .text_color(t.text.faint)
-                                .child(crate::keys::sub("SELECT …  (Ctrl+Enter runs; read-only)")),
-                        )
+                        d.child(div().absolute().top(z(space::SM)).left(z(space::MD)).text_color(t.text.faint).child(
+                            crate::keys::sub("SELECT …  (Ctrl+Enter runs the statement at the cursor; read-only)"),
+                        ))
                     }),
                 )
         });

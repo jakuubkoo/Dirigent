@@ -6,6 +6,22 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- SQL editor (#99): SQL has syntax colors.
+
+### Changed
+
+- SQL editor (#99): Ctrl+Enter and Run run only the statement at the cursor instead of everything typed.
+- SQL editor (#99): a `SELECT` without a `LIMIT` stops on the server after the 1000 rows shown; the rest of a big
+  table is no longer downloaded and thrown away.
+
+### Fixed
+
+- SQL editor (#99): a typed `SET SESSION TRANSACTION READ WRITE` or `START TRANSACTION READ WRITE` no longer lets the
+  next statement write. Each statement runs in its own read-only transaction, rolled back after it.
+- Comments in SQL have their color (`.sql` files in the editor, previews and diffs too).
+
 ## [0.8.0] - 2026-12-27
 
 ### Added
