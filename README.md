@@ -39,7 +39,7 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
   used there, its password in the OS keyring): its databases, tables, and a table's rows, columns and indexes over
   the terminal, rows a page at a time, sorted and filtered by the server; a SQL editor with a history, whose statement
   and result Send to Claude pastes into Claude's prompt. Read-only, connects only on a click; TLS for servers that aren't local, or an SSH tunnel through the
-  system `ssh`.
+  system `ssh`. A Compose service or a container needs no published port.
 - **Layout:** two docks around the terminal; Sessions, Files, Changes, Search and Database go in either one (drag a
   tab to the other dock, or right click it). Settings → Layout sets docks and widths, and resets them.
 - **Settings:** a searchable page (Ctrl+,) over `settings.json`; hand edits of the file apply live.

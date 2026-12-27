@@ -9,6 +9,7 @@ mod cli;
 mod commit_box;
 mod complete;
 mod db;
+mod db_docker;
 mod db_panel;
 mod diff_syntax;
 mod editor;
