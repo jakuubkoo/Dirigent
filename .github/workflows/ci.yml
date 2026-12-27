@@ -1,7 +1,8 @@
 # Checks every PR and every push to main. `fmt`, `clippy-test`, `deny`, `windows`, `musl-hook` and `windows-wsl` are
 # the ruleset's required status checks: keep their names, and don't reuse them for jobs in other workflows (a skipped
 # job of the same name would stand in for the check). `advisories` (RustSec) is informational: it also runs weekly,
-# so new advisories show up without blocking merges.
+# so new advisories show up without blocking merges. A change to docs only (`changes`) skips the other jobs; a skipped
+# job counts as passed for the ruleset, which a workflow-level `paths-ignore` would leave waiting forever.
 name: CI
 
 on:
@@ -22,8 +23,41 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fmt:
+  # `code` is 'false' when only Markdown, docs/ or issue forms changed (no build or test reads them). The other jobs
+  # run on anything but 'false', so an error here runs everything instead of skipping the required checks.
+  changes:
     if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.check.outputs.code }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # A renamed file counts under both names.
+          names='.[] | .filename, (.previous_filename // empty)'
+          if [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq "$names") || exit 1
+          else
+            # The compare API lists at most 300 files: a push that long runs everything.
+            files=$(gh api "repos/$REPO/compare/$BEFORE...$GITHUB_SHA" \
+              --jq "if (.files | length) < 300 then .files | $names else \"(300 files or more)\" end") || exit 1
+          fi
+          docs='(\.md$|^docs/|^\.github/ISSUE_TEMPLATE/)'
+          code=$([ -n "$files" ] && ! grep -qvE "$docs" <<<"$files" && echo false || echo true)
+          echo "code: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  fmt:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,7 +67,8 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy-test:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +89,8 @@ jobs:
       - run: cargo test --locked
 
   windows:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.code != 'false' }}
     # C is compiled with clang-cl (.cargo/config.toml); LLVM is on the runner.
     runs-on: windows-latest
     steps:
@@ -80,7 +116,8 @@ jobs:
   # Apple Silicon (not a required check yet). The release build comes first: its Dirigent.app (in a tarball, which
   # keeps the exec bits and the signature an artifact zip would break) is what gets tried on a Mac.
   macos:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.code != 'false' }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,7 +143,8 @@ jobs:
   # The Linux helper WSL sessions run (static musl: any distro), for windows-wsl. release.yml builds its own
   # (`wsl-hook`) for the Windows zip.
   musl-hook:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,8 +164,8 @@ jobs:
   # WSL sessions against a real distro (Ubuntu on WSL 2): git through wsl.exe, the helper relaying to the app's
   # pipe, a session's shim and cwd reports, and what one panel refresh costs.
   windows-wsl:
-    if: github.event_name != 'schedule'
-    needs: musl-hook
+    needs: [changes, musl-hook]
+    if: ${{ !cancelled() && needs.musl-hook.result == 'success' }}
     runs-on: windows-latest
     env:
       DIRIGENT_TEST_WSL: Ubuntu-24.04
@@ -157,7 +195,8 @@ jobs:
       - run: cargo build --locked -p hook && cargo test --locked -p dirigent wsl_ -- --nocapture
 
   deny:
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -171,6 +210,8 @@ jobs:
       - run: cargo deny --locked check licenses sources bans
 
   advisories:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
