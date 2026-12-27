@@ -16,6 +16,9 @@ All notable changes to Dirigent are recorded here. The format follows
   1000 shown, and works on a table with a `DO ALSO` rule.
 - Database panel, PostgreSQL: a confirmed statement that starts with `WITH` no longer holds its whole result in memory,
   only the rows shown.
+- Database panel, PostgreSQL and MySQL: a query whose function or view does something that can't be rolled back (takes a
+  sequence's number, writes a file, changes a server setting) asks first, like one that does it directly. Such a view
+  no longer opens by a click in the tree.
 - Remote mode: Forget on a host asks first when its database connections, their passwords or its SQL history would go
   with it.
 

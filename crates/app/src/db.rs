@@ -1081,6 +1081,10 @@ impl Client {
                 .map_err(|e| failed(e, &self.pass, &self.lost))?,
         };
         *sql = page_sql(Kind::MySql, db, table, &key, view, &searched, offset);
+        // A table has a key or not, a view never.
+        if key.is_empty() && self.hides(db, &quote(Kind::MySql, table))? {
+            return Err(RISKY_VIEW.into());
+        }
         self.run(sql, PAGE)
     }
 
@@ -1090,13 +1094,58 @@ impl Client {
     /// Only what reads runs (`only_reads`: the server lets FLUSH or SET GLOBAL through), and writes in it fail: it has
     /// its own read-only transaction, rolled back after it. The session's own setting isn't enough, a typed `SET SESSION
     /// TRANSACTION READ WRITE` turns it off: it can't change the transaction it runs in, and is undone before the next
-    /// statement. What's left: a function in it that does more than read (only a user without the rights stops that).
+    /// statement. What's left: a function in it that does more than read (`hides`).
     pub fn query(&mut self, db: &str, sql: &str) -> Result<Page, String> {
         let sql = self.prepare(db, sql, true)?;
-        let page = if only_reads(sql) { self.run(sql, QUERY_ROWS) } else { Err(WRITES.into()) };
+        let reads = match only_reads(sql) {
+            true => self.hides(db, &without_strings(Kind::MySql, sql)).map(|hidden| !hidden),
+            false => Ok(false),
+        };
+        let page = match reads {
+            Ok(true) => self.run(sql, QUERY_ROWS),
+            Ok(false) => Err(WRITES.into()),
+            Err(e) => Err(e),
+        };
         let _ = self.send(ROLLBACK);
         let _ = self.send("SET SESSION sql_select_limit = DEFAULT");
         page
+    }
+
+    /// `hides` for a statement in `db`. A source this user has no right to see counts as harmless.
+    fn hides(&mut self, db: &str, text: &str) -> Result<bool, String> {
+        // Else a typed query's sql_select_limit cuts them.
+        const ALL: u32 = u32::MAX;
+        let schema = if db.is_empty() { "DATABASE()".to_string() } else { literal(Kind::MySql, db) };
+        hides(text, mysql_source_outside, |text| {
+            let text = literal(Kind::MySql, text);
+            let mut found = Vec::new();
+            // Views only of this database: older servers open each one's file to list them.
+            for (view, sql) in [
+                (
+                    false,
+                    format!(
+                        "SELECT ROUTINE_NAME, ROUTINE_DEFINITION FROM information_schema.ROUTINES \
+                         WHERE ROUTINE_SCHEMA <> 'sys' AND LOCATE(LOWER(ROUTINE_NAME), {text}) > 0 LIMIT {ALL}"
+                    ),
+                ),
+                (
+                    true,
+                    format!(
+                        "SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS \
+                         WHERE TABLE_SCHEMA = {schema} AND LOCATE(LOWER(TABLE_NAME), {text}) > 0 LIMIT {ALL}"
+                    ),
+                ),
+            ] {
+                let rows: Vec<(String, Option<String>)> =
+                    self.conn.query(sql).map_err(|e| failed(e, &self.pass, &self.lost))?;
+                found.extend(rows.into_iter().map(|(name, text)| Source {
+                    name,
+                    view,
+                    text: text.or(Some(String::new())),
+                }));
+            }
+            Ok(found)
+        })
     }
 
     /// Runs a typed statement that writes (only after the user confirmed it) in a transaction of its own, which then
@@ -1559,7 +1608,7 @@ pub fn write_warning(kind: Kind, sql: &str) -> Option<&'static str> {
 /// MySQL: whether a typed statement runs without a confirmation: it's known to read, or to change only this session. The
 /// server's read-only transaction refuses writes in it, but not what goes around transactions. `sql`: from
 /// `statement_at`.
-/// ponytail: a function that does more than read (SET GLOBAL in a stored one, a UDF) isn't seen.
+/// ponytail: a UDF that does more than read isn't seen (a stored function is: `Client::hides`).
 fn only_reads(sql: &str) -> bool {
     let words = bare_words(Kind::MySql, sql);
     let word = |i: usize| words.get(i).map_or("", String::as_str);
@@ -1604,15 +1653,32 @@ fn commits_itself(kind: Kind, sql: &str) -> bool {
 }
 
 /// PostgreSQL: effects that no transaction holds, so a read-only one doesn't refuse them and a rollback keeps them.
-/// ponytail: only the well-known functions by name; one that hides in a function or a view runs without a confirmation.
+/// Only what the statement itself says: `hides` looks into the functions and views it uses.
+/// ponytail: only the well-known functions by name.
 pub fn outside(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
     match verb(&bare_words(Kind::Postgres, sql)) {
-        "checkpoint" | "load" => return true,
-        "do" if lower.contains("copy") => return true,
-        _ => {}
+        "checkpoint" | "load" => true,
+        "do" if lower.contains("copy") => true,
+        _ => calls_outside(&lower),
     }
-    calls(&lower, |f| {
+}
+
+/// `outside` for the source of a function or a view, in lower case.
+pub fn source_outside(lower: &str) -> bool {
+    // `COPY … TO PROGRAM '…'` or a file, also put together for an EXECUTE; not the word in a comment.
+    let copies = lower.match_indices("copy").any(|(i, _)| {
+        let rest = lower[i..].split(';').next().unwrap_or("");
+        [" to ", " from "].iter().flat_map(|w| rest.split(w).skip(1)).any(|to| {
+            let to = to.trim_start();
+            to.starts_with("program") || to.starts_with(['\'', '%'])
+        })
+    });
+    copies || calls_outside(lower)
+}
+
+fn calls_outside(lower: &str) -> bool {
+    calls(lower, |f| {
         ["setval", "nextval", "lo_export"].contains(&f)
             || f.starts_with("dblink")
             || f.strip_prefix("pg_").is_some_and(|f| {
@@ -1624,6 +1690,88 @@ pub fn outside(sql: &str) -> bool {
             })
     })
 }
+
+/// MySQL: what a stored function can do that its read-only transaction doesn't refuse. `lower`: its source.
+fn mysql_source_outside(lower: &str) -> bool {
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+    let known = ["global", "persist", "persist_only", "outfile", "dumpfile", "kill"];
+    words.iter().any(|w| known.contains(w)) || words.windows(2).any(|w| w == ["set", "password"])
+}
+
+/// A function or a view of the database.
+pub struct Source {
+    pub name: String,
+    pub view: bool,
+    /// None: in a language that can do anything on the server.
+    pub text: Option<String>,
+}
+
+/// Whether a function that `text` calls or a view it names has an effect outside the transaction (`is` finds it in a
+/// source in lower case), itself or through others. `find`: at least those whose name is somewhere in a text.
+/// ponytail: by name, in any schema, so a namesake can ask for a confirmation too; what runs without being named
+/// (operators, casts, aggregates, triggers, row policies) isn't seen, nor SQL put together from pieces.
+pub fn hides(
+    text: &str,
+    is: impl Fn(&str) -> bool,
+    mut find: impl FnMut(&str) -> Result<Vec<Source>, String>,
+) -> Result<bool, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut text = text.to_lowercase();
+    loop {
+        let mut next = String::new();
+        for s in find(&text)? {
+            let name = s.name.to_lowercase();
+            if !mentions(&text, &name, !s.view) {
+                continue;
+            }
+            let Some(source) = s.text.map(|t| t.to_lowercase()) else { return Ok(true) };
+            if is(&source) {
+                return Ok(true);
+            }
+            if !seen.contains(&(name.clone(), source.clone())) {
+                next.push_str(&source);
+                next.push('\n');
+                seen.insert((name, source));
+            }
+        }
+        if next.is_empty() {
+            return Ok(false);
+        }
+        text = next;
+    }
+}
+
+/// Whether `name` is in `text` as a whole name; `call`: with its arguments after it.
+fn mentions(text: &str, name: &str, call: bool) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    !name.is_empty()
+        && text.match_indices(name).any(|(i, _)| {
+            let rest = &text[i + name.len()..];
+            let after = rest.trim_start_matches(['"', '`']).trim_start();
+            !text[..i].ends_with(part)
+                && !rest.starts_with(part)
+                && (!call || ["(", "/*", "--"].iter().any(|s| after.starts_with(s)))
+        })
+}
+
+/// `sql` without its string literals: a name in one is only text.
+pub fn without_strings(kind: Kind, sql: &str) -> String {
+    let (mut out, mut i) = (String::new(), 0);
+    while i < sql.len() {
+        // `token` ends at a character's boundary, except inside one: then the next ones are the rest of it.
+        let mut end = token(kind, sql, i).0;
+        while !sql.is_char_boundary(end) {
+            end += 1;
+        }
+        out.push_str(if sql.as_bytes()[i] == b'\'' { " " } else { &sql[i..end] });
+        i = end;
+    }
+    out
+}
+
+/// Why a view's rows aren't shown: opening it is only a click.
+pub const RISKY_VIEW: &str = "Not opened: this view runs a function that does more than read, which a rollback can't \
+                              take back. A SELECT from it runs in the SQL editor, once you confirm it.";
 
 /// Whether `lower` calls a function that `is` knows: its name, then `(` (or a comment before it).
 pub fn calls(lower: &str, is: impl Fn(&str) -> bool) -> bool {
@@ -1666,7 +1814,7 @@ pub fn undo_hint(kind: Kind, sql: &str) -> &'static str {
         "Then you commit or roll back, but not everything it does can be rolled back."
     } else if commits_itself(kind, sql) {
         "It takes effect at once: it can't be rolled back."
-    } else if kind == Kind::MySql && ["call", "do", "select"].contains(&verb(&bare_words(kind, sql))) {
+    } else if kind != Kind::Sqlite && ["call", "do", "select"].contains(&verb(&bare_words(kind, sql))) {
         "Then you commit or roll back, but a procedure or a function can do what can't be rolled back."
     } else {
         "You see how many rows changed, then you commit or roll back."
@@ -2456,6 +2604,51 @@ mod tests {
     }
 
     #[test]
+    fn effects_hidden_in_functions_and_views_are_found() {
+        let all = [
+            ("Next Id", false, Some("begin return nextval('s'); end")),
+            ("wraps", false, Some("select \"Next Id\"()")),
+            ("v", true, Some("SELECT s.wraps() AS id")),
+            ("loops", false, Some("select loops(1)")),
+            ("harmless", false, Some("-- a copy of the row, from the table\nselect 1")),
+            ("exports", false, Some("begin execute format('COPY t TO %L', path); end")),
+            ("python", false, None),
+        ];
+        let risky = |sql: &str| {
+            hides(&without_strings(Kind::Postgres, sql), source_outside, |text| {
+                let named = all.iter().filter(|(n, ..)| text.contains(&n.to_lowercase()));
+                Ok(named
+                    .map(|(n, view, t)| Source { name: n.to_string(), view: *view, text: t.map(String::from) })
+                    .collect())
+            })
+            .unwrap()
+        };
+        for sql in [
+            "SELECT \"Next Id\"()",
+            "SELECT WRAPS ( )",
+            "TABLE v",
+            "SELECT 1 FROM x.\"v\"",
+            "SELECT exports('f')",
+            "SELECT python(1)",
+        ] {
+            assert!(risky(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "SELECT loops(2)",
+            "SELECT harmless(1)",
+            "SELECT wraps FROM t",
+            "SELECT 'v', 'wraps()'",
+            "SELECT vv, v_1 FROM ž",
+            "SELECT xwraps()",
+        ] {
+            assert!(!risky(sql), "{sql}");
+        }
+        assert!(mysql_source_outside("begin set @@global.x = 1; return 1; end"));
+        assert!(!mysql_source_outside("return (select password from users)"));
+    }
+
+    #[test]
     fn what_the_server_commits_itself() {
         for sql in [
             "DROP TABLE t",
@@ -2473,6 +2666,54 @@ mod tests {
             assert!(!commits_itself(Kind::MySql, sql), "{sql}");
         }
         assert!(undo_hint(Kind::MySql, "CALL p()").contains("procedure"));
+    }
+
+    /// In functions and views of its own (`dirigent_hidden_…`) it creates and drops.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_DB"]
+    fn live_effects_hidden_in_functions_ask() {
+        let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
+        let mut admin = test_admin(&t);
+        let drop = [
+            "DROP VIEW IF EXISTS dirigent_hidden_v",
+            "DROP VIEW IF EXISTS dirigent_hidden_plain_v",
+            "DROP FUNCTION IF EXISTS dirigent_hidden_f",
+            "DROP FUNCTION IF EXISTS dirigent_hidden_plain",
+        ];
+        let create = [
+            "CREATE FUNCTION dirigent_hidden_f() RETURNS INT READS SQL DATA \
+             BEGIN SET GLOBAL max_connect_errors = 4321; RETURN 1; END",
+            "CREATE FUNCTION dirigent_hidden_plain() RETURNS INT DETERMINISTIC RETURN 2",
+            "CREATE VIEW dirigent_hidden_v AS SELECT dirigent_hidden_f() AS a",
+            "CREATE VIEW dirigent_hidden_plain_v AS SELECT dirigent_hidden_plain() AS a",
+        ];
+        for sql in drop.iter().chain(&create) {
+            admin.query_drop(sql).unwrap();
+        }
+        let mut c = connect(&t, None).unwrap();
+        for sql in ["SELECT dirigent_hidden_f()", "SELECT * FROM dirigent_hidden_v"] {
+            assert_eq!(c.query(&t.db, sql), Err(WRITES.to_string()), "{sql}");
+        }
+        let mut sql = String::new();
+        let view = View::default();
+        assert_eq!(c.page(&t.db, "dirigent_hidden_v", &view, 0, &mut sql), Err(RISKY_VIEW.to_string()));
+        let global = |admin: &mut mysql::Conn| -> u64 {
+            admin.query_first("SELECT @@global.max_connect_errors").unwrap().unwrap()
+        };
+        let before = global(&mut admin);
+        assert_ne!(before, 4321);
+        for sql in ["SELECT dirigent_hidden_plain(), 'dirigent_hidden_f()'", "SELECT * FROM dirigent_hidden_plain_v"] {
+            assert_eq!(c.query(&t.db, sql).unwrap().rows[0][0].as_deref(), Some("2"), "{sql}");
+        }
+        assert_eq!(c.page(&t.db, "dirigent_hidden_plain_v", &view, 0, &mut sql).unwrap().rows.len(), 1);
+        // Confirmed, it runs: the effect is a real one.
+        c.write(&t.db, "SELECT dirigent_hidden_f()").unwrap();
+        assert_eq!(global(&mut admin), 4321);
+        c.finish(&c.job.clone(), false).unwrap(); // or the DROPs wait for its locks
+        admin.query_drop(format!("SET GLOBAL max_connect_errors = {before}")).unwrap();
+        for sql in drop {
+            admin.query_drop(sql).unwrap();
+        }
     }
 
     /// In a table of its own (`dirigent_write_probe`) it creates and drops.

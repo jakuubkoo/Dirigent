@@ -278,10 +278,34 @@ impl Client {
         }
     }
 
-    /// Before a typed statement: the first one in `sql`, a transaction for it begun. `write`: it was confirmed.
-    fn prepare<'a>(&mut self, schema: &str, sql: &'a str, write: bool) -> Result<&'a str, String> {
+    /// `db::hides` in this database.
+    fn hides(&mut self, text: &str) -> Result<bool, String> {
+        db::hides(text, db::source_outside, |text| {
+            let text = db::literal(Kind::Postgres, text);
+            // Extensions' functions in C are most of all, and their source is no SQL: `outside` knows some by name.
+            let rows = self.rows(&format!(
+                "SELECT p.proname, false, CASE WHEN l.lanpltrusted THEN pg_get_functiondef(p.oid) END FROM pg_proc p \
+                 JOIN pg_language l ON l.oid = p.prolang JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE l.lanname NOT IN ('c', 'internal') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                 AND strpos({text}, lower(p.proname)) > 0 \
+                 UNION ALL SELECT c.relname, true, pg_get_viewdef(c.oid) FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                 AND strpos({text}, lower(c.relname)) > 0"
+            ))?;
+            let source = |r: Vec<Option<String>>| {
+                let [name, view, text] = <[_; 3]>::try_from(r).ok()?;
+                Some(db::Source { name: name?, view: view.as_deref() == Some("t"), text })
+            };
+            Ok(rows.into_iter().filter_map(source).collect())
+        })
+    }
+
+    /// Before a typed statement: the first one in `sql`, a transaction for it begun, and whether it has an effect
+    /// outside of it. `write`: it was confirmed.
+    fn prepare<'a>(&mut self, schema: &str, sql: &'a str, write: bool) -> Result<(&'a str, bool), String> {
         self.settle()?;
-        let schema = if schema.is_empty() { self.schema.as_str() } else { schema };
+        let schema = if schema.is_empty() { self.schema.clone() } else { schema.to_string() };
         let sql = db::statement_at(Kind::Postgres, sql, 0).map_or("", |r| &sql[r]);
         let words = db::bare_words(Kind::Postgres, sql);
         if db::verb(&words) == "copy" {
@@ -291,6 +315,12 @@ impl Client {
         if db::needs_no_transaction(Kind::Postgres, sql) {
             return Err(db::NO_TRANSACTION.into());
         }
+        // A server that can't tell (one that only speaks PostgreSQL's protocol): as if it had.
+        let outside = db::outside(sql)
+            || self.hides(&db::without_strings(Kind::Postgres, sql)).or_else(|e| match self.lost() {
+                true => Err(e),
+                false => Ok(true),
+            })?;
         let mut setup = format!("BEGIN READ {}; {LOCAL}", if write { "WRITE" } else { "ONLY" });
         if write {
             // Dirigent rolls back sooner. For a suspended computer or an answer that never came: the locks would stay.
@@ -300,14 +330,14 @@ impl Client {
             // Before the role's own, which may have more than `public` (Supabase's `extensions`).
             setup.push_str(&format!(
                 "; SELECT set_config('search_path', concat_ws(', ', {}, nullif(current_setting('search_path'), '')), true)",
-                db::literal(Kind::Postgres, &db::quote(Kind::Postgres, schema))
+                db::literal(Kind::Postgres, &db::quote(Kind::Postgres, &schema))
             ));
         }
         if let Err(e) = self.send(&setup) {
             let _ = self.roll_back();
             return Err(e);
         }
-        Ok(sql)
+        Ok((sql, outside))
     }
 
     fn roll_back(&mut self) -> Result<(), String> {
@@ -604,6 +634,13 @@ impl Db for Client {
                  AND atttypid <> 'bytea'::regtype ORDER BY attnum"
             ))?,
         };
+        // Opening a view is only a click, and what a function in it does may stay.
+        let view_of = format!("SELECT pg_get_viewdef(oid) FROM pg_class WHERE oid = {class} AND relkind = 'v'");
+        if let Some(text) = self.strings(&view_of)?.first()
+            && (db::source_outside(&text.to_lowercase()) || self.hides(text)?)
+        {
+            return Err(db::RISKY_VIEW.into());
+        }
         *sql = db::page_sql(Kind::Postgres, schema, table, &key, view, &searched, offset);
         let begun = self.send(&format!("BEGIN READ ONLY; {LOCAL}"));
         let page = begun.and_then(|()| self.run(sql, PAGE, Rows::Whole));
@@ -612,8 +649,8 @@ impl Db for Client {
     }
 
     fn query(&mut self, schema: &str, sql: &str) -> Result<Page, String> {
-        let sql = self.prepare(schema, sql, false)?;
-        let page = match only_reads(sql) {
+        let (sql, outside) = self.prepare(schema, sql, false)?;
+        let page = match only_reads(sql) && !outside {
             true => self.run(sql, QUERY_ROWS, Rows::Cursor),
             false => Err(self.unconfirmed(sql)),
         };
@@ -622,7 +659,7 @@ impl Db for Client {
     }
 
     fn write(&mut self, schema: &str, sql: &str) -> Result<Page, String> {
-        let sql = self.prepare(schema, sql, true)?;
+        let (sql, outside) = self.prepare(schema, sql, true)?;
         match self.run(sql, QUERY_ROWS, Rows::Copy) {
             Ok((mut page, changed)) => {
                 let returned = !page.columns.is_empty();
@@ -631,11 +668,11 @@ impl Db for Client {
                 if page.more && counts {
                     page.note = Some(format!("{changed} rows changed, the first {} are shown", page.rows.len()).into());
                 }
-                self.open = Some(Open { job: self.job.clone(), outside: db::outside(sql) });
+                self.open = Some(Open { job: self.job.clone(), outside });
                 Ok(if returned { page } else { db::outcome(Kind::Postgres, sql, changed) })
             }
             Err(e) => Err(match self.roll_back() {
-                Ok(()) if db::outside(sql) => format!("{e}. {KEPT}"),
+                Ok(()) if outside => format!("{e}. {KEPT}"),
                 Ok(()) => e,
                 Err(why) => format!("{e}. {why}"),
             }),
@@ -685,7 +722,8 @@ impl Db for Client {
     }
 }
 
-/// Whether a typed statement runs without a confirmation: known to read, or undone by the rollback after it.
+/// Whether a typed statement runs without a confirmation: known to read, or undone by the rollback after it. (Unless it
+/// has an effect outside the transaction: `prepare`.)
 fn only_reads(sql: &str) -> bool {
     let words = db::bare_words(Kind::Postgres, sql);
     let known = [
@@ -693,7 +731,6 @@ fn only_reads(sql: &str) -> bool {
         "rollback", "abort",
     ];
     (sql.starts_with('(') || known.contains(&words.first().map_or("", String::as_str)))
-        && !db::outside(sql)
         && !db::calls(&sql.to_ascii_lowercase(), |f| f == "pg_notify")
 }
 
@@ -1014,6 +1051,55 @@ mod tests {
         let e = connect(&Target { pass: "secret-x".into(), ..t.clone() }, None).err().unwrap();
         assert!(e.contains("password authentication failed") && !e.contains("secret-x"), "{e}");
         admin.batch_execute("DROP SCHEMA \"Probe s\" CASCADE").unwrap();
+    }
+
+    /// Like `live_postgres`, in a schema of its own.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_PG"]
+    fn live_postgres_hidden_effects() {
+        let (mut admin, t) = live();
+        let (s, mut c) = ("probe_hidden", connect(&t, None).unwrap());
+        admin
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS probe_hidden CASCADE; CREATE SCHEMA probe_hidden; \
+                 SET search_path TO probe_hidden; CREATE SEQUENCE hidden_seq; CREATE TABLE ht AS SELECT 1 AS a; \
+                 CREATE FUNCTION \"Takes One\"() RETURNS bigint LANGUAGE plpgsql AS \
+                 $$ BEGIN RETURN nextval('probe_hidden.hidden_seq'); END $$; \
+                 CREATE FUNCTION takes_too() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT \"Takes One\"(); END; \
+                 CREATE FUNCTION plain_double(i int) RETURNS int LANGUAGE sql AS 'SELECT i * 2'; \
+                 CREATE VIEW risky_view AS SELECT takes_too() AS id; CREATE VIEW nested_view AS SELECT * FROM risky_view; \
+                 CREATE VIEW plain_view AS SELECT plain_double(a) AS b FROM ht",
+            )
+            .unwrap();
+        let mut taken =
+            || -> bool { admin.query_one("SELECT is_called FROM probe_hidden.hidden_seq", &[]).unwrap().get(0) };
+        for sql in [
+            "SELECT \"Takes One\"()",
+            "SELECT probe_hidden.takes_too()",
+            "SELECT * FROM risky_view",
+            "SELECT * FROM nested_view -- all",
+            "WITH x AS (SELECT * FROM nested_view) SELECT * FROM x",
+        ] {
+            assert_eq!(c.query(s, sql), Err(WRITES.to_string()), "{sql}");
+        }
+        let mut sql = String::new();
+        for view in ["risky_view", "nested_view"] {
+            assert_eq!(c.page(s, view, &View::default(), 0, &mut sql), Err(db::RISKY_VIEW.to_string()));
+            assert_eq!(c.query("", &db::columns_sql(Kind::Postgres, s, view)).unwrap().rows.len(), 1);
+        }
+        assert!(!taken());
+        // What only reads isn't asked about.
+        assert_eq!(c.query(s, "SELECT plain_double(a), 'takes_too()' FROM ht").unwrap().rows.len(), 1);
+        assert_eq!(c.query(s, "SELECT * FROM plain_view").unwrap().rows, [[Some("2".to_string())]]);
+        assert_eq!(c.page(s, "plain_view", &View::default(), 0, &mut sql).unwrap().rows.len(), 1);
+        // Confirmed, it runs, and Roll back says that something stays.
+        let job = c.job.clone();
+        assert_eq!(c.write(s, "SELECT * FROM nested_view").unwrap().rows.len(), 1);
+        assert!(c.finish(&job, false).unwrap_err().contains("not everything"));
+        assert!(taken());
+        c.write(s, "UPDATE ht SET a = plain_double(a)").unwrap();
+        c.finish(&job, false).unwrap();
+        admin.batch_execute("DROP SCHEMA probe_hidden CASCADE").unwrap();
     }
 
     /// Like `live_postgres`, in a schema of its own.
