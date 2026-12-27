@@ -1,5 +1,6 @@
 //! The "Database" dock tab: a MySQL / MariaDB connection (prefilled from the project's `.env`, editable), its
-//! databases and tables; a table opens over the terminal as a read-only, paged grid (`TableView`). Connects only on
+//! databases and tables; a table opens over the terminal as a read-only, paged grid (`TableView`), a typed statement
+//! that writes runs only once confirmed. Connects only on
 //! a click. Queries run on the background executor, one at a time per connection.
 
 use std::cell::RefCell;
@@ -30,13 +31,20 @@ pub struct Link {
     pub project: Option<PathBuf>,
     /// The Docker container it goes through.
     container: Option<String>,
+    /// The server, for the confirmation of a write.
+    label: String,
 }
 
 pub type Shared = Arc<Link>;
 
 /// Runs `f` on the connection (blocking: call it off the UI thread).
 fn with<T>(c: &Shared, f: impl FnOnce(&mut db::Client) -> Result<T, String>) -> Result<T, String> {
-    f(c.client.lock().map_err(|_| "Connection lost".to_string())?.as_mut().ok_or("Disconnected")?)
+    let mut client = c.client.lock().map_err(|_| "Connection lost".to_string())?;
+    let result = f(client.as_mut().ok_or("Disconnected")?);
+    if client.as_ref().is_some_and(|c| c.lost()) {
+        *client = None;
+    }
+    result
 }
 
 const FIELDS: [&str; 6] = ["Host", "Port", "User", "Password", "Database", "SSH tunnel"];
@@ -263,7 +271,12 @@ impl DbPanel {
                 Ok((c, dbs, t)) => {
                     p.remember(root.as_deref(), env.as_ref(), read.as_deref(), &t, c.container.as_deref(), cx);
                     let (stop, container) = (c.stop.clone(), c.container.clone());
-                    p.conn = Conn::On(Arc::new(Link { client: Mutex::new(Some(c)), stop, project: root, container }));
+                    let label = match &container {
+                        Some(name) => format!("{} in Docker ({name})", t.user),
+                        None => db::Saved::of(&t).key(),
+                    };
+                    let client = Mutex::new(Some(c));
+                    p.conn = Conn::On(Arc::new(Link { client, stop, project: root, container, label }));
                     p.schemas = dbs.into_iter().map(|name| Schema { name, open: false, tables: None }).collect();
                     if let Some(i) = p.schemas.iter().position(|s| s.name == wanted) {
                         p.toggle(i, cx);
@@ -370,7 +383,7 @@ impl DbPanel {
             // Off the UI thread: a running statement holds the lock until it's cancelled.
             cx.background_executor()
                 .spawn(async move {
-                    link.stop.cancel_running();
+                    link.stop.close();
                     if let Ok(mut c) = link.client.lock() {
                         *c = None; // open tables say "Disconnected" from their next page on
                     }
@@ -631,7 +644,7 @@ impl DbPanel {
                             .text_size(z(text_size::XS))
                             .text_color(t.text.dim)
                             .child("Read-only")
-                            .tooltip(tip("The server refuses writes on this connection.")),
+                            .tooltip(tip("The server refuses statements that write data, until you confirm one.")),
                     ),
             )
     }
@@ -881,7 +894,7 @@ impl Render for DbPanel {
             )
             .child(
                 ui::button("db-new-query", "Query", false, true)
-                    .tooltip(tip("A SQL editor over the terminal (read-only)"))
+                    .tooltip(tip("A SQL editor over the terminal; it asks before a statement that writes"))
                     .on_click(cx.listener(|p, _: &ClickEvent, window, cx| p.new_query(window, cx))),
             )
             .child(
@@ -931,6 +944,13 @@ pub struct TableView {
     /// The load running (or the last one).
     job: db::Job,
     cancelling: bool,
+    /// A statement that writes, waiting for the user's yes, and the database it runs in.
+    confirm: Option<(String, String)>,
+    /// A write that ran and waits for Commit or Roll back, and the seconds left for it.
+    pending: Option<(db::Job, u32)>,
+    /// Its Commit or Roll back is on the way.
+    settling: bool,
+    _countdown: Option<Task<()>>,
     /// The history list, over the result (None: closed).
     history: Option<Vec<String>>,
     x: Pixels,
@@ -956,6 +976,9 @@ type GridPage = (Arc<Vec<Vec<SharedString>>>, Arc<Vec<(usize, bool)>>, bool);
 /// How the grid shows SQL NULL (drawn faint).
 const NULL: &str = "NULL";
 
+/// How long a write waits for Commit before it's rolled back.
+const PENDING_SECONDS: u32 = 60;
+
 impl TableView {
     /// `table`: page through it; None: a query editor in `db` with `draft`.
     pub fn new(
@@ -968,7 +991,11 @@ impl TableView {
         cx: &mut Context<Self>,
     ) -> Self {
         // Closed (or replaced) while it loads: nobody waits for that statement any more, the next one would.
-        cx.on_release(|v, cx| v.stop_job(cx)).detach();
+        cx.on_release(|v, cx| {
+            v.stop_job(cx);
+            v.drop_pending(cx);
+        })
+        .detach();
         let mut v = Self {
             client,
             workspace,
@@ -993,6 +1020,10 @@ impl TableView {
             loading: false,
             job: Default::default(),
             cancelling: false,
+            confirm: None,
+            pending: None,
+            settling: false,
+            _countdown: None,
             history: None,
             x: Pixels::ZERO,
             scroll: UniformListScrollHandle::new(),
@@ -1063,7 +1094,7 @@ impl TableView {
 
     /// A history row: its statement replaces the editor's text, which goes into the history.
     fn recall(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.history = None;
+        (self.history, self.confirm) = (None, None);
         window.focus(&self.focus, cx);
         if let Some(q) = &mut self.query {
             let old = q.text.clone();
@@ -1078,13 +1109,19 @@ impl TableView {
     fn stop_job(&self, cx: &gpui::App) {
         if self.loading {
             let (link, job) = (self.client.clone(), self.job.clone());
-            cx.background_executor().spawn(async move { link.stop.cancel(&job) }).detach();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = link.stop.cancel(&job);
+                    // It may have finished right before, and nobody is left to decide.
+                    let _ = with(&link, |c| c.finish(&job, false));
+                })
+                .detach();
         }
     }
 
     /// The Cancel button, Esc: stops the statement on the server (`fetch` then shows that it did).
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.loading || self.cancelling {
+        if !self.loading || self.cancelling || self.settling {
             return;
         }
         self.cancelling = true;
@@ -1112,10 +1149,98 @@ impl TableView {
         let Some(area) = &self.query else { return };
         let Some(range) = db::statement_at(&area.text, area.cursor()) else { return };
         let sql = area.text[range].to_string();
+        if self.settling {
+            return;
+        }
+        if self.pending.is_some() {
+            let ws = self.workspace.clone();
+            return cx.defer(move |cx| {
+                let _ = ws.update(cx, |w, cx| w.flash("Commit or roll back the change first".into(), cx));
+            });
+        }
         self.history = None;
         let ran = sql.clone();
         self.change_sql(move |s| s.push(&ran), cx);
         self.fetch(sql, cx, |c, db, sql| c.query(db, sql), 0);
+    }
+
+    /// The confirmation's button: runs exactly the statement it shows.
+    fn write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((sql, db)) = self.confirm.take() else { return };
+        window.focus(&self.focus, cx);
+        self.raw = None; // it says that nothing was run
+        self.arrange();
+        self.fetch(sql, cx, move |c, _, sql| c.write(&db, sql), 0);
+    }
+
+    /// Commit or Roll back for the write that ran; nothing chosen in time rolls back.
+    fn settle(&mut self, commit: bool, cx: &mut Context<Self>) {
+        let Some((job, _)) = self.pending.take() else { return };
+        (self.loading, self.cancelling, self.settling, self.job) = (true, false, true, Default::default());
+        cx.notify();
+        let (link, ws) = (self.client.clone(), self.workspace.clone());
+        // Detached: it has to run, and its result be told, also when the view closes right now.
+        cx.spawn(async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { with(&link, |c| c.finish(&job, commit)) }).await;
+            let text = match &done {
+                Ok(()) if commit => "Committed".to_string(),
+                Ok(()) => db::ROLLED_BACK.to_string(),
+                Err(e) if e == "Disconnected" => format!("{e}. The server rolls back what it can"),
+                Err(e) => e.clone(),
+            };
+            let shown = this.update(cx, |v, cx| {
+                (v.loading, v.settling) = (false, false);
+                match (&done, &mut v.raw) {
+                    (Ok(()), Some(Ok(p))) if commit => db::committed(p),
+                    _ => v.raw = Some(Err(text.clone())),
+                }
+                v.arrange();
+                cx.notify();
+            });
+            if shown.is_err() || (commit && done.is_ok()) {
+                let _ = ws.update(cx, |w, cx| w.flash(text, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The view closes: a write nobody committed is rolled back.
+    fn drop_pending(&mut self, cx: &mut gpui::App) {
+        let Some((job, _)) = self.pending.take() else { return };
+        let link = self.client.clone();
+        let ws = self.workspace.clone();
+        let done = cx.background_executor().spawn(async move { with(&link, |c| c.finish(&job, false)) });
+        cx.spawn(async move |cx| {
+            let text = match done.await {
+                Err(e) if e != "Disconnected" => format!("Database: {e}"),
+                _ => "The uncommitted change was rolled back".into(),
+            };
+            let _ = ws.update(cx, |w, cx| w.flash(text, cx));
+        })
+        .detach();
+    }
+
+    /// Its rows stay locked for everyone else until then.
+    fn count_down(&mut self, cx: &mut Context<Self>) {
+        self._countdown = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let more = this.update(cx, |v, cx| {
+                    let Some((_, left)) = &mut v.pending else { return false };
+                    *left = left.saturating_sub(1);
+                    // Disconnected meanwhile: it's rolled back already, `settle` says so.
+                    let gone = v.client.client.try_lock().is_ok_and(|c| c.is_none());
+                    if gone || *left == 0 {
+                        v.settle(false, cx);
+                    }
+                    cx.notify();
+                    v.pending.is_some()
+                });
+                if !more.unwrap_or(false) {
+                    return;
+                }
+            }
+        }));
     }
 
     /// Colors the editor's text if it changed since the last frame.
@@ -1255,24 +1380,35 @@ impl TableView {
         offset: usize,
     ) {
         self.stop_job(cx); // replaced by this one
+        self.confirm = None;
         (self.loading, self.cancelling, self.job) = (true, false, Default::default());
         cx.notify();
         let (client, db, job) = (self.client.clone(), self.db.clone(), self.job.clone());
         self._task = Some(cx.spawn(async move |this, cx| {
-            let (page, sql) = cx
+            let (page, sql, waits, writes_in) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut sql = sql;
+                    let (mut waits, mut writes_in) = (false, String::new());
                     let page = with(&client, |c| {
-                        c.job = job;
-                        f(c, &db, &mut sql)
+                        c.job = job.clone();
+                        let page = f(c, &db, &mut sql);
+                        waits = c.waits(&job);
+                        if page.as_ref().is_err_and(|e| e == db::WRITES) {
+                            writes_in = if db.is_empty() { c.database() } else { db.clone() };
+                        }
+                        page
                     });
-                    (page, sql)
+                    (page, sql, waits.then_some(job), writes_in)
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 (v.loading, v.cancelling) = (false, false);
                 cx.notify();
+                if let Some(job) = waits {
+                    v.pending = Some((job, PENDING_SECONDS));
+                    v.count_down(cx);
+                }
                 if v.table.is_some() {
                     // A cancelled load leaves the table as it was.
                     if page.as_ref().is_err_and(|e| e == db::CANCELLED) && matches!(v.raw, Some(Ok(_))) {
@@ -1286,6 +1422,9 @@ impl TableView {
                         v.view.sort = None;
                     }
                     v.shown = (v.mode, v.view.clone());
+                }
+                if v.query.is_some() && page.as_ref().is_err_and(|e| e == db::WRITES) {
+                    v.confirm = Some((sql.clone(), writes_in));
                 }
                 v.ran = sql;
                 v.sort = None;
@@ -1330,6 +1469,11 @@ impl TableView {
             cx.notify();
         } else if escape && self.loading {
             self.cancel(cx);
+        } else if escape && self.pending.is_some() {
+            self.settle(false, cx);
+        } else if escape && self.confirm.is_some() {
+            self.confirm = None;
+            cx.notify();
         } else if escape && self.selected.is_some() {
             self.selected = None;
             cx.notify();
@@ -1362,7 +1506,10 @@ impl TableView {
             match result {
                 Key::Ignored => return,
                 Key::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                Key::Changed => self.keep_draft(cx),
+                Key::Changed => {
+                    self.confirm = None; // it was for the text before
+                    self.keep_draft(cx)
+                }
                 Key::Moved => {}
             }
             cx.notify();
@@ -1403,6 +1550,137 @@ fn grid_rows(p: &db::Page, order: &[usize]) -> GridPage {
     (Arc::new(rows), Arc::new(widths), p.more)
 }
 
+impl TableView {
+    /// Commit or Roll back, over the result of the write that waits.
+    fn decision(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (_, left) = self.pending.as_ref()?;
+        let t = theme::get();
+        let color = t.state.needs_you;
+        let rows = match &self.raw {
+            Some(Ok(p)) if p.columns == [db::CHANGED] => p.rows.first().and_then(|r| r.first()?.clone()),
+            _ => None,
+        };
+        let title = match rows.as_deref() {
+            Some("1") => "1 row changed, not committed yet".to_string(),
+            Some(n) => format!("{n} rows changed, not committed yet"),
+            None => "The statement ran, not committed yet".to_string(),
+        };
+        let hint = format!("Rolled back by itself in {left} s, or when this closes. Until then the rows stay locked.");
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(z(space::SM))
+                .px(z(space::LG))
+                .py(z(space::MD))
+                .bg(gpui::Rgba { a: 0.08, ..color })
+                .border_b_1()
+                .border_color(gpui::Rgba { a: 0.35, ..color })
+                .child(ui::icon(icon::WARNING, 14., color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_color(t.text.primary).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(hint)),
+                )
+                .child(ui::button("db-commit", "Commit", true, true).on_click(cx.listener(
+                    |v, ev: &ClickEvent, window, cx| {
+                        // Not a double click's second half: the first one was on Run.
+                        if ev.click_count() == 1 {
+                            window.focus(&v.focus, cx);
+                            v.settle(true, cx);
+                        }
+                    },
+                )))
+                .child(ui::button("db-rollback", "Roll back", false, true).tooltip(tip("Esc")).on_click(cx.listener(
+                    |v, _: &ClickEvent, window, cx| {
+                        window.focus(&v.focus, cx);
+                        v.settle(false, cx);
+                    },
+                ))),
+        )
+    }
+
+    /// Asks before the statement in `confirm` runs. Only a click says yes: Ctrl+Enter pressed twice must not.
+    fn confirmation(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (sql, db) = self.confirm.as_ref()?;
+        let t = theme::get();
+        let color = t.state.needs_you;
+        let word = sql.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+        let action = match word.as_str() {
+            "update" => "Run UPDATE",
+            "delete" => "Run DELETE",
+            "insert" => "Run INSERT",
+            "replace" => "Run REPLACE",
+            "truncate" => "Run TRUNCATE",
+            "drop" => "Run DROP",
+            "alter" => "Run ALTER",
+            "create" => "Run CREATE",
+            _ => "Run it",
+        };
+        let place = match db.as_str() {
+            "" => self.client.label.clone(),
+            db => format!("{db} on {}", self.client.label),
+        };
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(z(space::MD))
+            .p(z(space::LG))
+            .rounded(z(radius::MD))
+            .bg(gpui::Rgba { a: 0.08, ..color })
+            .border_1()
+            .border_color(gpui::Rgba { a: 0.35, ..color })
+            .child(
+                div().flex().items_center().gap(z(space::SM)).child(ui::icon(icon::WARNING, 14., color)).child(
+                    div()
+                        .min_w_0()
+                        .text_color(t.text.primary)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("This changes {place}")),
+                ),
+            )
+            .child(
+                div()
+                    .id("db-confirm-sql")
+                    .max_h(z(220.))
+                    .overflow_y_scroll()
+                    .p(z(space::SM))
+                    .rounded(z(radius::SM))
+                    .bg(t.bg.base)
+                    .font_family(MONO_FONT)
+                    .text_size(self.font_size)
+                    .line_height(self.line_height)
+                    .text_color(t.text.primary)
+                    .child(sql.clone()),
+            )
+            .children(
+                db::write_warning(sql)
+                    .map(|w| div().text_color(color).font_weight(gpui::FontWeight::SEMIBOLD).child(w)),
+            )
+            .child(div().text_size(z(text_size::XS)).text_color(t.text.muted).child(db::undo_hint(sql)))
+            .child(
+                div()
+                    .flex()
+                    .gap(z(space::SM))
+                    .child(
+                        ui::button("db-confirm-run", action, true, true)
+                            .on_click(cx.listener(|v, _: &ClickEvent, window, cx| v.write(window, cx))),
+                    )
+                    .child(ui::button("db-confirm-no", "Don't run", false, true).tooltip(tip("Esc")).on_click(
+                        cx.listener(|v, _: &ClickEvent, window, cx| {
+                            v.confirm = None;
+                            window.focus(&v.focus, cx);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        Some(div().id("db-confirm").flex_1().min_h_0().overflow_y_scroll().p(z(space::LG)).child(card))
+    }
+}
+
 impl Focusable for TableView {
     fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
         self.focus.clone()
@@ -1435,7 +1713,12 @@ impl Render for TableView {
             (true, _) if self.cancelling => "Cancelling…".to_string(),
             (true, _) => "Running…".to_string(),
             (false, None) => crate::keys::sub("Ctrl+Enter runs").to_string(),
+            (false, _) if self.pending.is_some() => "Not committed yet".to_string(),
+            (false, _) if matches!(&self.raw, Some(Ok(p)) if db::is_committed(p)) => "Committed".to_string(),
+            (false, _) if self.confirm.is_some() => "Not run yet".to_string(),
             (false, Some(Err(e))) if e == db::CANCELLED => e.clone(),
+            (false, Some(Err(e))) if e == db::WRITES => "Not run".to_string(),
+            (false, Some(Err(e))) if e == db::ROLLED_BACK => "Rolled back".to_string(),
             (false, Some(Err(_))) => "Failed".to_string(),
             (false, Some(Ok(_))) if self.mode == Mode::Columns => match shown {
                 1 => "1 column".to_string(),
@@ -1465,7 +1748,8 @@ impl Render for TableView {
         let rows_mode = !querying && self.mode == Mode::Rows;
         let (prev, next) = (self.offset > 0 && !self.loading, more && !self.loading);
         let offset = self.offset;
-        let can_send = self.raw.is_some() && !self.loading;
+        // Sending closes the view, which would roll back.
+        let can_send = self.raw.is_some() && !self.loading && self.pending.is_none();
         let title = match &self.table {
             Some(table) => div()
                 .flex()
@@ -1685,7 +1969,9 @@ impl Render for TableView {
                     )
                     .when(area.text.is_empty(), |d| {
                         d.child(div().absolute().top(z(space::SM)).left(z(space::MD)).text_color(t.text.faint).child(
-                            crate::keys::sub("SELECT …  (Ctrl+Enter runs the statement at the cursor; read-only)"),
+                            crate::keys::sub(
+                                "SELECT …  (Ctrl+Enter runs the statement at the cursor; writes ask first)",
+                            ),
                         ))
                     }),
                 )
@@ -1734,7 +2020,9 @@ impl Render for TableView {
         let body = match &self.page {
             None if querying => div().into_any_element(),
             None => ui::note("Loading…").into_any_element(),
-            Some(Err(e)) if e == db::CANCELLED => ui::note(e.clone()).into_any_element(),
+            Some(Err(e)) if [db::CANCELLED, db::WRITES, db::ROLLED_BACK].contains(&e.as_str()) => {
+                ui::note(e.clone()).into_any_element()
+            }
             Some(Err(e)) => ui::note(e.clone()).text_color(t.state.error).into_any_element(),
             Some(Ok((rows, _, _))) if rows[0].is_empty() => ui::note("Done: no rows returned").into_any_element(),
             Some(Ok((rows, widths, more))) => table_grid(
@@ -1772,7 +2060,16 @@ impl Render for TableView {
             .child(header)
             .children(editor)
             .children(filter)
-            .child(history.map_or(body, |h| h.into_any_element()))
+            .children(self.decision(cx))
+            .children(match &self.raw {
+                Some(Ok(p)) => p.note.map(|n| ui::note(n).flex_none()),
+                _ => None,
+            })
+            .child(match (history, self.confirmation(cx)) {
+                (Some(h), _) => h.into_any_element(),
+                (None, Some(c)) => c.into_any_element(),
+                (None, None) => body,
+            })
             .children(cell.filter(|_| self.history.is_none()))
     }
 }
@@ -1788,6 +2085,7 @@ mod tests {
             numeric: vec![true, false],
             rows: vec![vec![Some("1".into()), None], vec![Some("22".into()), Some("x".repeat(90))]],
             more: true,
+            note: None,
         };
         let (rows, widths, more) = grid_rows(&p, &[1, 0]);
         assert_eq!(rows[2][1].as_ref(), NULL);

@@ -31,6 +31,12 @@ All notable changes to Dirigent are recorded here. The format follows
 - Review comments (#63) stay after Send, marked as sent, so you can check the fix: Resolve closes one, and those still
   open go out with the next batch. The Changes panel says how many are open and goes through their files, also when none
   has changes left.
+- SQL editor (#99): a statement that writes (`UPDATE`, `INSERT`, `ALTER` …) is no longer refused. The editor shows it with
+  the server and database it changes, warns when an `UPDATE` or `DELETE` has no `WHERE`, and runs it only after you
+  confirm. Then you see how many rows changed and pick Commit or Roll back; without an answer it's rolled back after
+  60 seconds, or when the editor closes. `CREATE`, `ALTER`, `DROP` and the like are committed by the server at once.
+  Only statements known to read run without asking, and still read-only: `SET GLOBAL`, `FLUSH`, `RESET MASTER`, `KILL`,
+  `CALL` and anything unknown ask first.
 - SQL editor (#99): Ctrl+Enter and Run run only the statement at the cursor instead of everything typed.
 - SQL editor (#99): a `SELECT` without a `LIMIT` stops on the server after the 1000 rows shown; the rest of a big
   table is no longer downloaded and thrown away.

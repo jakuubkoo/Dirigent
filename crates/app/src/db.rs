@@ -1,6 +1,7 @@
 //! The Database panel's data side: where a project's MySQL / MariaDB lives (its `.env`), and a read-only client
 //! for browsing it. The client is blocking: call it off the UI thread. TLS through rustls (`Tls`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -345,6 +346,8 @@ pub struct Page {
     /// None: SQL NULL.
     pub rows: Vec<Vec<Option<String>>>,
     pub more: bool,
+    /// What to know about it besides the rows.
+    pub note: Option<&'static str>,
 }
 
 /// How a table's rows are picked and ordered, on the server.
@@ -370,6 +373,41 @@ pub type Job = Arc<AtomicBool>;
 /// The error of a cancelled job.
 pub const CANCELLED: &str = "Cancelled";
 
+/// The error of a statement that has to be confirmed (`Client::write` runs it): it isn't known to only read, or the
+/// server refused it because it writes.
+pub const WRITES: &str = "This statement can change the database or its server, and nothing was run";
+
+/// What a rolled back write shows.
+pub const ROLLED_BACK: &str = "Rolled back";
+
+/// The column of a write's result.
+pub const CHANGED: &str = "Rows changed";
+const DONE: &str = "Result";
+const COMMITTED: &str = ", committed";
+
+/// Says so in a write's result.
+pub fn committed(page: &mut Page) {
+    if let [c] = &mut page.columns[..]
+        && (c == CHANGED || c == DONE)
+    {
+        c.push_str(COMMITTED);
+    }
+}
+
+pub fn is_committed(page: &Page) -> bool {
+    matches!(&page.columns[..], [c] if c.strip_suffix(COMMITTED).is_some_and(|c| c == CHANGED || c == DONE))
+}
+
+/// Whatever a typed `SET completion_type` says: no new transaction after it.
+const COMMIT: &str = "COMMIT AND NO CHAIN NO RELEASE";
+const ROLLBACK: &str = "ROLLBACK AND NO CHAIN NO RELEASE";
+
+/// After a statement that ended the transaction it ran in (a procedure with its own COMMIT or ROLLBACK).
+const ENDED: &str = "It ended its transaction itself, so there is nothing left to roll back here: check what changed.";
+
+/// How long a statement may take (seconds).
+const TIMEOUT: u64 = 15;
+
 /// Cancels a connection's running statement: `KILL QUERY` over a second connection, as the first one is busy.
 pub struct Stop {
     opts: mysql::Opts,
@@ -380,6 +418,8 @@ pub struct Stop {
     server: Option<String>,
     /// The job whose statement is on the server.
     running: Mutex<Option<Job>>,
+    /// Disconnected: nothing starts anymore.
+    closed: AtomicBool,
 }
 
 const SERVER: &str = "SELECT CONCAT_WS(':', @@hostname, @@port, @@server_id)";
@@ -392,11 +432,16 @@ impl Stop {
     /// Stops `job`: before it starts, or on the server. Returns once it's stopped; an error leaves it running.
     pub fn cancel(&self, job: &Job) -> Result<(), String> {
         job.store(true, Ordering::Relaxed);
+        self.kill(job).inspect_err(|_| job.store(false, Ordering::Relaxed))
+    }
+
+    /// Stops `job`'s statement if it's on the server.
+    fn kill(&self, job: &Job) -> Result<(), String> {
         let runs = |r: &Option<Job>| r.as_ref().is_some_and(|r| Arc::ptr_eq(r, job));
         if !runs(&self.running()) {
             return Ok(());
         }
-        let kill = || {
+        {
             let mut conn = mysql::Conn::new(self.opts.clone()).map_err(|e| clean(e, &self.pass))?;
             let server: Option<String> = conn.query_first(SERVER).map_err(|e| clean(e, &self.pass))?;
             if server.is_none() || server != self.server {
@@ -415,13 +460,16 @@ impl Stop {
                 std::thread::sleep(Duration::from_millis(200));
             }
             Err("the server didn't stop it".to_string())
-        };
-        kill().inspect_err(|_| job.store(false, Ordering::Relaxed))
+        }
     }
 
-    /// Whatever runs now.
-    pub fn cancel_running(&self) {
-        let job = self.running().clone();
+    /// Stops what runs now, and whatever waits for its turn.
+    pub fn close(&self) {
+        let job = {
+            let running = self.running();
+            self.closed.store(true, Ordering::Relaxed);
+            running.clone()
+        };
         if let Some(job) = job {
             let _ = self.cancel(&job);
         }
@@ -433,6 +481,9 @@ pub struct Client {
     pass: String,
     /// What the next statement belongs to.
     pub job: Job,
+    lost: Cell<bool>,
+    /// The write whose transaction waits for `finish`.
+    open: Option<Job>,
     pub stop: Arc<Stop>,
     /// The Docker container it runs in, when `host` named one.
     pub container: Option<String>,
@@ -567,7 +618,7 @@ fn ssh_error(dest: &str, e: &str) -> String {
     format!("SSH: {e}{hint}")
 }
 
-/// Connects read-only: the session refuses writes (`SET SESSION TRANSACTION READ ONLY`), and statements stop after
+/// Connects read-only: the session refuses writes (`SET SESSION TRANSACTION READ ONLY`) outside `Client::write`, and statements stop after
 /// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`). Through an SSH tunnel if `t.ssh`, through Docker
 /// if the host names a container or a Compose service of the project in `dir`.
 pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
@@ -638,19 +689,22 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
         }
     })?;
     // One of the two exists; the other fails harmlessly.
-    let _ = conn.query_drop("SET SESSION max_execution_time = 15000");
-    let _ = conn.query_drop("SET SESSION max_statement_time = 15");
+    let _ = conn.query_drop(format!("SET SESSION max_execution_time = {}", TIMEOUT * 1000));
+    let _ = conn.query_drop(format!("SET SESSION max_statement_time = {TIMEOUT}"));
     let stop = Stop {
         opts,
         pass: t.pass.clone(),
         id: conn.connection_id(),
         server: conn.query_first(SERVER).ok().flatten(),
         running: Mutex::new(None),
+        closed: AtomicBool::new(false),
     };
     Ok(Client {
         conn,
         pass: t.pass.clone(),
         job: Job::default(),
+        lost: Cell::new(false),
+        open: None,
         stop: Arc::new(stop),
         container,
         _tunnel: tunnel,
@@ -661,6 +715,8 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
 /// The driver's error as text, the password masked (errors may echo what was sent).
 fn clean(e: mysql::Error, pass: &str) -> String {
     let s = match e {
+        // ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
+        mysql::Error::MySqlError(e) if e.code == 1792 => return WRITES.into(),
         mysql::Error::MySqlError(e) => e.message,
         mysql::Error::DriverError(e) => e.to_string(),
         mysql::Error::IoError(e) => e.to_string(),
@@ -678,9 +734,37 @@ fn clean(e: mysql::Error, pass: &str) -> String {
     if pass.is_empty() { s } else { s.replace(pass, "•••") }
 }
 
+/// `clean`, and whether the connection is of no more use: after a timeout or a broken stream, the answer to one statement
+/// would be read as the next one's.
+fn failed(e: mysql::Error, pass: &str, lost: &Cell<bool>) -> String {
+    if matches!(e, mysql::Error::MySqlError(_)) {
+        return clean(e, pass);
+    }
+    lost.set(true);
+    format!("Connection lost, connect again ({})", clean(e, pass))
+}
+
 impl Client {
+    /// It has to be dropped (the server then rolls back what wasn't committed).
+    pub fn lost(&self) -> bool {
+        self.lost.get()
+    }
+
+    fn send(&mut self, sql: &str) -> Result<(), String> {
+        if self.lost() {
+            return Err("Connection lost, connect again".into());
+        }
+        self.conn.query_drop(sql).map_err(|e| failed(e, &self.pass, &self.lost))
+    }
+
+    /// The database statements run in when none is chosen.
+    pub fn database(&mut self) -> String {
+        let db = self.conn.query_first::<Option<String>, _>("SELECT DATABASE()");
+        db.map_err(|e| failed(e, &self.pass, &self.lost)).ok().flatten().flatten().unwrap_or_default()
+    }
+
     pub fn databases(&mut self) -> Result<Vec<String>, String> {
-        let all: Vec<String> = self.conn.query("SHOW DATABASES").map_err(|e| clean(e, &self.pass))?;
+        let all: Vec<String> = self.conn.query("SHOW DATABASES").map_err(|e| failed(e, &self.pass, &self.lost))?;
         Ok(all.into_iter().filter(|d| !SYSTEM.contains(&d.as_str())).collect())
     }
 
@@ -692,7 +776,7 @@ impl Client {
                  ORDER BY TABLE_NAME",
                 (db,),
             )
-            .map_err(|e| clean(e, &self.pass))?;
+            .map_err(|e| failed(e, &self.pass, &self.lost))?;
         Ok(rows.into_iter().map(|(name, kind, rows)| Table { name, view: kind == "VIEW", rows }).collect())
     }
 
@@ -708,6 +792,10 @@ impl Client {
         offset: usize,
         sql: &mut String,
     ) -> Result<Page, String> {
+        // Its rows aren't there for anyone else, and may never be.
+        if let Some(job) = self.open.clone() {
+            self.finish(&job, false)?;
+        }
         let key: Vec<String> = self
             .conn
             .exec(
@@ -715,7 +803,7 @@ impl Client {
                  AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX",
                 (db, table),
             )
-            .map_err(|e| clean(e, &self.pass))?;
+            .map_err(|e| failed(e, &self.pass, &self.lost))?;
         // Binary columns show only their size: nothing to search.
         let searched: Vec<String> = match view.filter.is_empty() {
             true => Vec::new(),
@@ -727,7 +815,7 @@ impl Client {
                      ORDER BY ORDINAL_POSITION",
                     (db, table),
                 )
-                .map_err(|e| clean(e, &self.pass))?,
+                .map_err(|e| failed(e, &self.pass, &self.lost))?,
         };
         *sql = page_sql(db, table, &key, view, &searched, offset);
         self.run(sql, PAGE)
@@ -736,13 +824,149 @@ impl Client {
     /// A typed statement (the first one in `sql`), in `db` (empty: none chosen). Keeps the first `QUERY_ROWS` rows
     /// of the first result; the server stops a SELECT without its own LIMIT there.
     ///
-    /// Writes fail: it runs in its own read-only transaction, rolled back after it. The session's own setting isn't
-    /// enough, a typed `SET SESSION TRANSACTION READ WRITE` turns it off: it can't change the transaction it runs in,
-    /// and is undone before the next statement. What's left: a CALL of a procedure that itself commits and starts a
-    /// `READ WRITE` transaction (only a user without write rights stops that).
+    /// Only what reads runs (`only_reads`: the server lets FLUSH or SET GLOBAL through), and writes in it fail: it has
+    /// its own read-only transaction, rolled back after it. The session's own setting isn't enough, a typed `SET SESSION
+    /// TRANSACTION READ WRITE` turns it off: it can't change the transaction it runs in, and is undone before the next
+    /// statement. What's left: a function in it that does more than read (only a user without the rights stops that).
     pub fn query(&mut self, db: &str, sql: &str) -> Result<Page, String> {
+        let sql = self.prepare(db, sql, true)?;
+        let page = if only_reads(sql) { self.run(sql, QUERY_ROWS) } else { Err(WRITES.into()) };
+        let _ = self.send(ROLLBACK);
+        let _ = self.send("SET SESSION sql_select_limit = DEFAULT");
+        page
+    }
+
+    /// Runs a typed statement that writes (only after the user confirmed it) in a transaction of its own, which then
+    /// waits for `finish` (`waits`). The server commits some at once (DDL). Without a result of its own: how many rows
+    /// changed. An error rolls it back.
+    pub fn write(&mut self, db: &str, sql: &str) -> Result<Page, String> {
+        let sql = self.prepare(db, sql, false)?;
+        // Gone afterwards if the statement ended the transaction.
+        let page = self.send("SAVEPOINT dirigent").and_then(|()| self.timed_write(sql));
+        let ended = !self.lost() && self.send("RELEASE SAVEPOINT dirigent").is_err();
+        let itself = commits_itself(sql);
+        match page {
+            Ok(mut page) if ended || itself => {
+                // A procedure may have begun another one, LOCK TABLES holds its tables. A statement that isn't known
+                // to wait for a COMMIT gets one: it was confirmed as final.
+                let rest = self.send(if itself { COMMIT } else { ROLLBACK }).and_then(|()| self.send("UNLOCK TABLES"));
+                self.read_only();
+                rest.map_err(|e| format!("The statement ran, check what changed: {e}"))?;
+                if itself {
+                    committed(&mut page);
+                } else {
+                    page.note = Some(ENDED);
+                }
+                Ok(page)
+            }
+            // A killed SLEEP() ends well.
+            Ok(_) if self.job.load(Ordering::Relaxed) => self.undo(CANCELLED.into()),
+            Ok(page) => {
+                self.open = Some(self.job.clone());
+                // Dirigent rolls back sooner; for a suspended computer, whose locks would stay.
+                let _ = self.send("SET SESSION wait_timeout = 90");
+                Ok(page)
+            }
+            // A deadlock's victim is rolled back by the server.
+            Err(e) if ended && !itself && !e.starts_with("Deadlock") => self.undo(format!("{e}. {ENDED}")),
+            Err(e) => self.undo(e),
+        }
+    }
+
+    /// After a write that failed with `e`.
+    fn undo(&mut self, e: String) -> Result<Page, String> {
+        let back = self.roll_back();
+        self.read_only();
+        Err(match back {
+            Ok(()) => e,
+            Err(why) => format!("{e}. {why}"),
+        })
+    }
+
+    /// Whether `job`'s write waits for `finish`.
+    pub fn waits(&self, job: &Job) -> bool {
+        self.open.as_ref().is_some_and(|o| Arc::ptr_eq(o, job))
+    }
+
+    /// Commits `job`'s write, or rolls it back.
+    pub fn finish(&mut self, job: &Job, commit: bool) -> Result<(), String> {
+        if !self.waits(job) {
+            return if commit { Err("Too late: it was rolled back".into()) } else { Ok(()) };
+        }
+        self.open = None;
+        let result = match commit {
+            true => self.send(COMMIT).map_err(|e| format!("COMMIT failed, check whether the change was made: {e}")),
+            false => self.roll_back(),
+        };
+        let _ = self.send("SET SESSION wait_timeout = DEFAULT");
+        self.read_only();
+        result
+    }
+
+    fn read_only(&mut self) {
+        let _ = self.send("SET SESSION TRANSACTION READ ONLY");
+    }
+
+    /// The error says what stays.
+    fn roll_back(&mut self) -> Result<(), String> {
+        if self.lost() || self.send(ROLLBACK).is_err() {
+            return Err("The server rolls back what it can, check whether the change was made".into());
+        }
+        // Changed tables without transactions (MyISAM), temporary tables created or dropped.
+        let warnings: Result<Vec<(String, u16, String)>, _> = self.conn.query("SHOW WARNINGS");
+        let warnings = warnings.map_err(|e| failed(e, &self.pass, &self.lost)).unwrap_or_default();
+        match warnings.into_iter().find(|w| matches!(w.1, 1196 | 1751 | 1752)) {
+            Some((.., why)) => Err(format!("Not all of it could be rolled back: {why}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The statement of `write`. The server's own timeout covers only SELECTs on MySQL, so this one stops the rest.
+    fn timed_write(&mut self, sql: &str) -> Result<Page, String> {
+        if !self.start() {
+            return Err(CANCELLED.into());
+        }
+        let (stop, job) = (self.stop.clone(), self.job.clone());
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let timer = std::thread::spawn(move || {
+            let late =
+                wait.recv_timeout(Duration::from_secs(TIMEOUT)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            // Not the job's own flag: the user didn't cancel it.
+            late && stop.kill(&job).is_ok()
+        });
+        let page = self.read(sql, QUERY_ROWS);
+        let changed = self.conn.affected_rows();
+        *self.stop.running() = None;
+        drop(done);
+        let late = timer.join().unwrap_or(false);
+        // One that finished is done, also when it was cancelled at the last moment.
+        match page {
+            Ok(p) if p.columns.is_empty() => {
+                // The rest reports 0 (TRUNCATE) or only its last statement's (CALL).
+                let counts = ["insert", "update", "delete", "replace"].contains(&verb(&bare_words(sql)));
+                let (column, value) = if counts { (CHANGED, changed.to_string()) } else { (DONE, "Done".into()) };
+                Ok(Page {
+                    columns: vec![column.into()],
+                    numeric: vec![counts],
+                    rows: vec![vec![Some(value)]],
+                    ..Default::default()
+                })
+            }
+            Ok(p) => Ok(p),
+            Err(_) if self.job.load(Ordering::Relaxed) => Err(CANCELLED.into()),
+            Err(_) if late => Err(format!("Stopped after {TIMEOUT} s")),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Before a typed statement: the first one in `sql`, a transaction for it begun (rolled back or read-only: `query`).
+    fn prepare<'a>(&mut self, db: &str, sql: &'a str, read_only: bool) -> Result<&'a str, String> {
+        // What follows would commit it.
+        if let Some(job) = self.open.clone() {
+            self.finish(&job, false)?;
+        }
         if !db.is_empty() {
-            self.conn.query_drop(format!("USE {}", quote(db))).map_err(|e| clean(e, &self.pass))?;
+            self.conn.query_drop(format!("USE {}", quote(db))).map_err(|e| failed(e, &self.pass, &self.lost))?;
         }
         // The driver lets several statements through at once, and a second one could end the transaction.
         let sql = statement_at(sql, 0).map_or("", |r| &sql[r]);
@@ -751,46 +975,78 @@ impl Client {
                 "EXECUTE and statements starting with /*! don't run here: they could get around read-only".into()
             );
         }
-        let limit = format!("SET SESSION sql_select_limit = {}", QUERY_ROWS + 1);
+        let limit = match read_only {
+            // One more than shown, for `more`. Only around typed statements: the table list must not be cut.
+            true => format!("SET SESSION sql_select_limit = {}", QUERY_ROWS + 1),
+            false => "SET SESSION sql_select_limit = DEFAULT".to_string(),
+        };
+        let access = if read_only { "READ ONLY" } else { "READ WRITE" };
         for setup in [
             // What an earlier statement may have changed. The charset and the backslash mode: the server has to see
             // the same single statement as `statement_at`.
             "SET NAMES utf8mb4",
             "SET SESSION autocommit = 1, sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')",
+            // For `one_statement`: MySQL's time limit doesn't cover it, and MariaDB runs some functions in it.
+            &format!("SET SESSION lock_wait_timeout = {TIMEOUT}"),
             "SET SESSION TRANSACTION READ ONLY",
-            // One more than shown, for `more`. Only around typed statements: the table list must not be cut.
-            &limit,
-            "START TRANSACTION READ ONLY",
         ] {
-            self.conn.query_drop(setup).map_err(|e| clean(e, &self.pass))?;
+            self.conn.query_drop(setup).map_err(|e| failed(e, &self.pass, &self.lost))?;
         }
-        let page = self.run(sql, QUERY_ROWS);
-        let _ = self.conn.query_drop("ROLLBACK");
-        let _ = self.conn.query_drop("SET SESSION sql_select_limit = DEFAULT");
-        page
+        self.one_statement(sql)?;
+        for setup in [
+            // The session too: DDL ends the transaction first and runs under this.
+            &format!("SET SESSION TRANSACTION {access}"),
+            &limit,
+            &format!("START TRANSACTION {access}"),
+        ] {
+            self.conn.query_drop(setup).map_err(|e| failed(e, &self.pass, &self.lost))?;
+        }
+        Ok(sql)
+    }
+
+    /// Fails unless the server parses `sql` as one statement; nothing runs. Whatever `statement_at` reads differently
+    /// than the server (ANSI_QUOTES, odd comments) can't hide a second one, and a typo asks for no confirmation.
+    fn one_statement(&mut self, sql: &str) -> Result<(), String> {
+        if !self.start() {
+            return Err(CANCELLED.into());
+        }
+        let parsed = self.conn.query_drop(format!("PREPARE dirigent FROM {}", literal(sql)));
+        *self.stop.running() = None;
+        match parsed {
+            _ if self.job.load(Ordering::Relaxed) => Err(CANCELLED.into()),
+            // Except when it didn't parse (1064), or didn't get to it: no room for one more (1461), a locked table
+            // (1205, 1969). The rest is a missing table, or a statement that can't be prepared.
+            Err(mysql::Error::MySqlError(e)) if ![1064, 1205, 1461, 1969].contains(&e.code) => Ok(()),
+            parsed => parsed.map_err(|e| failed(e, &self.pass, &self.lost)),
+        }
+    }
+
+    /// The job's statement goes to the server now. False: it was cancelled before.
+    fn start(&mut self) -> bool {
+        let mut running = self.stop.running();
+        let go = !self.job.load(Ordering::Relaxed) && !self.stop.closed.load(Ordering::Relaxed);
+        if go {
+            *running = Some(self.job.clone());
+        }
+        go
     }
 
     /// `read`, unless its job is cancelled before or meanwhile.
     fn run(&mut self, sql: &str, cap: usize) -> Result<Page, String> {
-        let job = self.job.clone();
-        {
-            let mut running = self.stop.running();
-            if job.load(Ordering::Relaxed) {
-                return Err(CANCELLED.into());
-            }
-            *running = Some(job.clone());
+        if !self.start() {
+            return Err(CANCELLED.into());
         }
         let page = self.read(sql, cap);
         *self.stop.running() = None;
         // Also over a result: a killed `SELECT SLEEP(9)` returns a row.
-        if job.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { page }
+        if self.job.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { page }
     }
 
     /// Plain text protocol: every cell arrives as text. Reads `cap` rows and one more (for `more`).
     /// ponytail: the rest of a bigger result (a typed LIMIT above `cap`, SHOW) is still read off the wire and
     /// dropped (the statement timeout bounds it); `Stop` it at the cap if that gets slow.
     fn read(&mut self, sql: &str, cap: usize) -> Result<Page, String> {
-        let mut result = self.conn.query_iter(sql).map_err(|e| clean(e, &self.pass))?;
+        let mut result = self.conn.query_iter(sql).map_err(|e| failed(e, &self.pass, &self.lost))?;
         let cols = result.columns();
         let cols = cols.as_ref();
         let columns = cols.iter().map(|c| c.name_str().into_owned()).collect();
@@ -799,7 +1055,7 @@ impl Client {
         let mut rows = Vec::new();
         let mut kept = 0;
         for row in result.by_ref() {
-            let row = row.map_err(|e| clean(e, &self.pass))?;
+            let row = row.map_err(|e| failed(e, &self.pass, &self.lost))?;
             if rows.len() <= cap {
                 let cells = row.unwrap().into_iter().zip(&binary).map(|(v, &bin)| {
                     let c = cell(v, bin, if kept < FULL_BYTES { MAX_CELL } else { SHORT_CELL });
@@ -809,20 +1065,25 @@ impl Client {
                 rows.push(cells.collect());
             }
         }
+        // A procedure's further results. An error in them counts, and dropping `result` would swallow it.
+        while let Some(set) = result.iter() {
+            for row in set {
+                row.map_err(|e| failed(e, &self.pass, &self.lost))?;
+            }
+        }
         drop(result);
         let more = rows.len() > cap;
         rows.truncate(cap);
-        Ok(Page { columns, numeric, rows, more })
+        Ok(Page { columns, numeric, rows, more, note: None })
     }
 }
 
 /// The statement at byte offset `cursor` (without its `;` and the comments before it). Right after a `;`, or in
 /// the rest of its line, that's the statement it ends; past the last statement, the last one. None: only comments
 /// and spaces. Semicolons in strings, quoted names and comments don't count.
-/// ponytail: no DELIMITER and no BEGIN … END bodies (creating routines is a write, refused here anyway).
+/// ponytail: no DELIMITER and no BEGIN … END bodies (creating a routine is cut at the first `;`: a syntax error).
 pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
     let b = sql.as_bytes();
-    let find = |from: usize, end: &str| sql[from..].find(end).map_or(b.len(), |i| from + i + end.len());
     let mut last = None;
     // The first byte of the current statement that isn't a space or a comment.
     let mut start = None;
@@ -846,29 +1107,81 @@ pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> 
             i += 1;
             continue;
         }
-        // `--` starts a comment only before a space (`1--1` is arithmetic); `/*!` and MariaDB's `/*M!` run, so
-        // they're no comments.
-        let dashes = rest.starts_with(b"--") && rest.get(2).is_none_or(|c| c.is_ascii_whitespace());
-        if dashes || rest[0] == b'#' {
-            i = find(i, "\n");
-        } else if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") && !rest.starts_with(b"/*M!") {
-            i = find(i + 2, "*/");
-        } else if rest[0].is_ascii_whitespace() {
-            i += 1;
-        } else {
+        let (end, blank) = token(sql, i);
+        if !blank {
             start.get_or_insert(i);
-            let quote = rest[0];
-            i += 1;
-            if matches!(quote, b'\'' | b'"' | b'`') {
-                // A doubled quote reads as two strings in a row: same result.
-                while i < b.len() && b[i] != quote {
-                    i += if b[i] == b'\\' && quote != b'`' { 2 } else { 1 };
-                }
-                i = (i + 1).min(b.len());
-            }
         }
+        i = end;
     }
     last
+}
+
+/// Where the piece of SQL at byte `i` ends (a comment, something quoted, else one byte), and whether it's a comment or a
+/// space.
+fn token(sql: &str, i: usize) -> (usize, bool) {
+    let b = sql.as_bytes();
+    let rest = &b[i..];
+    let find = |from: usize, end: &str| sql[from..].find(end).map_or(b.len(), |i| from + i + end.len());
+    // `--` starts a comment only before a space (`1--1` is arithmetic); `/*!` and MariaDB's `/*M!` run, so they're no
+    // comments.
+    let dashes = rest.starts_with(b"--") && rest.get(2).is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control());
+    if dashes || rest[0] == b'#' {
+        return (find(i, "\n"), true);
+    }
+    if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") && !rest.starts_with(b"/*M!") {
+        return (find(i + 2, "*/"), true);
+    }
+    let quote = rest[0];
+    let mut end = i + 1;
+    if matches!(quote, b'\'' | b'"' | b'`') {
+        // A doubled quote reads as two strings in a row: same result.
+        while end < b.len() && b[end] != quote {
+            end += if b[end] == b'\\' && quote != b'`' { 2 } else { 1 };
+        }
+        end = (end + 1).min(b.len());
+    }
+    (end, quote.is_ascii_whitespace())
+}
+
+/// The statement's words in lower case, without comments, quoted text and what's in parentheses.
+fn bare_words(sql: &str) -> Vec<String> {
+    unquoted_words(sql, false)
+}
+
+fn unquoted_words(sql: &str, parens: bool) -> Vec<String> {
+    let (mut out, mut depth, mut i) = (Vec::new(), 0usize, 0);
+    while i < sql.len() {
+        let (end, blank) = token(sql, i);
+        let c = sql.as_bytes()[i];
+        match c {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let skip = blank || (depth > 0 && !parens) || matches!(c, b'\'' | b'"' | b'`' | b'(' | b')');
+        out.push(if skip { b' ' } else { c });
+        i = end;
+    }
+    String::from_utf8_lossy(&out)
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// What the statement does: its first word, or the one after `WITH …` and `SET STATEMENT … FOR`.
+fn verb(words: &[String]) -> &str {
+    let first = words.first().map_or("", String::as_str);
+    // Where the statement itself starts; elsewhere REPLACE is a function.
+    let from = match first {
+        "with" => 0,
+        "set" if words.get(1).is_some_and(|w| w == "statement") => {
+            words.iter().position(|w| w == "for").map_or(words.len(), |i| i + 1)
+        }
+        _ => return first,
+    };
+    let verbs = ["select", "table", "values", "insert", "update", "delete", "replace", "truncate"];
+    words[from..].iter().map(String::as_str).find(|w| verbs.contains(w)).unwrap_or(first)
 }
 
 /// MariaDB's `EXECUTE IMMEDIATE '…'` (or a prepared one) can hold a whole block that ends the read-only transaction and
@@ -877,6 +1190,79 @@ pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> 
 fn runs_hidden_sql(sql: &str) -> bool {
     let word = sql.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
     sql.starts_with("/*") || word == "execute" || (word == "set" && sql.to_ascii_lowercase().contains("execute"))
+}
+
+const LOGS: &str = "It deletes binary logs: replicas and restoring from a backup need them.";
+
+/// What to know before confirming a statement that writes.
+pub fn write_warning(sql: &str) -> Option<&'static str> {
+    let words = bare_words(sql);
+    let has = |w: &str| words.iter().any(|x| x == w);
+    match verb(&words) {
+        "update" | "delete" if !has("where") => Some(match has("limit") || has("join") {
+            true => "No WHERE: check which rows it changes.",
+            false => "No WHERE: it changes every row.",
+        }),
+        "truncate" => Some("It deletes every row of the table."),
+        "drop" => Some("It deletes what it names, with the data in it."),
+        "purge" => Some(LOGS),
+        "reset" if has("master") || has("binary") => Some(LOGS),
+        _ => None,
+    }
+}
+
+/// Whether a typed statement runs without a confirmation: it's known to read, or to change only this session. The
+/// server's read-only transaction refuses writes in it, but not what goes around transactions. `sql`: from
+/// `statement_at`.
+/// ponytail: a function that does more than read (SET GLOBAL in a stored one, a UDF) isn't seen.
+fn only_reads(sql: &str) -> bool {
+    let words = bare_words(sql);
+    let word = |i: usize| words.get(i).map_or("", String::as_str);
+    let lower = sql.to_ascii_lowercase();
+    let has = |parts: &[&str]| parts.iter().any(|p| lower.contains(p));
+    // `/*! … */` runs, so it can hold any of the words looked for here. INTO OUTFILE writes a file on the server.
+    let file = |w: &String| w == "outfile" || w == "dumpfile";
+    // With ANSI_QUOTES a backslash escapes no `"`: what looks quoted here may not be.
+    if has(&["/*!", "/*m!"])
+        || (sql.contains('\\') && has(&["outfile", "dumpfile"]))
+        || unquoted_words(sql, true).iter().any(file)
+    {
+        return false;
+    }
+    match word(0) {
+        _ if sql.starts_with('(') => true,
+        "" | "select" | "with" | "table" | "values" | "show" | "explain" | "describe" | "desc" | "help" | "use"
+        | "commit" | "rollback" => true,
+        // MariaDB's ANALYZE of a statement, not of a table.
+        "analyze" => ["select", "with", "format"].contains(&word(1)),
+        "begin" => ["", "work"].contains(&word(1)),
+        "start" => word(1) == "transaction",
+        // Not SET DEFAULT ROLE and SET STATEMENT … FOR (any statement).
+        "set" => !["default", "statement", "resource"].contains(&word(1)) && !has(&["global", "persist", "password"]),
+        _ => false,
+    }
+}
+
+/// Final when it ran: the server commits it by itself (DDL), or it isn't part of a transaction (FLUSH, SET GLOBAL).
+fn commits_itself(sql: &str) -> bool {
+    let words = bare_words(sql);
+    match verb(&words) {
+        "create" | "drop" => words.get(1).is_none_or(|w| w != "temporary"),
+        "insert" | "update" | "delete" | "replace" | "load" | "call" | "do" => false,
+        "truncate" => true,
+        _ => !only_reads(sql),
+    }
+}
+
+/// What the confirmation says about taking it back.
+pub fn undo_hint(sql: &str) -> &'static str {
+    if commits_itself(sql) {
+        "It takes effect at once: it can't be rolled back."
+    } else if ["call", "do", "select"].contains(&verb(&bare_words(sql))) {
+        "Then you commit or roll back, but a procedure or a function can do what can't be rolled back."
+    } else {
+        "You see how many rows changed, then you commit or roll back."
+    }
 }
 
 /// Rows a typed query shows.
@@ -891,6 +1277,9 @@ pub fn prompt(db: &str, sql: &str, result: &Result<Page, String>) -> String {
         out.push_str(&format!(" `{db}`"));
     }
     out.push_str(&format!(":\n\n```sql\n{}\n```\n\n", sql.trim()));
+    if let Ok(Page { note: Some(note), .. }) = result {
+        out.push_str(&format!("{note}\n\n"));
+    }
     match result {
         Err(e) => out.push_str(&format!("It failed: {e}\n")),
         Ok(p) if p.columns.is_empty() => out.push_str("It returned no rows.\n"),
@@ -1198,6 +1587,7 @@ mod tests {
             numeric: vec![true, false],
             rows: vec![vec![Some("1".into()), Some("a|b".into())], vec![Some("2".into()), None]],
             more: false,
+            note: None,
         };
         let text = prompt("shop", " SELECT 1 ", &Ok(p));
         assert!(text.starts_with("A query against the MySQL database `shop`:\n\n```sql\nSELECT 1\n```"));
@@ -1255,6 +1645,7 @@ mod tests {
             numeric: vec![numeric],
             rows: cells.iter().map(|c| vec![c.map(String::from)]).collect(),
             more: false,
+            note: None,
         };
         let p = page(true, &[Some("10"), None, Some("9"), Some("-1.5"), Some("9")]);
         assert_eq!(sorted(&p, 0, false), [1, 3, 2, 4, 0]);
@@ -1445,12 +1836,17 @@ mod tests {
 
         const DELETE: &str = "DELETE FROM dirigent_ro_probe";
         let hidden = format!(r"SELECT '\'; COMMIT; START TRANSACTION READ WRITE; {DELETE}; COMMIT; -- '");
+        let ansi = format!(r#"SELECT 1 AS "a\"; COMMIT; START TRANSACTION READ WRITE; {DELETE}; COMMIT; -- ""#);
         let block = format!("'BEGIN NOT ATOMIC COMMIT; START TRANSACTION READ WRITE; {DELETE}; COMMIT; END'");
         let scripts: &[&[&str]] = &[
             &[DELETE],
             &["SET SESSION TRANSACTION READ WRITE", DELETE],
             &["SET TRANSACTION READ WRITE", DELETE],
             &["START TRANSACTION READ WRITE", DELETE, "COMMIT"],
+            // In this mode a backslash escapes nothing in "…".
+            &["SET SESSION sql_mode = 'ANSI_QUOTES'", &ansi],
+            // Comments for the server.
+            &["SELECT 1 --\x0b '\n; COMMIT; START TRANSACTION READ WRITE; DELETE FROM dirigent_ro_probe; COMMIT; -- '"],
             &["SET autocommit = 0", "SET SESSION TRANSACTION READ WRITE", DELETE, "COMMIT"],
             &["COMMIT; START TRANSACTION READ WRITE; DELETE FROM dirigent_ro_probe; COMMIT"],
             &["SELECT 1 /*M! ; COMMIT; START TRANSACTION READ WRITE; DELETE FROM dirigent_ro_probe; COMMIT */"],
@@ -1475,7 +1871,326 @@ mod tests {
             // The connection still reads.
             assert_eq!(c.query(&t.db, "SELECT id FROM dirigent_ro_probe").unwrap().rows.len(), 2, "{script:?}");
         }
+        // MariaDB runs this function while it only prepares the statement.
+        admin.query_drop("DROP FUNCTION IF EXISTS dirigent_ro_fn").unwrap();
+        let _ = admin.query_drop("SET GLOBAL log_bin_trust_function_creators = 1");
+        admin
+            .query_drop(
+                "CREATE FUNCTION dirigent_ro_fn() RETURNS INT BEGIN INSERT INTO dirigent_ro_probe VALUES (3); \
+                 RETURN 1; END",
+            )
+            .unwrap();
+        let mut c = connect(&t, None).unwrap();
+        c.query(&t.db, "SET SESSION TRANSACTION READ WRITE").unwrap();
+        assert!(c.query(&t.db, "SELECT ROUND(1.555, dirigent_ro_fn())").is_err());
+        let left: Option<u32> = admin.query_first("SELECT COUNT(*) FROM dirigent_ro_probe").unwrap();
+        assert_eq!(left, Some(2));
+        admin.query_drop("DROP FUNCTION dirigent_ro_fn").unwrap();
+        // A locked table: the time limit, and the connection stays.
+        admin.query_drop("LOCK TABLES dirigent_ro_probe WRITE").unwrap();
+        let started = std::time::Instant::now();
+        assert!(c.query(&t.db, "SELECT * FROM dirigent_ro_probe").is_err());
+        assert!(!c.lost() && started.elapsed() < Duration::from_secs(TIMEOUT + 4), "{:?}", started.elapsed());
+        admin.query_drop("UNLOCK TABLES").unwrap();
+        assert_eq!(c.query(&t.db, "SELECT * FROM dirigent_ro_probe").unwrap().rows.len(), 2);
         admin.query_drop("DROP TABLE dirigent_ro_probe").unwrap();
+    }
+
+    #[test]
+    fn writes_without_a_where_are_pointed_out() {
+        for sql in [
+            "UPDATE t SET a = 1",
+            "delete from t",
+            "TRUNCATE t",
+            "DROP TABLE t",
+            "DELETE FROM t -- WHERE id = 5",
+            "DELETE FROM t /* where */ LIMIT 1",
+            "UPDATE t SET note = 'where'",
+            "UPDATE t SET a = (SELECT b FROM u WHERE u.id = 1)",
+            "WITH c AS (SELECT 1 WHERE 1) DELETE FROM t",
+            "SET STATEMENT max_statement_time = 1 FOR DELETE FROM t",
+        ] {
+            assert!(write_warning(sql).is_some(), "{sql}");
+        }
+        for sql in [
+            "",
+            "UPDATE t SET a = 1 WHERE id = 2",
+            "DELETE FROM t\nwhere(id = 2)",
+            "DELETE FROM `t` WHERE a = '('",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            assert!(write_warning(sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_known_reads_run_without_a_confirmation() {
+        for sql in [
+            "",
+            "SELECT 1",
+            "SELECT * FROM `outfile` WHERE a = 'into outfile'",
+            "SELECT outfile_id FROM outfile_log",
+            "select REPLACE(a, 'x', 'y') from t",
+            "(SELECT 1) UNION (SELECT 2)",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "SHOW MASTER STATUS",
+            "EXPLAIN DELETE FROM t",
+            "ANALYZE FORMAT=JSON SELECT 1",
+            "SET @a = 1",
+            "SET NAMES utf8mb4",
+            "SET SESSION sql_mode = DEFAULT",
+            "START TRANSACTION READ WRITE",
+            "BEGIN",
+            "USE shop",
+        ] {
+            assert!(only_reads(sql), "{sql}");
+        }
+        for sql in [
+            "SET GLOBAL max_connections = 5",
+            "SET @a = 1, @@global.max_connections = 5",
+            "SET @@`GLOBAL`.max_connections = 5",
+            "SET PERSIST max_connections = 5",
+            "SET PASSWORD = 'x'",
+            "SET /* x */ DEFAULT ROLE a TO b",
+            "SET STATEMENT max_statement_time = 1 FOR FLUSH LOGS",
+            "SET @a = 1 /*!80000 , GLOBAL max_connections = 5 */",
+            "FLUSH LOGS",
+            "RESET MASTER",
+            "PURGE BINARY LOGS TO 'x'",
+            "KILL 5",
+            "SHUTDOWN",
+            "START SLAVE",
+            "BEGIN NOT ATOMIC FLUSH LOGS",
+            "SELECT 1 INTO OUTFILE '/tmp/x'",
+            r#"SELECT 1 AS "a\" INTO OUTFILE '/tmp/x' -- ""#,
+            "(SELECT 1 INTO DUMPFILE '/tmp/x')",
+            "ANALYZE TABLE t",
+            "ANALYZE LOCAL TABLE t",
+            "CALL p()",
+            "NEW THING",
+        ] {
+            assert!(!only_reads(sql), "{sql}");
+        }
+        assert!(write_warning("RESET MASTER").is_some() && write_warning("RESET QUERY CACHE").is_none());
+    }
+
+    #[test]
+    fn what_the_server_commits_itself() {
+        for sql in [
+            "DROP TABLE t",
+            "/* x */ CREATE TABLE t (a INT)",
+            "SET PASSWORD FOR u = 'x'",
+            "TRUNCATE t",
+            "FLUSH LOGS",
+            "SET GLOBAL a = 1",
+            "SET GLOBAL sql_mode = REPLACE(@@GLOBAL.sql_mode, 'x', '')",
+            "WITH c AS (SELECT 1) SELECT REPLACE(a, 'x', '') FROM c INTO OUTFILE '/tmp/x'",
+        ] {
+            assert!(commits_itself(sql), "{sql}");
+        }
+        for sql in ["CREATE TEMPORARY TABLE t (a INT)", "SET @a = 1", "UPDATE t SET a = 1", "CALL p()"] {
+            assert!(!commits_itself(sql), "{sql}");
+        }
+        assert!(undo_hint("CALL p()").contains("procedure"));
+    }
+
+    /// In a table of its own (`dirigent_write_probe`) it creates and drops.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_DB"]
+    fn live_confirmed_writes() {
+        let t = parse_url(&std::env::var("DIRIGENT_TEST_DB").unwrap()).unwrap();
+        let mut admin = test_admin(&t);
+        admin.query_drop("DROP TABLE IF EXISTS dirigent_write_probe").unwrap();
+        let mut c = connect(&t, None).unwrap();
+        let count = |admin: &mut mysql::Conn, what: &str| -> u32 {
+            admin.query_first(format!("SELECT COUNT(*) FROM dirigent_write_probe WHERE {what}")).unwrap().unwrap()
+        };
+        // Runs it and commits: how many rows changed.
+        fn commit(c: &mut Client, db: &str, sql: &str) -> Result<String, String> {
+            let p = c.write(db, sql)?;
+            let job = c.job.clone();
+            assert!(c.waits(&job), "{sql}");
+            c.finish(&job, true)?;
+            Ok(p.rows[0][0].clone().unwrap())
+        }
+        let create = "CREATE TABLE dirigent_write_probe (id INT PRIMARY KEY, n INT) ENGINE=InnoDB";
+        // The server says which statements write, and which it commits at once.
+        assert_eq!(c.query(&t.db, create), Err(WRITES.to_string()));
+        assert!(is_committed(&c.write(&t.db, create).unwrap()));
+        assert!(!c.waits(&c.job.clone()));
+        let insert = "INSERT INTO dirigent_write_probe VALUES (1, 1), (2, 1), (3, 5)";
+        assert_eq!(c.query(&t.db, insert), Err(WRITES.to_string()));
+        assert_eq!(count(&mut admin, "1"), 0, "asking changes nothing");
+        // Rolled back, and nothing seen from outside before the decision.
+        assert_eq!(c.write(&t.db, insert).unwrap().rows, [[Some("3".to_string())]]);
+        assert_eq!(count(&mut admin, "1"), 0);
+        let job = c.job.clone();
+        c.finish(&job, false).unwrap();
+        assert!(c.finish(&job, true).is_err(), "too late");
+        assert_eq!(count(&mut admin, "1"), 0);
+        assert_eq!(commit(&mut c, &t.db, insert).unwrap(), "3");
+        assert_eq!(count(&mut admin, "1"), 3);
+        // Any other statement rolls a waiting one back instead of committing it; so does the next write.
+        c.write(&t.db, "DELETE FROM dirigent_write_probe").unwrap();
+        assert_eq!(c.tables(&t.db).unwrap().iter().filter(|t| t.name == "dirigent_write_probe").count(), 1);
+        assert!(c.waits(&c.job.clone()), "browsing doesn't");
+        assert_eq!(c.query(&t.db, "SELECT * FROM dirigent_write_probe").unwrap().rows.len(), 3);
+        assert!(!c.waits(&c.job.clone()));
+        let old = c.job.clone();
+        c.write(&t.db, "DELETE FROM dirigent_write_probe").unwrap();
+        c.job = Job::default();
+        c.write(&t.db, "UPDATE dirigent_write_probe SET n = 8 WHERE id = 1").unwrap();
+        c.finish(&old, false).unwrap();
+        let job = c.job.clone();
+        assert!(c.waits(&job), "an old view's rollback isn't for this one");
+        c.finish(&job, true).unwrap();
+        assert_eq!((count(&mut admin, "1"), count(&mut admin, "n = 8")), (3, 1));
+        commit(&mut c, &t.db, "UPDATE dirigent_write_probe SET n = 1 WHERE id = 1").unwrap();
+        // A lost connection (Disconnect) doesn't commit.
+        let mut gone = connect(&t, None).unwrap();
+        gone.write(&t.db, "DELETE FROM dirigent_write_probe").unwrap();
+        drop(gone);
+        assert_eq!(count(&mut admin, "1"), 3);
+        // Variables of earlier statements are there: it's the same session.
+        c.query(&t.db, "SET @n = 1").unwrap();
+        let update = "UPDATE dirigent_write_probe SET n = 2 WHERE n = @n; DELETE FROM dirigent_write_probe";
+        assert_eq!(commit(&mut c, &t.db, update).unwrap(), "2");
+        assert_eq!((count(&mut admin, "n = 2"), count(&mut admin, "1")), (2, 3), "only the first statement");
+        // A failed one leaves nothing behind.
+        assert!(c.write(&t.db, "INSERT INTO dirigent_write_probe VALUES (9, 9), (1, 1)").is_err());
+        assert_eq!(count(&mut admin, "id = 9"), 0);
+        // What the server runs in a read-only transaction too: asked about, and final.
+        let setting = |admin: &mut mysql::Conn| -> u32 {
+            admin.query_first("SELECT @@GLOBAL.max_connect_errors").unwrap().unwrap()
+        };
+        assert_eq!(c.query(&t.db, "--\x01SELECT\nFLUSH STATUS"), Err(WRITES.to_string()));
+        let before = setting(&mut admin);
+        let set = format!("SET GLOBAL max_connect_errors = {}", before + 1);
+        for sql in [set.as_str(), "FLUSH STATUS", "RESET MASTER", "KILL 1", "SELECT 1 INTO OUTFILE '/tmp/x'"] {
+            assert_eq!(c.query(&t.db, sql), Err(WRITES.to_string()), "{sql}");
+        }
+        assert_eq!(setting(&mut admin), before);
+        for sql in [set.as_str(), "FLUSH STATUS"] {
+            assert!(is_committed(&c.write(&t.db, sql).unwrap()), "{sql}");
+            assert!(!c.waits(&c.job.clone()));
+        }
+        assert_eq!(setting(&mut admin), before + 1);
+        admin.query_drop(format!("SET GLOBAL max_connect_errors = {before}")).unwrap();
+        // A typo isn't something to confirm.
+        assert!(c.query(&t.db, "SELCT 'it''s' ").unwrap_err().contains("syntax"));
+        assert!(!c.lost() && c.query(&t.db, "SELECT 1").is_ok());
+        // More rows than a query shows.
+        let ten = "(SELECT 0 d UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 \
+                   UNION SELECT 7 UNION SELECT 8 UNION SELECT 9)";
+        let many = format!(
+            "INSERT INTO dirigent_write_probe SELECT 100 + a.d + 10 * b.d + 100 * c.d + 1000 * e.d, 0 FROM {ten} a, \
+             {ten} b, {ten} c, (SELECT 0 d UNION SELECT 1) e"
+        );
+        assert_eq!(commit(&mut c, &t.db, &many).unwrap(), "2000");
+        // Cancelled: rolled back. Before its turn: never sent.
+        let slow = "UPDATE dirigent_write_probe SET n = 7 WHERE SLEEP(0.05) = 0";
+        let (stop, job) = (c.stop.clone(), c.job.clone());
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            stop.cancel(&job)
+        });
+        assert_eq!(c.write(&t.db, slow), Err(CANCELLED.to_string()));
+        cancel.join().unwrap().unwrap();
+        assert_eq!(c.write(&t.db, "DELETE FROM dirigent_write_probe"), Err(CANCELLED.to_string()));
+        assert_eq!((count(&mut admin, "n = 7"), count(&mut admin, "1")), (0, 2003));
+        // A cancelled SLEEP() ends well: rolled back all the same.
+        c.job = Job::default();
+        let (stop, job) = (c.stop.clone(), c.job.clone());
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            stop.cancel(&job)
+        });
+        let e = c.write(&t.db, "INSERT INTO dirigent_write_probe VALUES (5000, SLEEP(8))").unwrap_err();
+        cancel.join().unwrap().unwrap();
+        assert_eq!((e.as_str(), count(&mut admin, "id = 5000")), (CANCELLED, 0));
+        // A procedure that fails after its first result.
+        c.job = Job::default();
+        admin.query_drop("DROP PROCEDURE IF EXISTS dirigent_probe").unwrap();
+        admin
+            .query_drop(
+                "CREATE PROCEDURE dirigent_probe() BEGIN SELECT 'one'; UPDATE dirigent_write_probe SET n = 50; \
+                 SELECT 'two'; INSERT INTO dirigent_write_probe VALUES (1, 1); END",
+            )
+            .unwrap();
+        assert_eq!(c.query(&t.db, "CALL dirigent_probe()"), Err(WRITES.to_string()));
+        assert!(c.write(&t.db, "CALL dirigent_probe()").unwrap_err().contains("Duplicate"));
+        assert_eq!(count(&mut admin, "n = 50"), 0);
+        admin.query_drop("DROP PROCEDURE dirigent_probe").unwrap();
+        // One that ends the transaction itself: never "committed" or "cancelled" alone.
+        for (body, ok, left) in [
+            ("UPDATE dirigent_write_probe SET n = 60; COMMIT; SELECT 'x'", true, 2003),
+            (
+                "UPDATE dirigent_write_probe SET n = 61; COMMIT; INSERT INTO dirigent_write_probe VALUES (1, 1)",
+                false,
+                2003,
+            ),
+            ("START TRANSACTION; UPDATE dirigent_write_probe SET n = 62", true, 0),
+            (
+                "DECLARE EXIT HANDLER FOR 1062 ROLLBACK; UPDATE dirigent_write_probe SET n = 63; \
+                 INSERT INTO dirigent_write_probe VALUES (1, 1)",
+                true,
+                0,
+            ),
+        ] {
+            admin.query_drop(format!("CREATE PROCEDURE dirigent_probe() BEGIN {body}; END")).unwrap();
+            let r = c.write(&t.db, "CALL dirigent_probe()");
+            match &r {
+                Ok(p) => assert!(ok && p.note == Some(ENDED) && !is_committed(p), "{body}: {p:?}"),
+                Err(e) => assert!(!ok && e.contains(ENDED), "{body}: {e}"),
+            }
+            assert!(!c.waits(&c.job.clone()));
+            let n: String = body.split("n = ").nth(1).unwrap().chars().take(2).collect();
+            assert_eq!(count(&mut admin, &format!("n = {n}")), left, "{body}");
+            admin.query_drop("DROP PROCEDURE dirigent_probe").unwrap();
+        }
+        // Opening a table never shows what isn't committed.
+        c.write(&t.db, "UPDATE dirigent_write_probe SET n = 70").unwrap();
+        let p = c.page(&t.db, "dirigent_write_probe", &View::default(), 0, &mut String::new()).unwrap();
+        assert!(p.rows.iter().all(|r| r[1].as_deref() != Some("70")));
+        assert!(!c.waits(&c.job.clone()));
+        // Locks don't stay, nor does a typed completion_type keep it writable.
+        c.write(&t.db, "LOCK TABLES dirigent_write_probe WRITE").unwrap();
+        admin.query_drop("SET SESSION lock_wait_timeout = 2").unwrap();
+        admin.query_drop("INSERT INTO dirigent_write_probe VALUES (6000, 0)").unwrap();
+        c.query(&t.db, "SET SESSION completion_type = 1").unwrap();
+        commit(&mut c, &t.db, "DELETE FROM dirigent_write_probe WHERE id = 6000").unwrap();
+        assert!(c.conn.query_drop("DELETE FROM dirigent_write_probe").is_err());
+        // The database it runs in when none is chosen.
+        assert_eq!(c.database(), t.db);
+        // Disconnected: what waited for its turn doesn't run.
+        let mut closed = connect(&t, None).unwrap();
+        closed.stop.close();
+        assert_eq!(closed.write(&t.db, "DELETE FROM dirigent_write_probe"), Err(CANCELLED.to_string()));
+        // A broken connection isn't used again.
+        admin.query_drop(format!("KILL {}", closed.stop.id)).unwrap();
+        assert!(closed.write(&t.db, "DELETE FROM dirigent_write_probe").is_err());
+        let _ = closed.send("DO 1");
+        assert!(closed.lost());
+        assert_eq!(count(&mut admin, "1"), 2003);
+        // A table without transactions: said, not hidden.
+        c.job = Job::default();
+        admin.query_drop("DROP TABLE IF EXISTS dirigent_myisam_probe").unwrap();
+        c.write(&t.db, "CREATE TABLE dirigent_myisam_probe (id INT) ENGINE=MyISAM").unwrap();
+        c.write(&t.db, "INSERT INTO dirigent_myisam_probe VALUES (1)").unwrap();
+        let job = c.job.clone();
+        assert!(c.finish(&job, false).unwrap_err().contains("Not all of it"));
+        c.write(&t.db, "DROP TABLE dirigent_myisam_probe").unwrap();
+        // After it, and after errors, the connection is read-only again.
+        for sql in ["DELETE FROM dirigent_write_probe", "DROP TABLE dirigent_write_probe"] {
+            assert_eq!(c.query(&t.db, sql), Err(WRITES.to_string()));
+            assert!(c.conn.query_drop(sql).is_err(), "outside a transaction of ours too");
+        }
+        // The time limit.
+        let started = std::time::Instant::now();
+        let e = c.write(&t.db, slow).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(TIMEOUT + 4), "{e} {:?}", started.elapsed());
+        assert_eq!(count(&mut admin, "n = 7"), 0, "{e}");
+        c.write(&t.db, "DROP TABLE dirigent_write_probe").unwrap();
     }
 
     /// Against a real server: `DIRIGENT_TEST_DB=mysql://root:test@127.0.0.1:3306/shop cargo test -p dirigent
