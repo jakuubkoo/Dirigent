@@ -17,6 +17,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - SQL history (#99): the editor opens with the text it was closed with, also after a restart, and History lists the last
   50 statements of the project. They are kept as plain text in Dirigent's state file, which only your user can read
   (Linux, macOS: now mode 0600); statements that set a password aren't kept.
+- Databases in Docker without a published port (#99): a Compose service name as the host (`db` in the project's `.env`)
+  or a container's name connects through `docker exec`. A service name means the Compose project
+  in the project's folder (or the nearest one above or below it), never another project's.
 
 ### Changed
 

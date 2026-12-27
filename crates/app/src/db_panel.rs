@@ -28,6 +28,8 @@ pub struct Link {
     stop: Arc<db::Stop>,
     /// The project it was opened for: its SQL draft and history.
     pub project: Option<PathBuf>,
+    /// The Docker container it goes through.
+    container: Option<String>,
 }
 
 pub type Shared = Arc<Link>;
@@ -60,6 +62,8 @@ const KEYRING_HINT: &str = "Your last connection here (.env describes another on
 
 pub struct DbPanel {
     project: Option<PathBuf>,
+    /// The last project that was known: a new session has none for a moment.
+    form_of: Option<PathBuf>,
     /// The project's `.env` named this target (the form shows where it came from).
     from_env: bool,
     /// What `.env` says (None: no `.env` connection): a connection that differs gets saved.
@@ -87,6 +91,7 @@ impl DbPanel {
     pub fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         Self {
             project: None,
+            form_of: None,
             from_env: false,
             env: None,
             saved: None,
@@ -111,6 +116,13 @@ impl DbPanel {
     pub fn set_project(&mut self, root: Option<PathBuf>, saved: Option<db::Saved>, cx: &mut Context<Self>) {
         if root != self.project {
             (self.project, self.saved) = (root, saved);
+            // Typed for the other project, where `db` is another database.
+            if self.project.is_some() && self.project != self.form_of {
+                self.form_of = self.project.clone();
+                if crate::db_docker::is_name(self.fields[0].text.trim()) {
+                    self.edited = false;
+                }
+            }
             self.prefill(cx);
         }
     }
@@ -208,9 +220,12 @@ impl DbPanel {
                 .await;
             let _ = this.update(cx, |p, cx| match result {
                 Ok((c, dbs, t)) => {
-                    p.remember(&t, cx);
-                    let stop = c.stop.clone();
-                    p.conn = Conn::On(Arc::new(Link { client: Mutex::new(Some(c)), stop, project: root }));
+                    // Another project is active by now: this connection isn't its.
+                    if p.project == root {
+                        p.remember(&t, c.container.as_deref(), cx);
+                    }
+                    let (stop, container) = (c.stop.clone(), c.container.clone());
+                    p.conn = Conn::On(Arc::new(Link { client: Mutex::new(Some(c)), stop, project: root, container }));
                     p.schemas = dbs.into_iter().map(|name| Schema { name, open: false, tables: None }).collect();
                     if let Some(i) = p.schemas.iter().position(|s| s.name == wanted) {
                         p.toggle(i, cx);
@@ -219,7 +234,13 @@ impl DbPanel {
                 }
                 Err(e) => {
                     p.conn = Conn::Off;
-                    p.fail(e, cx);
+                    if p.project == root {
+                        return p.fail(e, cx);
+                    }
+                    // The form shows another project's connection by now.
+                    p.prefill(cx);
+                    cx.notify();
+                    let _ = p.workspace.update(cx, |w, cx| w.flash(format!("Database: {e}"), cx));
                 }
             });
         }));
@@ -227,14 +248,18 @@ impl DbPanel {
 
     /// After a connect: a connection `.env` doesn't describe is saved for the project (the password typed into the
     /// form goes to the keyring); one it does describe forgets the saved one.
-    fn remember(&mut self, t: &Target, cx: &mut Context<Self>) {
-        let new = (self.env.as_ref() != Some(t)).then(|| db::Saved::of(t));
+    /// `container`: saved as the host, since each project may call its own one `db`.
+    fn remember(&mut self, t: &Target, container: Option<&str>, cx: &mut Context<Self>) {
+        let new = (self.env.as_ref() != Some(t)).then(|| {
+            let saved = db::Saved::of(t);
+            db::Saved { host: container.map_or(saved.host, String::from), ..saved }
+        });
         let typed = !self.fields[3].text.is_empty();
         if new == self.saved && !typed {
             return;
         }
-        let old = self.saved.as_ref().map(db::Saved::key).filter(|k| new.as_ref().is_none_or(|n| n.key() != *k));
-        let write = new.as_ref().filter(|_| typed).map(|n| (n.key(), t.pass.clone()));
+        let (old, write) = db::keyring_changes(self.saved.as_ref(), new.as_ref(), typed, &t.pass);
+        let write = write.map(|key| (key, t.pass.clone()));
         self.store(new, old, write, cx);
     }
 
@@ -431,8 +456,8 @@ impl DbPanel {
         } else if self.from_env {
             Some((
                 ".env",
-                "Filled in from the project's .env. A Compose service name (like db) only resolves inside Docker: \
-                 use 127.0.0.1 and the published port.",
+                "Filled in from the project's .env. A Compose service name (like db) connects through Docker, its \
+                 port needn't be published.",
             ))
         } else {
             None
@@ -695,10 +720,11 @@ impl Render for DbPanel {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .text_size(z(text_size::SM));
-        let Conn::On(_) = &self.conn else {
+        let Conn::On(link) = &self.conn else {
             return base.child(self.form(focused, cx)).into_any_element();
         };
         let Ok(target) = self.target() else { return base.into_any_element() };
+        let container = link.container.clone();
         let header = div()
             .flex()
             .flex_none()
@@ -709,18 +735,25 @@ impl Render for DbPanel {
             .border_b_1()
             .border_color(t.border.subtle)
             .child(div().size(z(7.)).rounded_full().bg(t.state.done))
-            .when(!db::is_local(&target.host) && target.ssh.is_empty() && target.tls == db::Tls::Off, |d| {
-                d.child(
-                    div()
-                        .id("db-unencrypted")
-                        .child(ui::icon(icon::WARNING, 13., t.state.needs_you))
-                        .tooltip(tip("Unencrypted: TLS is off, the table data crosses the network in the clear")),
-                )
-            })
+            .when(
+                !db::is_local(&target.host)
+                    && container.is_none()
+                    && target.ssh.is_empty()
+                    && target.tls == db::Tls::Off,
+                |d| {
+                    d.child(
+                        div()
+                            .id("db-unencrypted")
+                            .child(ui::icon(icon::WARNING, 13., t.state.needs_you))
+                            .tooltip(tip("Unencrypted: TLS is off, the table data crosses the network in the clear")),
+                    )
+                },
+            )
             .child({
-                let label = match target.ssh.as_str() {
-                    "" => format!("{}@{}:{}", target.user, target.host, target.port),
-                    ssh => format!("{}@{}:{} via {ssh}", target.user, target.host, target.port),
+                let label = match (target.ssh.as_str(), &container) {
+                    ("", Some(name)) => format!("{} in Docker ({name})", target.user),
+                    ("", None) => format!("{}@{}:{}", target.user, target.host, target.port),
+                    (ssh, _) => format!("{}@{}:{} via {ssh}", target.user, target.host, target.port),
                 };
                 div()
                     .id("db-target")
@@ -728,7 +761,12 @@ impl Render for DbPanel {
                     .min_w_0()
                     .truncate()
                     .text_color(t.text.muted)
-                    .tooltip(tip(label.clone()))
+                    .tooltip(tip(match &container {
+                        Some(_) if target.tls != db::Tls::Unverified => {
+                            format!("{label}: TLS isn't used, Docker carries the data")
+                        }
+                        _ => label.clone(),
+                    }))
                     .child(label)
             })
             .child(

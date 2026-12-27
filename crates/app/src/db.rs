@@ -10,6 +10,8 @@ use std::time::Duration;
 use mysql::prelude::Queryable;
 use serde::{Deserialize, Serialize};
 
+use crate::db_docker::{self, Relay};
+
 /// Where to connect. The password stays in memory: never in settings, state, the log or error text.
 #[derive(Clone, Default, PartialEq)]
 pub struct Target {
@@ -53,6 +55,19 @@ impl std::fmt::Debug for Target {
 }
 
 pub const DEFAULT_PORT: u16 = 3306;
+
+/// Saving `new` in place of `old`: the keyring entries to delete and to write `pass` under. `typed`: `pass` was typed
+/// into the form, otherwise it came from the keyring (`old`'s entry) or there is none.
+pub fn keyring_changes(
+    old: Option<&Saved>,
+    new: Option<&Saved>,
+    typed: bool,
+    pass: &str,
+) -> (Option<String>, Option<String>) {
+    let (old, new) = (old.map(Saved::key), new.map(Saved::key));
+    let write = new.clone().filter(|_| typed || (old != new && !pass.is_empty()));
+    (old.filter(|o| new.as_ref() != Some(o)), write)
+}
 
 /// A project's SQL editor: what was typed last, and what ran (state.json).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -393,8 +408,11 @@ pub struct Client {
     /// What the next statement belongs to.
     pub job: Job,
     pub stop: Arc<Stop>,
+    /// The Docker container it runs in, when `host` named one.
+    pub container: Option<String>,
     /// Last: dropped after the connection.
     _tunnel: Option<Tunnel>,
+    _relay: Option<Relay>,
 }
 
 /// The system `ssh` forwarding a local port to the database (its keys, agent and `~/.ssh/config`; no password
@@ -524,10 +542,25 @@ fn ssh_error(dest: &str, e: &str) -> String {
 }
 
 /// Connects read-only: the session refuses writes (`SET SESSION TRANSACTION READ ONLY`), and statements stop after
-/// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`). Through an SSH tunnel if `t.ssh`.
+/// a timeout (MySQL's `max_execution_time`, MariaDB's `max_statement_time`). Through an SSH tunnel if `t.ssh`, through Docker
+/// if the host names a container or a Compose service of the project in `dir`.
 pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
+    let (mut container, mut relay, mut docker_error) = (None, None, String::new());
+    if t.ssh.trim().is_empty() && db_docker::is_name(&t.host) {
+        match db_docker::find(&t.host, dir) {
+            Ok(name) => {
+                relay = Some(Relay::open(&name, t.port, dir)?);
+                container = Some(name);
+            }
+            // Maybe a server on the network.
+            Err(e) => docker_error = e,
+        }
+    }
     let (tunnel, host, port) = match t.ssh.trim() {
-        "" => (None, t.host.clone(), t.port),
+        "" => match &relay {
+            Some(r) => (None, "127.0.0.1".to_string(), r.port()),
+            None => (None, t.host.clone(), t.port),
+        },
         _ => {
             let (tunnel, port) = tunnel(t, dir)?;
             (Some(tunnel), "127.0.0.1".to_string(), port)
@@ -546,12 +579,38 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
         .write_timeout(Some(Duration::from_secs(30)))
         .init(vec!["SET NAMES utf8mb4", "SET SESSION TRANSACTION READ ONLY"])
         .ssl_opts(match t.tls {
+            // The default for a name; a container has only a self-signed certificate, and Docker carries the data.
+            Tls::Verified if relay.is_some() => None,
             Tls::Off => None,
             Tls::Verified => Some(mysql::SslOpts::default().with_danger_skip_domain_validation(tunnelled)),
             Tls::Unverified => Some(mysql::SslOpts::default().with_danger_accept_invalid_certs(true)),
         })
         .into();
-    let mut conn = mysql::Conn::new(opts.clone()).map_err(|e| clean(e, &t.pass))?;
+    let mut conn = mysql::Conn::new(opts.clone()).map_err(|e| {
+        let answered = matches!(e, mysql::Error::MySqlError(_));
+        let e = clean(e, &t.pass);
+        match (&relay, &container) {
+            _ if answered => e,
+            (Some(r), Some(name)) => {
+                let said = r.error();
+                // Alpine's nc says nothing. Anything else is the driver's own reason (TLS, sign-in).
+                let silent = said.is_empty() && e.contains("disconnected");
+                if silent || said.to_ascii_lowercase().contains("refused") {
+                    format!(
+                        "Nothing answers on port {} inside the container {name}. Port is the one in there (usually \
+                         3306), not a published one.",
+                        t.port
+                    )
+                } else if said.is_empty() {
+                    e
+                } else {
+                    format!("Docker ({name}): {said}")
+                }
+            }
+            _ if !docker_error.is_empty() => format!("{e}. {docker_error}"),
+            _ => e,
+        }
+    })?;
     // One of the two exists; the other fails harmlessly.
     let _ = conn.query_drop("SET SESSION max_execution_time = 15000");
     let _ = conn.query_drop("SET SESSION max_statement_time = 15");
@@ -562,7 +621,15 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
         server: conn.query_first(SERVER).ok().flatten(),
         running: Mutex::new(None),
     };
-    Ok(Client { conn, pass: t.pass.clone(), job: Job::default(), stop: Arc::new(stop), _tunnel: tunnel })
+    Ok(Client {
+        conn,
+        pass: t.pass.clone(),
+        job: Job::default(),
+        stop: Arc::new(stop),
+        container,
+        _tunnel: tunnel,
+        _relay: relay,
+    })
 }
 
 /// The driver's error as text, the password masked (errors may echo what was sent).
@@ -1251,6 +1318,19 @@ mod tests {
         assert!(c.query("", "SELECT 1").is_ok());
         c.job = old;
         assert_eq!(c.query("", "SELECT 1"), Err(CANCELLED.to_string()));
+    }
+
+    #[test]
+    fn a_new_key_takes_its_password_along() {
+        let at = |host: &str| Saved { host: host.into(), user: "u".into(), port: 1, ..Default::default() };
+        let (db, box_) = (at("db"), at("shop-db-1"));
+        let key = |s: &Saved| s.key();
+        // Saved as `db`, now found in a container: the password came from the keyring.
+        assert_eq!(keyring_changes(Some(&db), Some(&box_), false, "p"), (Some(key(&db)), Some(key(&box_))));
+        assert_eq!(keyring_changes(Some(&db), Some(&db), false, "p"), (None, None), "nothing new");
+        assert_eq!(keyring_changes(Some(&db), Some(&db), true, "p"), (None, Some(key(&db))), "typed");
+        assert_eq!(keyring_changes(None, Some(&db), false, ""), (None, None), "no password");
+        assert_eq!(keyring_changes(Some(&db), None, false, "p"), (Some(key(&db)), None), "back to .env");
     }
 
     #[test]
