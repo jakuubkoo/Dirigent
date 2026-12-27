@@ -163,6 +163,8 @@ pub struct Target {
     pub pass: String,
     /// The database the project uses (expanded first); empty: none named. SQLite: the file, relative to the project.
     pub db: String,
+    /// PostgreSQL: the schema the project's tables are in (Prisma's `?schema=`). Empty: the role's own.
+    pub schema: String,
     pub tls: Tls,
     /// An SSH destination (`user@bastion`, a `~/.ssh/config` host) to tunnel through; `host` / `port` are then as
     /// that server sees them. Empty: direct.
@@ -309,6 +311,9 @@ pub struct Saved {
     pub user: String,
     #[serde(default)]
     pub db: String,
+    /// `Target::schema`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema: String,
     #[serde(default)]
     pub tls: Tls,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -326,6 +331,7 @@ impl Saved {
             port: t.port,
             user: t.user.clone(),
             db: t.db.clone(),
+            schema: t.schema.clone(),
             tls: t.tls,
             ssh: t.ssh.clone(),
             on: t.on.clone(),
@@ -503,9 +509,11 @@ pub fn parse_url(url: &str) -> Option<Target> {
         Some(_) => Tls::Verified,
         None => default_tls(host),
     };
+    let schema = query.split(['&', '#']).find_map(|kv| kv.strip_prefix("schema=")).filter(|_| kind == Kind::Postgres);
     Some(Target {
         kind,
         host: host.into(),
+        schema: decode(schema.unwrap_or("")),
         tls,
         port,
         user: decode(user),
@@ -2699,6 +2707,12 @@ mod tests {
         let t = url("postgresql+psycopg2://app:p%40ss@db.example.com/shop?sslmode=require&schema=public").unwrap();
         assert_eq!((t.kind, t.port, t.user.as_str(), t.pass.as_str()), (Kind::Postgres, 5432, "app", "p@ss"));
         assert_eq!((t.db.as_str(), t.tls), ("shop", Tls::Unverified));
+        // Prisma's schema, kept in a saved connection too; MySQL has none.
+        let t = url("postgresql://u:p@localhost:5432/shop?connection_limit=5&schema=my%20crm").unwrap();
+        assert_eq!((t.db.as_str(), t.schema.as_str()), ("shop", "my crm"));
+        let saved = serde_json::to_string(&Saved::of(&t)).unwrap();
+        assert_eq!(serde_json::from_str::<Saved>(&saved).unwrap().schema, "my crm");
+        assert_eq!(url("mysql://u@localhost/x?schema=y").unwrap().schema, "");
         assert_eq!(url("postgres://u@localhost/x?sslmode=prefer").unwrap().tls, Tls::Off);
         for (u, file) in [
             ("sqlite:///%kernel.project_dir%/var/data.db", "var/data.db"),

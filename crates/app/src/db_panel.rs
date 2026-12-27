@@ -101,6 +101,8 @@ pub struct DbPanel {
     picked: bool,
     kind: Kind,
     fields: [LineEdit; 6],
+    /// `Target::schema`, of what filled the form. It has no field: the tree shows every schema.
+    schema: String,
     tls: db::Tls,
     /// Picked by hand: a host edit no longer picks it.
     tls_set: bool,
@@ -127,6 +129,7 @@ impl DbPanel {
             picked: false,
             kind: Kind::MySql,
             fields: Default::default(),
+            schema: String::new(),
             tls: db::Tls::Off,
             tls_set: false,
             field: 0,
@@ -257,6 +260,7 @@ impl DbPanel {
                 user: s.user.clone(),
                 pass: String::new(),
                 db: s.db.clone(),
+                schema: s.schema.clone(),
                 tls: s.tls,
                 ssh: s.ssh.clone(),
                 on: s.on.clone(),
@@ -268,7 +272,7 @@ impl DbPanel {
         for (f, v) in self.fields.iter_mut().zip([&t.host, &port, &t.user, &t.pass, &t.db, &t.ssh]) {
             *f = LineEdit::new(v.as_str());
         }
-        self.kind = t.kind;
+        (self.kind, self.schema) = (t.kind, t.schema);
         if self.kind == Kind::Sqlite {
             self.field = 4;
         }
@@ -295,6 +299,7 @@ impl DbPanel {
             user: user.text.clone(),
             pass: pass.text.clone(),
             db: db.text.trim().to_string(),
+            schema: self.schema.clone(),
             tls: self.tls,
             ssh: ssh.text.trim().to_string(),
             on,
@@ -317,6 +322,7 @@ impl DbPanel {
         }
         self.field = if kind == Kind::Sqlite { 4 } else { 0 };
         (self.kind, self.source, self.edited, self.error) = (kind, Source::New, true, None);
+        self.schema.clear();
         cx.notify();
     }
 

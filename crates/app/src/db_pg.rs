@@ -78,6 +78,8 @@ struct Open {
 pub struct Client {
     conn: Conn,
     pass: String,
+    /// `Target::schema`.
+    schema: String,
     job: Job,
     open: Option<Open>,
     gate: Arc<Gate>,
@@ -148,6 +150,7 @@ pub fn connect(t: &Target, dir: Option<&Path>) -> Result<Client, String> {
     Ok(Client {
         conn: Conn { tasks, lost: false },
         pass: t.pass.clone(),
+        schema: t.schema.clone(),
         job: Job::default(),
         open: None,
         gate: Arc::new(gate),
@@ -276,6 +279,7 @@ impl Client {
     /// Before a typed statement: the first one in `sql`, a transaction for it begun. `write`: it was confirmed.
     fn prepare<'a>(&mut self, schema: &str, sql: &'a str, write: bool) -> Result<&'a str, String> {
         self.settle()?;
+        let schema = if schema.is_empty() { self.schema.as_str() } else { schema };
         let sql = db::statement_at(Kind::Postgres, sql, 0).map_or("", |r| &sql[r]);
         let words = db::bare_words(Kind::Postgres, sql);
         if db::verb(&words) == "copy" {
@@ -425,8 +429,13 @@ impl Db for Client {
         self.conn.lost
     }
 
+    /// The project's schema, if it's there (a first migration may still have to create it), else the role's.
     fn database(&mut self) -> String {
-        self.strings("SELECT current_schema()").ok().and_then(|s| s.into_iter().next()).unwrap_or_default()
+        let sql = format!(
+            "SELECT coalesce((SELECT nspname FROM pg_namespace WHERE nspname = {}), current_schema())",
+            db::literal(Kind::Postgres, &self.schema)
+        );
+        self.strings(&sql).ok().and_then(|s| s.into_iter().next()).unwrap_or_default()
     }
 
     /// The schemas of the database it's connected to.
@@ -643,6 +652,13 @@ mod tests {
         let ssl = c.strings("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()").unwrap();
         assert_eq!(ssl, [if t.tls == Tls::Off { "f" } else { "t" }]);
         assert!(c.databases().unwrap().iter().any(|d| d == s));
+        // The project's own schema, also for a statement with none chosen; a missing one changes nothing.
+        let mut own = connect(&Target { schema: s.into(), ..t.clone() }, None).unwrap();
+        assert_eq!(own.database(), s);
+        assert_eq!(own.query("", "SELECT count(*) FROM \"T q\"").unwrap().rows[0][0].as_deref(), Some("2000"));
+        let mut missing = connect(&Target { schema: "it's not there".into(), ..t.clone() }, None).unwrap();
+        assert_eq!(missing.database(), "public");
+        assert_eq!(missing.query("", "SELECT 1").unwrap().rows.len(), 1);
         let tables = c.tables(s).unwrap();
         assert_eq!(tables[0], Table { name: "T q".into(), view: false, rows: Some(2000) });
         assert_eq!((tables[1].name.as_str(), tables[1].view), ("v", true));
