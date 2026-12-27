@@ -379,15 +379,29 @@ impl Client {
                 return Err(WRITES.into());
             }
             format!("FETCH {} FROM dirigent", cap + 1)
-        } else if !columns.is_empty() && ["insert", "update", "delete", "merge"].contains(&first) {
-            // ponytail: a table with a DO ALSO rule refuses this (its error is shown); send it as typed if that comes up.
-            // RETURNING: it changes every row all the same, only fewer are sent. (Not one with a WITH of its own, which
-            // may not change rows inside another.)
-            format!("WITH dirigent AS ({sql}\n) SELECT * FROM dirigent LIMIT {}", cap + 1)
         } else {
             sql.to_string()
         };
-        let all = self.conn.call(&self.pass, move |c| c.simple_query(&fetch))?;
+        // RETURNING: it changes every row all the same, only fewer are sent, each with the count of all. (Not one with
+        // a WITH of its own, which may not change rows inside another.)
+        let returning = !columns.is_empty() && ["insert", "update", "delete", "merge"].contains(&first);
+        let (all, counted) = if returning {
+            let few = format!("WITH dirigent AS ({sql}\n) SELECT *, count(*) OVER () FROM dirigent LIMIT {}", cap + 1);
+            self.send("SAVEPOINT dirigent")?;
+            let all = self.conn.call(&self.pass, move |c| match c.simple_query(&few) {
+                // The table has a DO ALSO rule (or a conditional one): only as typed.
+                // ponytail: then every row is read into memory.
+                Err(e) if e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED) => {
+                    c.batch_execute("ROLLBACK TO SAVEPOINT dirigent")?;
+                    Ok((c.simple_query(&fetch)?, false))
+                }
+                all => Ok((all?, true)),
+            })?;
+            self.send("RELEASE SAVEPOINT dirigent")?;
+            all
+        } else {
+            (self.conn.call(&self.pass, move |c| c.simple_query(&fetch))?, false)
+        };
         let mut page = Page {
             columns: columns.iter().map(|c| c.name().to_string()).collect(),
             numeric: columns.iter().map(|c| is_numeric(c.type_().name())).collect(),
@@ -395,6 +409,11 @@ impl Client {
         };
         let bytes: Vec<bool> = columns.iter().map(|c| c.type_().name() == "bytea").collect();
         let (mut kept, mut changed) = (0, 0);
+        if let (true, Some(SimpleQueryMessage::Row(r))) =
+            (counted, all.iter().find(|m| matches!(m, SimpleQueryMessage::Row(_))))
+        {
+            changed = r.get(r.len() - 1).and_then(|n| n.parse().ok()).unwrap_or(0);
+        }
         for m in &all {
             match m {
                 SimpleQueryMessage::Row(_) if page.rows.len() == cap => page.more = true,
@@ -408,11 +427,11 @@ impl Client {
                             _ => db::cut(text, max),
                         })
                     };
-                    let row: Vec<Option<String>> = (0..r.len()).map(cell).collect();
+                    let row: Vec<Option<String>> = (0..r.len() - usize::from(counted)).map(cell).collect();
                     kept += row.iter().flatten().map(String::len).sum::<usize>();
                     page.rows.push(row);
                 }
-                SimpleQueryMessage::CommandComplete(n) => changed = *n,
+                SimpleQueryMessage::CommandComplete(n) if !counted => changed = *n,
                 SimpleQueryMessage::RowDescription(names) if columns.is_empty() => {
                     page.columns = names.iter().map(|c| c.name().to_string()).collect();
                     page.numeric = vec![false; names.len()];
@@ -504,9 +523,15 @@ impl Db for Client {
     fn write(&mut self, schema: &str, sql: &str) -> Result<Page, String> {
         let sql = self.prepare(schema, sql, true)?;
         match self.run(sql, QUERY_ROWS, false) {
-            Ok((page, changed)) => {
+            Ok((mut page, changed)) => {
+                let returned = !page.columns.is_empty();
+                let counts =
+                    ["insert", "update", "delete", "merge"].contains(&db::verb(&db::bare_words(Kind::Postgres, sql)));
+                if page.more && counts {
+                    page.note = Some(format!("{changed} rows changed, the first {} are shown", page.rows.len()).into());
+                }
                 self.open = Some(Open { job: self.job.clone(), outside: db::outside(sql) });
-                Ok(if page.columns.is_empty() { db::outcome(Kind::Postgres, sql, changed) } else { page })
+                Ok(if returned { page } else { db::outcome(Kind::Postgres, sql, changed) })
             }
             Err(e) => Err(match self.roll_back() {
                 Ok(()) if db::outside(sql) => format!("{e}. {KEPT}"),
@@ -622,13 +647,17 @@ mod tests {
         assert!(c.lost() && started.elapsed() < Duration::from_secs(SILENCE + 5));
     }
 
+    fn live() -> (postgres::Client, Target) {
+        let url = std::env::var("DIRIGENT_TEST_PG").unwrap();
+        let admin = postgres::Client::connect(url.split('?').next().unwrap(), postgres::NoTls).unwrap();
+        (admin, db::parse_url(&url).unwrap())
+    }
+
     /// `DIRIGENT_TEST_PG=postgresql://postgres:test@127.0.0.1:33308/shop`; in tables of its own it creates and drops.
     #[test]
     #[ignore = "needs a server in DIRIGENT_TEST_PG"]
     fn live_postgres() {
-        let url = std::env::var("DIRIGENT_TEST_PG").unwrap();
-        let t = db::parse_url(&url).unwrap();
-        let mut admin = postgres::Client::connect(url.split('?').next().unwrap(), postgres::NoTls).unwrap();
+        let (mut admin, t) = live();
         admin
             .batch_execute(
                 "DROP SCHEMA IF EXISTS \"Probe s\" CASCADE; CREATE SCHEMA \"Probe s\"; SET search_path TO \"Probe s\"; \
@@ -778,6 +807,9 @@ mod tests {
         let typed = "UPDATE \"T q\" SET n = 8 RETURNING b, b, name -- all";
         let p = c.write(s, typed).unwrap();
         assert_eq!((p.columns.join(","), p.rows.len(), p.more), ("b,b,name".to_string(), QUERY_ROWS, true));
+        assert_eq!((p.numeric.len(), p.rows[0].len()), (3, 3));
+        let all = "2000 rows changed, the first 1000 are shown";
+        assert_eq!(p.note.as_deref(), Some(all));
         assert_eq!(
             c.rows("SELECT count(*) FROM \"Probe s\".\"T q\" WHERE n = 8").unwrap()[0][0].as_deref(),
             Some("2000")
@@ -874,5 +906,31 @@ mod tests {
         let e = connect(&Target { pass: "secret-x".into(), ..t.clone() }, None).err().unwrap();
         assert!(e.contains("password authentication failed") && !e.contains("secret-x"), "{e}");
         admin.batch_execute("DROP SCHEMA \"Probe s\" CASCADE").unwrap();
+    }
+
+    /// Like `live_postgres`, in a schema of its own.
+    #[test]
+    #[ignore = "needs a server in DIRIGENT_TEST_PG"]
+    fn live_postgres_returning() {
+        let (mut admin, t) = live();
+        let (s, mut c) = ("probe_returning", connect(&t, None).unwrap());
+        // A rule that does something else as well: PostgreSQL has no such statement inside another.
+        admin
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS probe_returning CASCADE; CREATE SCHEMA probe_returning; \
+                 SET search_path TO probe_returning; CREATE TABLE seen (b int); CREATE TABLE ruled AS SELECT generate_series(1, 2000) AS b; \
+                 CREATE RULE also AS ON UPDATE TO ruled DO ALSO INSERT INTO seen VALUES (new.b)",
+            )
+            .unwrap();
+        let p = c.write(s, "UPDATE ruled SET b = b WHERE b < 3 RETURNING b").unwrap();
+        assert_eq!((p.rows.len(), p.more, p.note), (2, false, None));
+        let p = c.write(s, "UPDATE ruled SET b = b RETURNING b").unwrap();
+        assert_eq!(
+            (p.rows.len(), p.more, p.note.as_deref()),
+            (QUERY_ROWS, true, Some("2000 rows changed, the first 1000 are shown"))
+        );
+        assert_eq!(c.rows("SELECT count(*) FROM probe_returning.seen").unwrap()[0][0].as_deref(), Some("2000"));
+        c.finish(&c.job.clone(), false).unwrap();
+        admin.batch_execute("DROP SCHEMA probe_returning CASCADE").unwrap();
     }
 }
