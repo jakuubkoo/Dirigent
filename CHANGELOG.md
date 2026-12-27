@@ -14,6 +14,8 @@ All notable changes to Dirigent are recorded here. The format follows
   without another click on `.env`.
 - Database panel, PostgreSQL: a write with `RETURNING` says how many rows it changed also when it changed more than the
   1000 shown, and works on a table with a `DO ALSO` rule.
+- Database panel, PostgreSQL: a confirmed statement that starts with `WITH` no longer holds its whole result in memory,
+  only the rows shown.
 - Remote mode: Forget on a host asks first when its database connections, their passwords or its SQL history would go
   with it.
 
