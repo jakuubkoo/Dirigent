@@ -34,7 +34,6 @@ impl Render for Workspace {
             cx.defer(move |cx| drop(ws.update(cx, |w, cx| w.sync_db(cx))));
         }
         let t = theme::get();
-        let modern = theme::modern();
         let chrome = Chrome::of(window);
 
         let main = match (&self.overlay, self.tabs.get(self.active)) {
@@ -86,6 +85,16 @@ impl Render for Workspace {
             self.window_title = title;
         }
 
+        // Beside the main card: the browser's.
+        let browser = self.browser.clone().filter(|_| self.browser_open).map(|v| {
+            div()
+                .flex_none()
+                .w(self.browser_taken(window))
+                .h_full()
+                .flex()
+                .child(divider("browser-divider", super::BrowserDrag))
+                .child(card(v.cached(StyleRefinement::default().size_full()).into_any_element()))
+        });
         let left = self.dock(Dock::Left, z(0.), cx);
         let right = self.dock(Dock::Right, chrome.right_inset(), cx);
 
@@ -141,6 +150,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &ShowFiles, window, cx| w.show_panel_tab(Panel::Files, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleDiffMode, _, cx| w.toggle_diff_mode(cx)))
             .on_action(cx.listener(|w, _: &OpenSettings, window, cx| w.open_settings(window, cx)))
+            .on_action(cx.listener(|w, _: &ToggleBrowser, window, cx| w.toggle_browser(window, cx)))
             .on_action(cx.listener(|w, _: &ConnectRemote, _, cx| w.open_connect(cx)))
             .on_action(cx.listener(|w, _: &DisconnectRemote, window, cx| w.disconnect_remote(window, cx)))
             .on_action(cx.listener(|w, _: &PairShowCode, window, cx| w.open_pair_code(window, cx)))
@@ -186,6 +196,14 @@ impl Render for Workspace {
                 cx.notify();
             }))
             .on_drop::<DockDrag>(cx.listener(|w, _, _, cx| w.end_drag(cx)))
+            .on_drag_move::<super::BrowserDrag>(cx.listener(|w, e: &DragMoveEvent<super::BrowserDrag>, window, cx| {
+                w.dragging = true; // the PTYs resize once, when the drag ends
+                let right = e.bounds.right() - z(w.dock_taken(Dock::Right));
+                let all = f32::from(w.cards_width(window)).max(1.);
+                w.browser_share = (f32::from(right - e.event.position.x) / all).clamp(0.2, 0.8);
+                cx.notify();
+            }))
+            .on_drop::<super::BrowserDrag>(cx.listener(|w, _, _, cx| w.end_drag(cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|w, _, _, cx| w.end_drag(cx)))
             .child(title_bar)
             .child(
@@ -195,31 +213,20 @@ impl Render for Workspace {
                     .min_h_0()
                     .w_full()
                     .children(left)
-                    .child(
-                        // Modern look: the main area floats as a rounded card on the panels' background (no rules
-                        // between regions). `grid_size` counts its border and padding: keep the two in step.
-                        div().flex_1().min_w_0().h_full().when(modern, |d| d.pb(z(space::XS)).bg(t.bg.panel)).child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .bg(t.bg.base)
-                                .when(modern, |d| {
-                                    d.rounded(z(radius::LG))
-                                        .border_1()
-                                        .border_color(t.border.subtle)
-                                        // Clear of the rounded bottom corners: views paint square backgrounds.
-                                        .pb(z(radius::LG))
-                                })
-                                .overflow_hidden()
-                                // Diff and preview belong to the session; Settings fills the main area from the top.
-                                .when(!self.settings_open(), |d| match self.host_in_front() {
-                                    Some(r) => d.child(self.remote_header(r, cx)),
-                                    _ => d.child(self.session_header(cx)),
-                                })
-                                .child(self.drop_target(main, cx)),
-                        ),
-                    )
+                    .child(card(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            // Diff and preview belong to the session; Settings fills the main area from the top.
+                            .when(!self.settings_open(), |d| match self.host_in_front() {
+                                Some(r) => d.child(self.remote_header(r, cx)),
+                                _ => d.child(self.session_header(cx)),
+                            })
+                            .child(self.drop_target(main, cx))
+                            .into_any_element(),
+                    ))
+                    .children(browser)
                     .children(right),
             )
             .child(self.status_bar(cx))
@@ -238,6 +245,27 @@ impl Render for Workspace {
             )
             .when(chrome.csd, |d| d.children(window_chrome::resize_handles(chrome.tiling)))
     }
+}
+
+/// Modern look: the main area (and the browser beside it) floats as a rounded card on the panels' background (no rules
+/// between regions). `grid_size` counts its border and padding: keep the two in step.
+fn card(inside: gpui::AnyElement) -> gpui::Div {
+    let t = theme::get();
+    let modern = theme::modern();
+    div().flex_1().min_w_0().h_full().when(modern, |d| d.pb(z(space::XS)).bg(t.bg.panel)).child(
+        div()
+            .size_full()
+            .bg(t.bg.base)
+            .when(modern, |d| {
+                d.rounded(z(radius::LG))
+                    .border_1()
+                    .border_color(t.border.subtle)
+                    // Clear of the rounded bottom corners: views paint square backgrounds.
+                    .pb(z(radius::LG))
+            })
+            .overflow_hidden()
+            .child(inside),
+    )
 }
 
 /// The brand's width (mark, name, +, gear).
@@ -1591,7 +1619,9 @@ impl Workspace {
                         .children(files),
                 )
             })
-            .child(div().flex_none().flex().px(z(space::XS)).child(plus).children(unsplit))
+            .child(
+                div().flex_none().flex().px(z(space::XS)).child(plus).child(self.browser_button(cx)).children(unsplit),
+            )
             .children(state.map(|(label, color)| {
                 div()
                     .ml_auto()
@@ -1608,6 +1638,15 @@ impl Workspace {
                         None => label.to_string(),
                     }))
             }))
+    }
+
+    /// The globe in the session's header (a host's too).
+    pub(super) fn browser_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        icon_button("browser", icon::GLOBE, self.browser_open)
+            .occlude()
+            .flex_none()
+            .tooltip(tip(crate::keys::sub("Browser beside Claude: open your app, note what to change  Ctrl+Shift+L")))
+            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.toggle_browser(window, cx)))
     }
 
     /// Copies the plan Claude put up for approval (ExitPlanMode), whole, as Markdown.

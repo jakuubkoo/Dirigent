@@ -6,6 +6,16 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Built-in browser (#64): the globe in the session's header (Ctrl+Shift+L) opens a page beside the terminal, and offers the
+  dev servers running on this computer. Its page stays while you work in the terminal; sign-ins are kept in a profile of
+  its own. It runs the Chrome, Edge, Chromium or Brave you have installed, without a window.
+- Design mode (#64): Pick element in the browser, click what you want changed and write how. The notes collect under the
+  page (hover one to see its element, click to edit it) and Send to Claude puts them into Claude's prompt together: your
+  text, where each element is, a screenshot and, when the framework's dev build tells, its component and source file; on
+  request its CSS and HTML, too.
+
 ## [0.8.2] - 2026-12-27
 
 ### Fixed

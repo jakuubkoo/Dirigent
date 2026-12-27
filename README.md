@@ -40,6 +40,8 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
   the terminal, rows a page at a time, sorted and filtered by the server; a SQL editor with a history, whose statement
   and result Send to Claude pastes into Claude's prompt. Read-only until you confirm a statement that does more, connects only on a click; TLS for servers that aren't local, or an SSH tunnel through the
   system `ssh`. A Compose service or a container needs no published port.
+- **Browser:** your running app beside Claude (Ctrl+Shift+L); with **Pick element** you write notes at its
+  elements and send them to Claude together, each with a screenshot and, when known, the source file. Needs Chrome, Edge, Chromium or Brave installed.
 - **Remote:** show and drive the sessions of Dirigent on other machines over your own `ssh`, several at once, also on a
   server without a display (`dirigent --headless`), see [docs/remote.md](docs/remote.md).
 - **Layout:** two docks around the terminal; Sessions, Files, Changes, Search and Database go in either one (drag a
@@ -196,7 +198,7 @@ launcher entry with its icon. `dirigent --version` shows the installed build.
 ## Update
 
 At start and every 3 hours Dirigent asks github.com for the newest release (its only request of its own to the
-internet, besides a database you connect to; Settings → General → Check for updates turns it off). A newer version
+internet, besides a database you connect to and pages you open in the browser; Settings → General → Check for updates turns it off). A newer version
 shows in the status bar. Installed with the Windows installer or into `~/.local` (a release tarball's
 `install.sh --prebuilt`, or `scripts/install.sh`), a click installs it: Dirigent downloads the installer or tarball, checks it against the release's `SHA256SUMS`,
 installs it, closes and starts the new version (with unsaved edits in the editor it waits for another click). Otherwise the click opens the release page; apt updates as usual.

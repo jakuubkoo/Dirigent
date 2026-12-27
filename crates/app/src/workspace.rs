@@ -46,6 +46,7 @@ actions!(
         ShowFiles,
         ToggleDiffMode,
         OpenSettings,
+        ToggleBrowser,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -536,6 +537,9 @@ struct DockUi {
 }
 
 struct DragGhost;
+/// The divider between the main card and the browser's.
+#[derive(Clone)]
+struct BrowserDrag;
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -676,6 +680,11 @@ pub struct Workspace {
     repos_seen: HashMap<PathBuf, usize>,
     git_panel: Entity<GitPanel>,
     overlay: Option<Overlay>,
+    /// The built-in browser, a card beside the main area: hidden, its page stays.
+    browser: Option<Entity<crate::browser::BrowserView>>,
+    browser_open: bool,
+    /// Its part of the two cards' width.
+    browser_share: f32,
     _overlay_task: Option<Task<()>>,
     /// Bumped per overlay read: a stale read sees it changed (a `git diff` is killed) and is dropped.
     overlay_gen: Arc<AtomicU64>,
@@ -870,6 +879,9 @@ impl Workspace {
             repos_seen: HashMap::new(),
             git_panel,
             overlay: None,
+            browser: None,
+            browser_open: false,
+            browser_share: 0.5,
             _overlay_task: None,
             overlay_gen: Arc::new(AtomicU64::new(0)),
             overlay_seen: 0,
@@ -1619,6 +1631,22 @@ impl Workspace {
         this
     }
 
+    /// The width between the docks: the main card and the browser's.
+    fn cards_width(&self, window: &Window) -> gpui::Pixels {
+        let docks = z(self.dock_taken(Dock::Left)) + z(self.dock_taken(Dock::Right));
+        window.viewport_size().width - docks - Chrome::of(window).horizontal()
+    }
+
+    /// Of it the browser's, with its divider.
+    fn browser_taken(&self, window: &Window) -> gpui::Pixels {
+        if !self.browser_open {
+            return z(0.);
+        }
+        let all = self.cards_width(window).max(z(0.));
+        let min = z(320.).min(all / 2.);
+        (all * self.browser_share).clamp(min, all - min).round()
+    }
+
     /// Terminal grid size for the current window and sidebar width.
     fn grid_size(&self, window: &Window) -> Size {
         let vp = window.viewport_size();
@@ -1628,7 +1656,7 @@ impl Workspace {
         let chrome = Chrome::of(window);
         // The main card: a 1 px border all round, a gap below it and its bottom padding (see `view.rs`).
         let (card_w, card_h) = if crate::theme::modern() { (2., 2. + space::XS + radius::LG) } else { (0., 0.) };
-        let w = vp.width - side - right - z(PADDING + card_w) - chrome.horizontal();
+        let w = vp.width - side - right - z(PADDING + card_w) - chrome.horizontal() - self.browser_taken(window);
         // Session header above the terminal and the status bar below everything.
         let bars = z(crate::theme::height::session_header() + card_h + crate::theme::height::STATUS_BAR);
         // Server-side decorations: the Command Center's slim bar sits above the main area.
@@ -4460,7 +4488,8 @@ impl Workspace {
     }
 
     /// The Database view's Send to Claude: `text` into the session's Claude prompt, then back to the terminal.
-    pub fn send_to_claude(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// False: it couldn't take it (the status bar says why).
+    pub fn send_to_claude(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // The session behind the view is a host's.
         let host = self.remote.as_ref().filter(|r| r.shown);
         let theirs = host.map(|r| {
@@ -4476,18 +4505,107 @@ impl Workspace {
                 _ => agent::State::Ready,
             },
         };
-        match state {
-            agent::State::NoAgent => return self.flash("Start Claude in this session first".into(), cx),
-            agent::State::NeedsYou => return self.flash("Claude is waiting for an answer: reply first".into(), cx),
-            _ => {}
+        let why_not = match state {
+            agent::State::NoAgent => Some("Start Claude in this session first"),
+            agent::State::NeedsYou => Some("Claude is waiting for an answer: reply first"),
+            _ => None,
+        };
+        if let Some(why) = why_not {
+            self.flash(why.into(), cx);
+            return false;
         }
         let view = match theirs {
             Some(Some((_, view))) => view,
-            _ if self.active >= self.tabs.len() => return,
+            _ if self.active >= self.tabs.len() => return false,
             _ => self.ensure_spawned(self.active, window, cx),
         };
         view.update(cx, |v, cx| v.paste(&text, cx));
         self.close_overlay(window, cx);
+        if self.modal.is_none() {
+            self.focus_main(window, cx); // from the browser beside it: Enter is next
+        }
+        true
+    }
+
+    /// Ctrl+Shift+L and the globe: the built-in browser beside the main area (again: hides it, the page stays).
+    pub fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.entity().downgrade();
+        let view = self.browser.get_or_insert_with(|| cx.new(|cx| crate::browser::BrowserView::new(ws, cx))).clone();
+        let open = !self.browser_open;
+        self.browser_open = open;
+        self.flush_resize = true; // one relayout, one PTY resize
+        if open {
+            window.focus(&view.focus_handle(cx), cx);
+        } else {
+            self.focus_main(window, cx);
+        }
+        // Deferred: it may be what asked for this.
+        cx.defer(move |cx| view.update(cx, |v, cx| v.set_shown(open, cx)));
+        cx.notify();
+    }
+
+    /// The browser's x: its page ends too.
+    pub fn close_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browser_open {
+            self.toggle_browser(window, cx);
+        }
+        if let Some(view) = self.browser.take() {
+            // Deferred: it asked for this.
+            window.defer(cx, move |window, cx| view.update(cx, |v, _| v.forget_pictures(window)));
+        }
+    }
+
+    /// The browser's notes, into the session's Claude prompt; there they leave the browser's list.
+    pub fn send_notes(
+        &mut self,
+        notes: Vec<crate::browser::Note>,
+        details: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<usize> = notes.iter().map(|n| n.id).collect();
+        let sent = move |w: &mut Self, cx: &mut Context<Self>| {
+            if let Some(view) = &w.browser {
+                view.update(cx, |v, cx| v.notes_sent(&ids, cx));
+            }
+        };
+        // A host's Claude can't read a file here: the pictures are sent there, their paths follow the text.
+        if let Some(r) = self.remote.as_ref().filter(|r| r.shown) {
+            let takes = r.client.as_ref().is_some_and(|c| c.takes_images());
+            let with: Vec<String> =
+                (1..).zip(&notes).filter(|(_, n)| n.shot.is_some()).map(|(i, _)| i.to_string()).collect();
+            let mut text = crate::browser::prompt(&notes, &[], details);
+            if takes && !with.is_empty() {
+                text.push_str(&format!("\nScreenshots of {} follow, in this order:\n", with.join(", ")));
+            }
+            if self.send_to_claude(text, window, cx) {
+                for png in notes.into_iter().filter_map(|n| n.shot).filter(|_| takes) {
+                    self.remote_paste_image(png, cx);
+                }
+                sent(self, cx);
+            }
+            return;
+        }
+        let wsl = self.tabs.get(self.active).is_some_and(|t| t.wsl.is_some());
+        let saved = cx.background_executor().spawn(async move {
+            let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+            let save = |n: &crate::browser::Note| {
+                let path = agent::runtime_dir().join(format!("element-{nanos}-{}.png", n.id));
+                agent::write_private(&path, n.shot.as_ref()?).ok()?;
+                if wsl { agent::linux_path(&path) } else { Some(path.display().to_string()) }
+            };
+            let shots: Vec<Option<String>> = notes.iter().map(save).collect();
+            crate::browser::prompt(&notes, &shots, details)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let text = saved.await;
+            let _ = this.update_in(cx, |w, window, cx| {
+                if w.send_to_claude(text, window, cx) {
+                    sent(w, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Ctrl+, and the gear: the Settings page over the main area (again: closes it).
@@ -4523,6 +4641,9 @@ impl Workspace {
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Terminal(..)) | None => {} // terminals: above
         }
+        if let Some(v) = &self.browser {
+            v.update(cx, |_, cx| cx.notify());
+        }
         for e in self.remote.iter().chain(&self.parked).filter_map(|r| r.edit.clone()) {
             e.update(cx, |v, cx| v.set_metrics(&m, cx));
         }
@@ -4547,6 +4668,9 @@ impl Workspace {
             Some(Overlay::Table(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Terminal(..)) | None => {}
+        }
+        if let Some(v) = &self.browser {
+            v.update(cx, |_, cx| cx.notify());
         }
         for e in self.remote.iter().chain(&self.parked).filter_map(|r| r.edit.clone()) {
             e.update(cx, |_, cx| cx.notify());
@@ -4868,7 +4992,7 @@ impl Workspace {
         self.overlay_cancel = Default::default();
         let (cancel, cache) = (self.overlay_cancel.clone(), self.syntax_cache.clone());
         match self.overlay.clone() {
-            None | Some(Overlay::Settings(_)) | Some(Overlay::Table(_)) | Some(Overlay::Terminal(..)) => {}
+            None | Some(Overlay::Settings(_) | Overlay::Table(_) | Overlay::Terminal(..)) => {}
             Some(Overlay::Diff(view)) => {
                 let (root, old, prev, settled) = {
                     let v = view.read(cx);

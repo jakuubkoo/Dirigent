@@ -2009,6 +2009,7 @@ impl Workspace {
             .child(Self::host_chip(r))
             .children(session)
             .children(file)
+            .child(self.browser_button(cx))
             .child(div().flex_1())
             .children(state.map(|(color, text)| {
                 div()
