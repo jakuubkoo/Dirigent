@@ -300,7 +300,11 @@ mod tests {
         assert_eq!(env("sqlite:///dev.db"), "prisma/dev.db");
         std::fs::write(dir.join("dev.db"), "").unwrap();
         assert_eq!((env("file:./dev.db"), env("sqlite:///dev.db")), ("prisma/dev.db".into(), "dev.db".into()));
-        assert_eq!(env(&format!("sqlite:///{}", file.display())), format!("/{}", file.display()));
+        // An absolute one; in double quotes a backslash would escape, so it's written with slashes on Windows too.
+        let path = file.display().to_string().replace('\\', "/");
+        let shown = if cfg!(windows) { path.clone() } else { format!("/{path}") };
+        assert_eq!(env(&format!("sqlite:///{path}")), shown);
+        assert!(connect(&t(&shown), Some(&dir)).is_ok(), "{shown}");
         let mut c = connect(&t("prisma/dev.db"), Some(&dir)).unwrap();
         let names: Vec<_> = c.tables("main").unwrap().into_iter().map(|t| (t.name, t.view)).collect();
         assert_eq!(
