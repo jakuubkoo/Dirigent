@@ -567,7 +567,16 @@ mod tests {
         end();
         assert_eq!(c.databases().unwrap_err(), GONE);
         assert!(c.lost());
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove(&dir);
+    }
+
+    /// The host closes a file on its own thread, and Windows deletes only a closed one.
+    fn remove(dir: &Path) {
+        let start = Instant::now();
+        while let Err(e) = std::fs::remove_dir_all(dir) {
+            assert!(start.elapsed() < Duration::from_secs(5), "still open: {e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]
@@ -601,7 +610,7 @@ mod tests {
             c.execute("UPDATE t SET name = 'b'", []).unwrap()
         };
         assert_eq!(rows(), 2, "and the file isn't locked");
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove(&dir);
     }
 
     /// `DIRIGENT_TEST_DB` (MySQL, MariaDB) and `DIRIGENT_TEST_PG`: URLs of throwaway databases.
@@ -674,7 +683,8 @@ mod tests {
         c.busy_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(c.execute("UPDATE t SET name = 'b'", []).unwrap(), 2, "rolled back, and not locked");
         assert!(ask(3, Op::Finish(true)).error.unwrap().text.contains("Too late"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        drop((host, c));
+        remove(&dir);
     }
 
     /// The whole connection to the host would end on an answer that can't be read.
