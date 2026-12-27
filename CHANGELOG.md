@@ -6,6 +6,8 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-27
+
 ### Fixed
 
 - Database panel, PostgreSQL: the schema in Prisma's `DATABASE_URL` (`?schema=`) is the one that opens, and the one a
@@ -616,7 +618,8 @@ The first release: a native Linux app (Wayland and X11) for running many Claude 
   - Prebuilt Linux x86_64 tarballs with `install.sh --prebuilt` and SHA256 checksums.
   - CI checks formatting, clippy, tests, licenses and RustSec advisories.
 
-[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/jakuubkoo/Dirigent/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/jakuubkoo/Dirigent/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/jakuubkoo/Dirigent/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jakuubkoo/Dirigent/compare/v0.6.0...v0.7.0
