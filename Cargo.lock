@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -1984,7 +1984,7 @@ checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "git"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "gitserve",
  "ignore",
@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "gitserve"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
 ]
@@ -2676,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "hook"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "gitserve",
  "libc",
@@ -5438,7 +5438,7 @@ dependencies = [
 
 [[package]]
 name = "session"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -5849,7 +5849,7 @@ dependencies = [
 
 [[package]]
 name = "syntax"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "imara-diff",
  "tree-sitter",
