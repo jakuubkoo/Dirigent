@@ -24,6 +24,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use session::{Feed, Viewer};
 
+use crate::db_remote;
+
 /// Bumped only for a change that can't be bridged (see above): each side refuses another.
 pub const VERSION: u32 = 5;
 /// The kinds read by the Dirigents whose `Hello` doesn't list them (the first ones with version 5). Never changes.
@@ -70,10 +72,22 @@ const READS: &[u8] = &[
     SAVE,
     SAVED,
     COMMIT_FILES,
+    DISCARD,
+    RENAME,
+    IMAGE,
+    NOTE,
+    DB,
+    DB_ANSWER,
 ];
 const SAVE: u8 = 38;
 const SAVED: u8 = 27;
 const COMMIT_FILES: u8 = 39;
+const DISCARD: u8 = 40;
+const RENAME: u8 = 41;
+const IMAGE: u8 = 42;
+const NOTE: u8 = 28;
+const DB: u8 = 43;
+const DB_ANSWER: u8 = 29;
 const MAX_FRAME: usize = 64 << 20;
 
 /// In what a host says that doesn't take clients (Settings → Remote).
@@ -84,12 +98,18 @@ pub fn is_final(why: &str) -> bool {
     why.contains("update both") || why.contains(NOT_ACCEPTING) || why.starts_with("can't run ssh")
 }
 
-/// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install).
+/// Run on the host by the client's ssh: the first helper found (Windows' through WSL, then a Linux install). When an
+/// app inside WSL has its endpoint there, the first one whose app runs: each is asked first, with an empty stdin,
+/// as a Windows program started from WSL could swallow the client's hello.
 /// `sh -c`: the login shell may be zsh, where an unmatched glob is an error.
 /// Pairing writes it into the host's `authorized_keys`: machines paired before a change here keep the old one.
 pub const ATTACH: &str = "sh -c 'for f in /mnt/*/Users/*/AppData/Local/Programs/Dirigent/dirigent-hook.exe \
     \"$(command -v dirigent)\" \"$HOME/.local/bin/dirigent\" /usr/bin/dirigent; do \
-    [ -x \"$f\" ] && [ -f \"$f\" ] && exec \"$f\" attach; done; \
+    [ -x \"$f\" ] && [ -f \"$f\" ] || continue; \
+    [ -S \"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/dirigent.sock.attach\" ] && \
+    ! \"$f\" attach </dev/null >/dev/null 2>&1 && off=1 && continue; \
+    exec \"$f\" attach; done; \
+    [ \"$off\" ] && echo \"dirigent: no Dirigent is running on this machine\" >&2 && exit 1; \
     echo \"dirigent: not installed on this machine\" >&2; exit 127'";
 
 /// What a side can do, in its `Hello` after the version (a `V5` side ignores it).
@@ -113,7 +133,9 @@ impl Caps {
 }
 
 /// A value this version can't read (a newer side's enum variant) is the default one, not an error.
-fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+pub fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    d: D,
+) -> Result<T, D::Error> {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
@@ -124,6 +146,8 @@ pub struct Info {
     pub id: u64,
     pub title: String,
     pub cwd: String,
+    /// What its Files panel shows there, the repo's root or `cwd`: the Database panel's project. Empty: not known (yet).
+    pub dir: String,
     /// Its project group's name ("Other" outside projects), directory (new sessions there; None: "Other") and
     /// color (0xRRGGBB).
     pub group: String,
@@ -190,6 +214,16 @@ pub struct CommitFiles {
     pub message: String,
     /// None: every change, as `Commit`, which older hosts get.
     pub paths: Option<Vec<String>>,
+}
+
+/// Changed files put back to the last commit; those it doesn't have go to the host's trash (`GitDone` answers).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Discard {
+    pub tab: u64,
+    /// As `CommitFiles::root`.
+    pub root: String,
+    pub paths: Vec<String>,
 }
 
 /// What a git action there did: `Commit` / `Push` answered with what git said.
@@ -407,22 +441,93 @@ fn read_text(tab: u64, root: &Path, rel: String) -> FileText {
     }
 }
 
-/// Exactly the picked files, as git has them now (one without changes by now stops it all), or every change.
-fn commit_files(repo: &git::Repo, q: &CommitFiles) -> Result<(), String> {
-    if repo.root.to_string_lossy() != q.root {
-        return Err("The session is in another repository by now. Nothing was committed.".into());
-    }
-    let Some(paths) = &q.paths else { return commit_all(repo, &q.message) };
+/// The picked files as git has them now; one without changes by now stops it all, and so does a session that moved
+/// to another repo than `root`. `done`: "committed".
+fn picked(repo: &git::Repo, root: &str, paths: &[String], done: &str) -> Result<Vec<git::FileChange>, String> {
+    same_repo(repo, root, done)?;
     let status = git::status(repo).map_err(|e| e.to_string())?;
     let find = |p: &String| {
         let f = status.files.iter().find(|f| f.path == *p).cloned();
-        f.ok_or_else(|| format!("{p} has no changes any more. Nothing was committed."))
+        f.ok_or_else(|| format!("{p} has no changes any more. Nothing was {done}."))
     };
     let files = paths.iter().map(find).collect::<Result<Vec<_>, _>>()?;
-    if files.is_empty() {
-        return Err("No files were picked. Nothing was committed.".into());
+    if files.is_empty() { Err(format!("No files were picked. Nothing was {done}.")) } else { Ok(files) }
+}
+
+fn same_repo(repo: &git::Repo, root: &str, done: &str) -> Result<(), String> {
+    match repo.root.to_string_lossy() == root {
+        true => Ok(()),
+        false => Err(format!("The session is in another repository by now. Nothing was {done}.")),
     }
+}
+
+/// Exactly the picked files, or every change.
+fn commit_files(repo: &git::Repo, q: &CommitFiles) -> Result<(), String> {
+    let Some(paths) = &q.paths else {
+        same_repo(repo, &q.root, "committed")?;
+        return commit_all(repo, &q.message);
+    };
+    let files = picked(repo, &q.root, paths, "committed")?;
     git::write::commit_only(repo, &q.message, &files, false).map_err(|e| e.to_string())
+}
+
+fn discard(repo: &git::Repo, q: &Discard) -> Result<(), String> {
+    for f in picked(repo, &q.root, &q.paths, "discarded")? {
+        git::write::discard(repo, &f).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The largest pasted image, and the kinds Claude Code reads from a path.
+pub const MAX_IMAGE: usize = 20 << 20;
+const IMAGE_KINDS: [(image::ImageFormat, &str); 4] = [
+    (image::ImageFormat::Png, "png"),
+    (image::ImageFormat::Jpeg, "jpg"),
+    (image::ImageFormat::WebP, "webp"),
+    (image::ImageFormat::Gif, "gif"),
+];
+
+/// The image as the host takes it: other kinds (Windows' bitmaps, macOS' TIFF) become a PNG. Slow for a big one.
+pub fn sendable_image(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let kind = image::guess_format(&bytes).map_err(|_| "this kind of image can't be sent".to_string())?;
+    let bytes = if IMAGE_KINDS.iter().any(|(k, _)| *k == kind) {
+        bytes
+    } else {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::load_from_memory_with_format(&bytes, kind)
+            .and_then(|i| i.write_to(&mut png, image::ImageFormat::Png))
+            .map_err(|e| format!("can't convert the image: {e}"))?;
+        png.into_inner()
+    };
+    if bytes.len() > MAX_IMAGE {
+        return Err(format!("the image is too big ({} MB)", bytes.len() >> 20));
+    }
+    Ok(bytes)
+}
+
+/// Pasted images kept: Claude has long read the older ones.
+const KEPT_IMAGES: usize = 20;
+
+/// Writes a pasted image into `dir` (this run's own: gone when Dirigent quits), readable by this user only.
+/// The bytes decide what it is, never the client.
+fn save_image(dir: &Path, tab: u64, bytes: &[u8]) -> Result<PathBuf, String> {
+    let kind = image::guess_format(bytes).ok().and_then(|k| IMAGE_KINDS.iter().find(|(i, _)| *i == k));
+    let Some((_, ext)) = kind.filter(|_| bytes.len() <= MAX_IMAGE) else {
+        return Err("the host doesn't take this image".into());
+    };
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let path = dir.join(format!("image-{tab}-{nanos}.{ext}"));
+    // A headless host runs for months, and the directory is often a small RAM disk.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let images = entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("image-"));
+        let mut old: Vec<_> = images.filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+        old.sort();
+        for (_, path) in old.iter().rev().skip(KEPT_IMAGES - 1) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    crate::agent::write_private(&path, bytes).map_err(|e| format!("the host can't save the image: {e}"))?;
+    Ok(path)
 }
 
 fn commit_all(repo: &git::Repo, message: &str) -> Result<(), String> {
@@ -491,7 +596,12 @@ pub enum Msg {
     /// Every change in a session's repo committed with this message; its branch pushed (`GitDone` answers).
     Commit(u64, String),
     CommitFiles(CommitFiles),
+    Discard(Discard),
     Push(u64),
+    /// The session's own name from now on; empty: the automatic one again.
+    Rename(u64, String),
+    /// An image from this side's clipboard for a session: the host saves it and pastes its path there.
+    Image(u64, Vec<u8>),
     /// The repo's branches (`BranchList` answers); switch to one: b'l' local, b'r' a remote one (tracking), b'c' a new
     /// one from the current (`GitDone` answers).
     Branches(u64),
@@ -499,6 +609,8 @@ pub enum Msg {
     Search(u64, SearchReq),
     /// The bar above a session's terminal answered: resume its Claude session (true) or only put the bar away.
     Banner(u64, bool),
+    /// The Database panel's requests about a project there (`DbAnswer` answers).
+    Db(Box<db_remote::Ask>),
     /// Close a session on the host, as its x there does (the client asked first when an agent runs in it).
     Close(u64),
     // Host → client.
@@ -511,6 +623,9 @@ pub enum Msg {
     Dir(DirList),
     File(FileText),
     Saved(Saved),
+    /// Something to tell the user (why a pasted image didn't arrive).
+    Note(String),
+    DbAnswer(Box<db_remote::Answer>),
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
@@ -533,7 +648,7 @@ fn bad(what: &str) -> io::Error {
 }
 
 /// A whole frame; its kind is the byte at `KIND`.
-fn encode(m: &Msg) -> io::Result<Vec<u8>> {
+pub fn encode(m: &Msg) -> io::Result<Vec<u8>> {
     let mut b = vec![0u8; 4];
     let tab = |b: &mut Vec<u8>, kind: u8, t: u64| {
         b.push(kind);
@@ -588,6 +703,37 @@ fn encode(m: &Msg) -> io::Result<Vec<u8>> {
         Msg::CommitFiles(q) => {
             b.push(COMMIT_FILES);
             b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
+        }
+        Msg::Discard(q) => {
+            b.push(DISCARD);
+            b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
+        }
+        Msg::Rename(t, name) => {
+            tab(&mut b, RENAME, *t);
+            b.extend(name.as_bytes());
+        }
+        Msg::Image(t, bytes) => {
+            tab(&mut b, IMAGE, *t);
+            b.extend(bytes);
+        }
+        Msg::Note(s) => {
+            b.push(NOTE);
+            b.extend(s.as_bytes());
+        }
+        Msg::Db(q) => {
+            b.push(DB);
+            b.extend(serde_json::to_vec(q).map_err(io::Error::other)?);
+        }
+        Msg::DbAnswer(a) => {
+            b.push(DB_ANSWER);
+            b.extend(serde_json::to_vec(a).map_err(io::Error::other)?);
+            // The other side would end the connection.
+            if b.len() > MAX_FRAME {
+                let error = Some("The result is too big to send: pick fewer columns".to_string().into());
+                b.truncate(KIND + 1);
+                let a = db_remote::Answer { error, reply: Default::default(), ..**a };
+                b.extend(serde_json::to_vec(&a).map_err(io::Error::other)?);
+            }
         }
         Msg::Push(t) => tab(&mut b, 31, *t),
         Msg::Branches(t) => tab(&mut b, 32, *t),
@@ -750,6 +896,12 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         9 => Msg::ReadFile(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         SAVE => Msg::Save(serde_json::from_slice(p).map_err(|_| bad("save"))?),
         COMMIT_FILES => Msg::CommitFiles(serde_json::from_slice(p).map_err(|_| bad("commit"))?),
+        DISCARD => Msg::Discard(serde_json::from_slice(p).map_err(|_| bad("discard"))?),
+        RENAME => Msg::Rename(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
+        IMAGE => Msg::Image(u64_at(0)?, rest(8)?),
+        DB => Msg::Db(serde_json::from_slice(p).map_err(|_| bad("database request"))?),
+        DB_ANSWER => Msg::DbAnswer(serde_json::from_slice(p).map_err(|_| bad("database answer"))?),
+        NOTE => Msg::Note(String::from_utf8_lossy(p).into_owned()),
         SAVED => Msg::Saved(serde_json::from_slice(p).map_err(|_| bad("save result"))?),
         20 => Msg::Dir(serde_json::from_slice(p).map_err(|_| bad("directory"))?),
         21 => Msg::File(serde_json::from_slice(p).map_err(|_| bad("file"))?),
@@ -775,6 +927,9 @@ pub enum HostReq {
     /// A session's repo and its latest status (None: not in a repo, or no such session).
     Changes(u64, std::sync::mpsc::Sender<Option<(git::Repo, Arc<git::Status>)>>),
     Close(u64),
+    Rename(u64, String),
+    /// This saved image's path into the session, as if pasted by the client.
+    PasteFile(u64, PathBuf),
     /// `Msg::Banner`; also (false) when the client types into the session.
     Banner(u64, bool),
     /// A session's directory: its repo's root, else where it runs.
@@ -943,6 +1098,7 @@ fn host_client(
         }
     };
     let mut searching = Arc::new(AtomicBool::new(false));
+    let mut dbs = db_remote::Host::new(send.clone());
     loop {
         // A new session is attached right away.
         let m = match read(&mut r) {
@@ -1041,9 +1197,12 @@ fn host_client(
                     .name("attach-files".into())
                     .spawn(move || send(&Msg::Saved(save_text(root.as_deref(), q))));
             }
-            Ok(m @ (Msg::Commit(..) | Msg::CommitFiles(_) | Msg::Push(_))) => {
+            Ok(m @ (Msg::Commit(..) | Msg::CommitFiles(_) | Msg::Discard(_) | Msg::Push(_))) => {
                 let tab = match &m {
-                    Msg::Commit(t, _) | Msg::Push(t) | Msg::CommitFiles(CommitFiles { tab: t, .. }) => *t,
+                    Msg::Commit(t, _)
+                    | Msg::Push(t)
+                    | Msg::CommitFiles(CommitFiles { tab: t, .. })
+                    | Msg::Discard(Discard { tab: t, .. }) => *t,
                     _ => unreachable!(),
                 };
                 let Some(Some((repo, _))) = ask(ui, |tx| HostReq::Changes(tab, tx)) else {
@@ -1055,6 +1214,7 @@ fn host_client(
                     let r = match m {
                         Msg::Commit(_, message) => commit_all(&repo, &message).map(|_| "Committed".to_string()),
                         Msg::CommitFiles(q) => commit_files(&repo, &q).map(|_| "Committed".to_string()),
+                        Msg::Discard(q) => discard(&repo, &q).map(|_| "Discarded".to_string()),
                         // Publishes a branch without an upstream, like the local panel.
                         _ => crate::git_ops::push(&repo.root, &Default::default())
                             .map(|d| d.note.unwrap_or_default().to_string())
@@ -1116,6 +1276,7 @@ fn host_client(
                     .name("attach-search".into())
                     .spawn(move || send(&Msg::Found(search(&root, q, &cancel))));
             }
+            Ok(Msg::Db(q)) => dbs.ask(*q),
             Ok(Msg::Project(dir)) => {
                 let (ui, send) = (ui.clone(), send.clone());
                 let _ = std::thread::Builder::new().name("attach-git".into()).spawn(move || {
@@ -1141,6 +1302,20 @@ fn host_client(
                 if ui.send_blocking(HostReq::Close(tab)).is_err() {
                     break;
                 }
+            }
+            Ok(Msg::Rename(tab, name)) => {
+                if ui.send_blocking(HostReq::Rename(tab, name)).is_err() {
+                    break;
+                }
+            }
+            Ok(Msg::Image(tab, bytes)) => {
+                let (send, ui) = (send.clone(), ui.clone());
+                let _ = std::thread::Builder::new().name("attach-files".into()).spawn(move || {
+                    match save_image(&crate::agent::runtime_dir(), tab, &bytes) {
+                        Ok(path) => drop(ui.send_blocking(HostReq::PasteFile(tab, path))),
+                        Err(e) => drop(send(&Msg::Note(format!("Image not pasted: {e}")))),
+                    }
+                });
             }
             Ok(Msg::Banner(tab, resume)) => {
                 if ui.send_blocking(HostReq::Banner(tab, resume)).is_err() {
@@ -1178,6 +1353,8 @@ pub enum Event {
     Dir(DirList),
     File(FileText),
     Saved(Saved),
+    /// Something to tell the user (why a pasted image didn't arrive).
+    Note(String),
     GitDone(GitDone),
     BranchList(BranchList),
     Found(Found),
@@ -1256,6 +1433,7 @@ pub struct Client {
     /// What the host can do, once its Hello is here.
     host: Arc<OnceLock<Caps>>,
     tx: async_channel::Sender<Event>,
+    asks: Arc<db_remote::Asks>,
 }
 
 impl Client {
@@ -1287,10 +1465,13 @@ impl Client {
         });
         let host = Arc::new(OnceLock::new());
         let (host2, tx2) = (host.clone(), tx.clone());
+        let asks = Arc::new(db_remote::Asks::default());
+        let asks2 = asks.clone();
         std::thread::Builder::new()
             .name("remote-client".into())
             .spawn(move || {
-                let why = client_loop(&mut stdout, &host2, &tx);
+                let why = client_loop(&mut stdout, &host2, &asks2, &tx);
+                asks2.end();
                 // stderr is complete once ssh exits; give it a moment.
                 std::thread::sleep(Duration::from_millis(200));
                 let said = errors.lock().unwrap().trim().to_string();
@@ -1308,7 +1489,7 @@ impl Client {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok((Self { child: Mutex::new(child), w, host, tx: tx2 }, rx))
+        Ok((Self { child: Mutex::new(child), w, host, tx: tx2, asks }, rx))
     }
 
     /// To the host, or `Event::HostLacks` when it can't do this. Until its Hello is here it gets what every host reads.
@@ -1330,6 +1511,36 @@ impl Client {
     /// Whether the host can commit some of the files (an older one: all of them, whichever repo the session is in).
     pub fn commits_files(&self) -> bool {
         self.host.get().is_some_and(|c| c.reads.contains(&COMMIT_FILES))
+    }
+
+    /// Sends a clipboard image for `tab`'s program, converted off the UI thread; the receiver says why it can't.
+    pub fn paste_image(&self, tab: u64, bytes: Vec<u8>) -> async_channel::Receiver<String> {
+        let (tx, rx) = async_channel::bounded(1);
+        let to = self.w.clone();
+        std::thread::spawn(move || {
+            let sent = sendable_image(bytes)
+                .and_then(|b| encode(&Msg::Image(tab, b)).map_err(|e| e.to_string()))
+                .and_then(|b| to.try_send(b).map_err(|_| "the connection is busy or gone".to_string()));
+            if let Err(e) = sent {
+                let _ = tx.send_blocking(format!("Image not pasted: {e}"));
+            }
+        });
+        rx
+    }
+
+    pub fn takes_images(&self) -> bool {
+        self.host.get().is_some_and(|c| c.reads.contains(&IMAGE))
+    }
+
+    /// The way to the databases there; None: an older host, which can't.
+    pub fn db(&self) -> Option<db_remote::Line> {
+        let can = self.host.get().is_some_and(|c| c.reads.contains(&DB));
+        can.then(|| db_remote::Line { frames: self.w.clone(), asks: self.asks.clone() })
+    }
+
+    /// Whether the host can discard changes and rename sessions (an older one can do neither).
+    pub fn manages(&self) -> bool {
+        self.host.get().is_some_and(|c| c.reads.contains(&DISCARD) && c.reads.contains(&RENAME))
     }
 
     /// Typing into `tab` (`Session::remote`'s input).
@@ -1373,7 +1584,12 @@ impl Write for Input {
 }
 
 /// Reads the host's frames until the connection ends; returns why it did.
-fn client_loop(r: &mut dyn Read, host: &OnceLock<Caps>, tx: &async_channel::Sender<Event>) -> String {
+fn client_loop(
+    r: &mut dyn Read,
+    host: &OnceLock<Caps>,
+    asks: &db_remote::Asks,
+    tx: &async_channel::Sender<Event>,
+) -> String {
     match read(r) {
         Ok(Msg::Hello(VERSION, caps)) => drop(host.set(caps)),
         Ok(Msg::Hello(v, _)) => {
@@ -1409,12 +1625,17 @@ fn client_loop(r: &mut dyn Read, host: &OnceLock<Caps>, tx: &async_channel::Send
             Msg::Created(r) => Event::Created(r),
             Msg::File(f) => Event::File(f),
             Msg::Saved(s) => Event::Saved(s),
+            Msg::Note(s) => Event::Note(s),
             Msg::Diff(d) => Event::Diff(d),
             Msg::Snapshot(tab, cols, rows, bytes) => {
                 let (s, r) = async_channel::unbounded();
                 let _ = s.send_blocking(Feed::Out(bytes));
                 feed = Some((tab, s));
                 Event::Attached(tab, cols, rows, r)
+            }
+            Msg::DbAnswer(a) => {
+                asks.answered(*a);
+                continue;
             }
             Msg::Out(tab, bytes) => {
                 to_feed(&feed, tab, Feed::Out(bytes));
@@ -1497,6 +1718,99 @@ mod tests {
         assert_eq!(sh(&["status", "--porcelain"]), "A  b.txt\n", "still staged, not committed");
         commit_files(&repo, &CommitFiles { paths: None, message: "Rest".into(), ..q }).unwrap();
         assert_eq!(sh(&["show", "--name-only", "--format=%s"]), "Rest\n\nb.txt\n");
+        // Discard: the same checks, then only the named file is as committed.
+        for f in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(f), "changed\n").unwrap();
+        }
+        let d = Discard { tab: 7, root: repo.root.to_string_lossy().into_owned(), paths: vec!["a.txt".into()] };
+        for bad in [
+            Discard { root: "/elsewhere".into(), ..d.clone() },
+            Discard { paths: vec!["a.txt".into(), "new.txt".into()], ..d.clone() },
+            Discard { paths: vec![], ..d.clone() },
+        ] {
+            assert!(discard(&repo, &bad).is_err_and(|e| e.contains("Nothing was discarded")));
+        }
+        assert_eq!(sh(&["status", "--porcelain"]), " M a.txt\n M b.txt\n");
+        discard(&repo, &d).unwrap();
+        assert_eq!(sh(&["status", "--porcelain"]), " M b.txt\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Windows machine with Dirigent installed in Windows and inside WSL: the one that runs is reached.
+    #[test]
+    #[cfg(unix)]
+    fn the_helper_whose_app_runs_is_picked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dirigent-attach-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let win = dir.join("mnt/c/Users/me/AppData/Local/Programs/Dirigent/dirigent-hook.exe");
+        let linux = dir.join("home/.local/bin/dirigent");
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        // Each says who it is and passes stdin on, or fails when its app isn't running (no `<name>-runs`).
+        for (f, name) in [(&win, "windows"), (&linux, "linux")] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            let runs = dir.join(format!("{name}-runs"));
+            let text = format!("#!/bin/sh\n[ -e '{}' ] || exit 1\necho {name}\ncat\n", runs.display());
+            std::fs::write(f, text).unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let attach = || {
+            // Not this machine's own installs.
+            let cmd = ATTACH.replace("/mnt/", &format!("{}/mnt/", dir.display())).replace(" /usr/bin/dirigent;", ";");
+            let mut c = std::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .env_clear()
+                .envs([("PATH", "/usr/bin:/bin".into()), ("HOME", dir.join("home")), ("XDG_RUNTIME_DIR", run.clone())])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = c.stdin.take().unwrap().write_all(b"hello");
+            let out = c.wait_with_output().unwrap();
+            String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+        };
+        let on = |name: &str| std::fs::write(dir.join(format!("{name}-runs")), "").unwrap();
+        on("windows");
+        assert_eq!(attach(), "windows\nhello", "nothing in WSL: Windows' right away");
+        let _socket = std::os::unix::net::UnixListener::bind(run.join("dirigent.sock.attach")).unwrap();
+        on("linux");
+        assert_eq!(attach(), "windows\nhello", "both run: Windows', as before");
+        std::fs::remove_file(dir.join("windows-runs")).unwrap();
+        assert_eq!(attach(), "linux\nhello", "only WSL's runs, and it gets all of the client's hello");
+        std::fs::remove_file(dir.join("linux-runs")).unwrap();
+        assert!(attach().contains("no Dirigent is running"), "a crashed one's socket");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pasted_images_are_saved_as_what_they_are() {
+        let dir = std::env::temp_dir().join(format!("dirigent-image-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = |kind| {
+            let mut b = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(3, 2).write_to(&mut b, kind).unwrap();
+            b.into_inner()
+        };
+        let png = picture(image::ImageFormat::Png);
+        assert_eq!(sendable_image(png.clone()).unwrap(), png, "as it is");
+        // A Windows clipboard's bitmap, a macOS one's TIFF.
+        for kind in [image::ImageFormat::Bmp, image::ImageFormat::Tiff] {
+            assert!(save_image(&dir, 1, &picture(kind)).is_err(), "Claude doesn't read {kind:?}");
+            let sent = sendable_image(picture(kind)).unwrap();
+            assert_eq!(image::guess_format(&sent).unwrap(), image::ImageFormat::Png);
+            let path = save_image(&dir, 1, &sent).unwrap();
+            assert!(path.starts_with(&dir) && path.extension().is_some_and(|e| e == "png"));
+            assert_eq!(std::fs::read(&path).unwrap(), sent);
+        }
+        assert!(sendable_image(b"plain text".to_vec()).is_err());
+        std::fs::write(dir.join("hook.json"), "").unwrap();
+        for _ in 0..KEPT_IMAGES + 3 {
+            assert!(save_image(&dir, 1, &png).unwrap().is_file());
+        }
+        assert!(dir.join("hook.json").is_file());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEPT_IMAGES + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1626,6 +1940,16 @@ mod tests {
                 message: "Fix\n\nBody".into(),
                 paths: Some(vec!["a.rs".into()]),
             }),
+            Msg::Discard(Discard { tab: 7, root: "/w".into(), paths: vec!["a.rs".into()] }),
+            Msg::Rename(7, "Api · živě".into()),
+            Msg::Image(7, vec![0x89, b'P', 0, 255]),
+            Msg::Db(Box::new(db_remote::Ask {
+                id: 1,
+                conn: 2,
+                op: db_remote::Op::Query("shop".into(), "SELECT 1".into()),
+            })),
+            Msg::DbAnswer(Box::new(db_remote::Answer { id: 1, waits: true, ..Default::default() })),
+            Msg::Note("nope".into()),
             Msg::Changes(Changes {
                 tab: 7,
                 root: "/w".into(),
@@ -1676,7 +2000,7 @@ mod tests {
     fn client_of(bytes: &[u8]) -> (Vec<Event>, String, Option<Caps>) {
         let (tx, rx) = async_channel::unbounded();
         let host = OnceLock::new();
-        let why = client_loop(&mut &bytes[..], &host, &tx);
+        let why = client_loop(&mut &bytes[..], &host, &Default::default(), &tx);
         drop(tx);
         (std::iter::from_fn(|| rx.recv_blocking().ok()).collect(), why, host.into_inner())
     }
@@ -1799,6 +2123,7 @@ mod tests {
         let (ui, reqs) = async_channel::unbounded();
         let viewer = s.viewer();
         let (resized_tx, resized) = std::sync::mpsc::channel();
+        let (renamed_tx, renamed) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(req) = reqs.recv_blocking() {
                 match req {
@@ -1806,6 +2131,8 @@ mod tests {
                     HostReq::Limits(tx) => drop(tx.send((None, Some(hook::Limit { used_pct: 39., resets_at: 1 })))),
                     HostReq::Changes(_, tx) => drop(tx.send(None)),
                     HostReq::Close(_) | HostReq::Banner(..) => {}
+                    HostReq::Rename(id, name) => drop(renamed_tx.send((id, name))),
+                    HostReq::PasteFile(..) => {}
                     HostReq::Root(_, tx) => drop(tx.send(None)),
                     HostReq::New(_, tx) => drop(tx.send(None)),
                     HostReq::Defaults(_, tx) => drop(tx.send(Default::default())),
@@ -1832,6 +2159,11 @@ mod tests {
         assert_eq!(read(&mut r).unwrap(), Msg::Created(Ok(1)));
         write(&mut w, &q("/gone")).unwrap();
         assert!(matches!(read(&mut r).unwrap(), Msg::Created(Err(e)) if e.contains("/gone")));
+        write(&mut w, &Msg::Rename(1, "Api".into())).unwrap();
+        assert_eq!(renamed.recv_timeout(Duration::from_secs(5)).unwrap(), (1, "Api".to_string()));
+        // Not an image, whatever the client calls it.
+        write(&mut w, &Msg::Image(1, b"#!/bin/sh".to_vec())).unwrap();
+        assert!(matches!(read(&mut r).unwrap(), Msg::Note(_)));
         write(&mut w, &Msg::Attach(9)).unwrap();
         assert_eq!(read(&mut r).unwrap(), Msg::Ended(9), "no such session");
         write(&mut w, &Msg::Attach(1)).unwrap();

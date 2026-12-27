@@ -1812,7 +1812,7 @@ impl SettingsView {
                 .child(div().flex_1())
                 .child(
                     ui::button("forget", "Forget", false, true)
-                        .tooltip(tip("Take it off this list; its ssh key stays as it is"))
+                        .tooltip(tip("Take it off this list; its saved database connections, their passwords and SQL history go too. Its ssh key stays as it is"))
                         .on_click(run(HostAct::Forget, &host)),
                 )
                 .child(ui::button("rename", "Rename…", false, true).on_click(run(HostAct::Rename, &host)))

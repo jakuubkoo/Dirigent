@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub const USAGE: &str = "\
 Usage: dirigent [--new] [--claude] [PATH]
        dirigent --connect HOST
+       dirigent --headless
 
 Opens a session in PATH (a directory, or a file's directory with the file shown in the preview) in the running
 dirigent, or starts it. Without PATH it just starts or focuses the app.
@@ -22,6 +23,7 @@ Options:
   --new             a new session even if one is already in that directory
   --claude          start claude in the session (with dirigent's hooks)
   --connect HOST    show the sessions of the Dirigent running on HOST (ssh: user@server or a ~/.ssh/config host)
+  --headless        run without a window, for other machines to connect to (Linux; no display needed)
   -V, --version     print the version
   -h, --help        print this help
   --install-desktop / --uninstall-desktop
@@ -36,6 +38,7 @@ pub struct Cmd {
     pub claude: bool,
     pub path: Option<String>,
     pub connect: Option<String>,
+    pub headless: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Cmd, String> {
@@ -51,10 +54,14 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
             "-h" | "--help" if !only_paths => cmd.help = true,
             "--new" if !only_paths => cmd.new = true,
             "--claude" if !only_paths => cmd.claude = true,
+            "--headless" if !only_paths => cmd.headless = true,
             f if f.starts_with('-') && f.len() > 1 && !only_paths => return Err(format!("unknown option: {f}")),
             p if cmd.path.is_none() => cmd.path = Some(p.to_string()),
             p => return Err(format!("only one path, got another: {p}")),
         }
+    }
+    if cmd.headless && cmd.connect.is_some() {
+        return Err("--headless shows nothing, so it can't --connect".into());
     }
     Ok(cmd)
 }
@@ -160,6 +167,11 @@ pub fn send(sock: &Path, req: &Request) -> Result<Sent, String> {
     }
 }
 
+/// Whether an app runs there already.
+pub fn running(sock: &Path) -> Result<bool, String> {
+    Ok(connect(sock)?.is_some())
+}
+
 /// The running app's socket; None when nobody listens (start the app).
 #[cfg(unix)]
 fn connect(sock: &Path) -> Result<Option<UnixStream>, String> {
@@ -212,6 +224,8 @@ pub struct Launch {
     pub req: Request,
     pub listener: Option<Listener>,
     pub sock: PathBuf,
+    /// No window: nobody sees this app, only the machines connected to it.
+    pub headless: bool,
 }
 
 /// A request from another process, waiting for the UI's answer.
@@ -373,6 +387,8 @@ mod tests {
         assert!(parse(&args(&["a", "b"])).unwrap_err().contains("only one path"));
         assert_eq!(parse(&args(&["--connect", "me@pc"])).unwrap().connect.as_deref(), Some("me@pc"));
         assert!(parse(&args(&["--connect"])).unwrap_err().contains("needs a host"));
+        assert!(parse(&args(&["--headless"])).unwrap().headless);
+        assert!(parse(&args(&["--headless", "--connect", "pc"])).is_err());
     }
 
     /// Per process (like the other test helpers): two test runs at once (CI shards, a run while another is going)

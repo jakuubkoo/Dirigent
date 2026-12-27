@@ -87,7 +87,7 @@ impl Project {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Projects(pub Vec<Project>);
 
 impl Projects {

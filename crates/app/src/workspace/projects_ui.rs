@@ -446,7 +446,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.modal, Some(Modal::Rename { .. })) {
+        if matches!(self.modal, Some(Modal::Rename { .. } | Modal::RemoteRename { .. })) {
             self.commit_rename(window, cx);
         }
         let Some(t) = self.tabs.get(i).filter(|_| self.modal.is_none()) else { return };

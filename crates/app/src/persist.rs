@@ -32,12 +32,18 @@ pub struct State {
     /// Connected to another machine's Dirigent when closed (remote mode): connected again at start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// The other hosts connected at the same time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_more: Vec<String>,
     /// Hosts connected to before, the latest first (Remote: Connect… offers them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_hosts: Vec<String>,
     /// Names given to some of them (Settings → Remote), by host.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub remote_names: std::collections::BTreeMap<String, String>,
+    /// Their projects as far as they are remembered here (database connections, SQL history), by host.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub remote_projects: std::collections::BTreeMap<String, crate::projects::Projects>,
 }
 
 impl Default for State {
@@ -55,8 +61,10 @@ impl Default for State {
             pr_hint_shown: false,
             comments: Vec::new(),
             remote: None,
+            remote_more: Vec::new(),
             remote_hosts: Vec::new(),
             remote_names: Default::default(),
+            remote_projects: Default::default(),
         }
     }
 }

@@ -199,6 +199,14 @@ enum Modal {
         /// The name the field opened with: an automatic name may change meanwhile.
         was: String,
     },
+    /// A host session's name, edited in its row; empty: the automatic name.
+    RemoteRename {
+        /// Its host (`Remote::no`).
+        host: u32,
+        tab: u64,
+        edit: LineEdit,
+        was: String,
+    },
     ProjectRename {
         root: PathBuf,
         edit: LineEdit,
@@ -298,6 +306,8 @@ enum Then {
     Git(PathBuf, crate::git_ops::Job),
     /// Switch the branch of this host session's repo (`remote::Msg::Switch`).
     RemoteSwitch(u64, u8, String),
+    /// Discard changes of a host session's repo.
+    RemoteDiscard(crate::remote::Discard),
     /// Discard the open editor's unsaved edits, then do this.
     Leave(Leave),
     /// Close / restart the tab with this id (claude runs in it).
@@ -564,6 +574,8 @@ pub struct Workspace {
     /// visible.
     _minute: Option<Task<()>>,
     window_visible: bool,
+    /// Runs without a window (`--headless`), for other machines only.
+    headless: bool,
     /// The window has keyboard focus (desktop notifications skip what you're looking at).
     window_active: bool,
     notifier: Box<dyn notify::Notifier>,
@@ -635,8 +647,14 @@ pub struct Workspace {
     _attach_task: Option<Task<()>>,
     /// Connected to another machine's Dirigent (remote mode).
     remote: Option<remote_ui::Remote>,
+    /// Connected hosts besides `remote`, the one the main area and the panels show; empty while that is None.
+    parked: Vec<remote_ui::Remote>,
+    /// Counts them, for `Remote::no`.
+    hosts_made: u32,
     /// Remembered projects (picker, sidebar groups, per-project defaults).
     pub(crate) projects: crate::projects::Projects,
+    /// `State::remote_projects`.
+    remote_projects: std::collections::BTreeMap<String, crate::projects::Projects>,
     /// The state file had no project list yet: fill it from the restored tabs' groups (`hint_groups`).
     seed_projects: bool,
     /// An open dropdown (sidebar group header).
@@ -785,6 +803,7 @@ impl Workspace {
             _agent_task: None,
             _minute: None,
             window_visible: true,
+            headless: false,
             window_active: window.is_window_active(),
             notifier,
             tracker,
@@ -796,6 +815,7 @@ impl Workspace {
             pr_hint_shown: saved.pr_hint_shown,
             remote_hosts: saved.remote_hosts.clone(),
             remote_names: saved.remote_names.clone(),
+            remote_projects: saved.remote_projects.clone(),
             remote_gate: crate::remote::Gate::new(loaded.parsed.settings.remote_accept),
             paired: None,
             paired_reading: false,
@@ -826,6 +846,8 @@ impl Workspace {
             _cli_task: None,
             _attach_task: None,
             remote: None,
+            parked: Vec::new(),
+            hosts_made: 0,
             projects: {
                 let mut p = crate::projects::Projects(saved.projects.clone().unwrap_or_default());
                 p.fill_colors();
@@ -953,12 +975,15 @@ impl Workspace {
                 }
             }
         }));
-        let crate::cli::Launch { req: launch_req, listener, sock } = launch;
+        let crate::cli::Launch { req: launch_req, listener, sock, headless } = launch;
+        this.headless = headless;
         let start_remote = match this.settings.remote_start.as_str() {
+            _ if headless => None, // nobody to show it to
             "last" => saved.remote.clone(),
             "never" => None,
             host => Some(host.to_string()),
         };
+        let more = if this.settings.remote_start == "last" && !headless { saved.remote_more } else { Vec::new() };
         if let Some(listener) = listener {
             let requests = crate::cli::serve(listener);
             this._cli_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1087,6 +1112,9 @@ impl Workspace {
             && let Some(dest) = start_remote
         {
             this.connect_remote(dest, window, cx);
+            for dest in more {
+                this.connect_parked(dest, window, cx);
+            }
         }
 
         if let Ok(path) = std::env::var("DIRIGENT_PERF_DIFF") {
@@ -2164,6 +2192,12 @@ impl Workspace {
     }
 
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A host session on screen: that one, not the local one behind it.
+        if let Some((no, tab)) = self.remote.as_ref().filter(|r| r.shown).map(|r| (r.no, r.attached())) {
+            let Some(tab) = tab else { return }; // reconnecting
+            self.show_remote_list(true, cx); // its row asks when an agent runs in it
+            return self.remote_close(no, tab, cx);
+        }
         self.close_session(self.active, false, window, cx);
     }
 
@@ -2299,6 +2333,9 @@ impl Workspace {
     /// Session rename (Enter, or a click anywhere outside the field): a typed name that differs from the one shown
     /// becomes the session's own name (automatic names no longer replace it); an empty one is ignored.
     fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Modal::RemoteRename { .. }) = self.modal {
+            return self.remote_renamed(window, cx);
+        }
         if let Some(Modal::Rename { tab, edit, was }) = self.modal.take() {
             let name = edit.text.trim();
             if tab < self.tabs.len() && !name.is_empty() && name != was.trim() {
@@ -2400,6 +2437,7 @@ impl Workspace {
                 }
             },
             Modal::Rename { edit, .. }
+            | Modal::RemoteRename { edit, .. }
             | Modal::ProjectRename { edit, .. }
             | Modal::Comment { edit, .. }
             | Modal::Connect { edit }
@@ -2424,7 +2462,7 @@ impl Workspace {
             }
             Edit::Cancel => self.close_modal(window, cx),
             Edit::Submit => match self.modal.take() {
-                rename @ Some(Modal::Rename { .. }) => {
+                rename @ Some(Modal::Rename { .. } | Modal::RemoteRename { .. }) => {
                     self.modal = rename;
                     self.commit_rename(window, cx);
                 }
@@ -2599,7 +2637,10 @@ impl Workspace {
                 agent::State::Done => events.push((i, "claude_done", a.note.clone())),
                 _ => {}
             }
-            if !notify::should_notify(a.state, self.window_active, i == self.active, self.settings.notifications) {
+            // Without a window nobody sits here: the connected machines notify.
+            if self.headless
+                || !notify::should_notify(a.state, self.window_active, i == self.active, self.settings.notifications)
+            {
                 continue;
             }
             let project = match &tab.repo {
@@ -2644,6 +2685,12 @@ impl Workspace {
         crate::perf::event_with(|| {
             format!("cli request: {:?} new={} claude={} open={}", req.dir, req.new, req.claude, req.open.is_some())
         });
+        if self.headless && (req.dir.is_none() || req.connect.is_some()) {
+            // A second `dirigent` to bring the window up: there is none, and it must not look like nothing happened.
+            return Err("Dirigent runs here without a window (--headless). To open one, stop that one first \
+                        (systemctl --user stop dirigent, or end its process); its sessions come back"
+                .into());
+        }
         if let Some(host) = req.connect.clone() {
             if self.modal.is_some() {
                 self.close_modal(window, cx);
@@ -2710,13 +2757,14 @@ impl Workspace {
     fn open_from_notification(&mut self, click: notify::Click, window: &mut Window, cx: &mut Context<Self>) {
         crate::perf::event_with(|| format!("notification click: tab {} (token: {})", click.tab, click.token.is_some()));
         if click.tab & remote_ui::REMOTE_NOTICE != 0 {
-            // A session on the connected host.
-            let id = (click.tab & !remote_ui::REMOTE_NOTICE) as u64;
-            if let Some(tab) = self.remote.as_ref().and_then(|r| r.sessions.iter().find(|s| s.id as u32 == id as u32)) {
-                let tab = tab.id;
+            // A session on a connected host.
+            let hit = self
+                .hosts()
+                .into_iter()
+                .find_map(|r| r.sessions.iter().find(|s| r.notice(s.id) == click.tab).map(|s| (r.no, s.id)));
+            if let Some((no, tab)) = hit {
                 self.show_remote_list(true, cx);
-                self.show_remote(true, window, cx);
-                self.remote_attach(tab, cx);
+                self.show_host_session(no, tab, window, cx);
             }
         } else if let Some(i) = self.tabs.iter().position(|t| t.id as u32 == click.tab) {
             self.activate(i, window, cx);
@@ -2845,7 +2893,7 @@ impl Workspace {
     }
 
     fn terminals(&self) -> Vec<Entity<TerminalView>> {
-        let remote = self.remote.as_ref().and_then(|r| r.view.as_ref().map(|(_, v)| v));
+        let remote = self.remote.iter().chain(&self.parked).filter_map(|r| r.view.as_ref().map(|(_, v)| v));
         self.tabs.iter().flat_map(|t| t.view.iter().chain(&t.terms)).chain(remote).cloned().collect()
     }
 
@@ -2890,6 +2938,28 @@ impl Workspace {
                     _ => t.cwd.clone(),
                 });
                 let _ = tx.send(root);
+            }
+            HostReq::Rename(id, name) => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id as u64 == id) {
+                    // As typed here: one line, not a page of text.
+                    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(200).collect();
+                    self.tabs[i].custom = (!name.is_empty()).then_some(name);
+                    self.mark_dirty(cx);
+                    cx.notify();
+                }
+            }
+            HostReq::PasteFile(id, path) => {
+                let Some(t) = self.tabs.iter().find(|t| t.id as u64 == id) else { return };
+                let Some(v) = &t.view else { return };
+                // A session inside WSL has another name for the file.
+                let linux = t.wsl.as_ref().and_then(|_| agent::linux_path(&path));
+                let path = linux.unwrap_or_else(|| path.to_string_lossy().into_owned());
+                v.update(cx, |v, cx| v.set_banner(None, cx));
+                let s = &v.read(cx).session;
+                let bracketed =
+                    s.term.lock().mode().contains(session::alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+                // Not `paste`: typing here would take the size back from the client.
+                s.viewer().write(&session::mouse::paste(&path, bracketed));
             }
             HostReq::Close(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id as u64 == id) {
@@ -3158,8 +3228,10 @@ impl Workspace {
             pr_hint_shown: self.pr_hint_shown,
             remote_hosts: self.remote_hosts.clone(),
             remote_names: self.remote_names.clone(),
+            remote_projects: self.remote_projects.clone(),
             comments: self.comments.clone(),
             remote: self.remote.as_ref().map(|r| r.dest.clone()),
+            remote_more: self.parked.iter().map(|r| r.dest.clone()).collect(),
             ..Saved::default()
         }
     }
@@ -3917,22 +3989,74 @@ impl Workspace {
         .detach();
     }
 
-    /// Changes the saved connections of the project holding `dir`; what they are then.
+    /// The remembered projects of `on` (a host's destination; empty: this machine).
+    fn projects_on(&self, on: &str) -> Option<&crate::projects::Projects> {
+        if on.is_empty() { Some(&self.projects) } else { self.remote_projects.get(on) }
+    }
+
+    /// The project holding `at`, remembered from now on.
+    fn project_at(&mut self, at: &crate::db::Place) -> Option<&mut crate::projects::Project> {
+        let projects = match at.on.as_str() {
+            "" => &mut self.projects,
+            on => self.remote_projects.entry(on.to_string()).or_default(),
+        };
+        let root = projects.of_dir(&at.dir).map_or_else(|| at.dir.clone(), |p| p.root.clone());
+        if projects.get(&root).is_none() {
+            projects.touch(&root, now_secs());
+        }
+        projects.get_mut(&root)
+    }
+
+    /// Whether a saved database connection of any project, here or on a host, has its password under `key`.
+    pub(crate) fn db_key_used(&self, key: &str) -> bool {
+        self.projects.db_key_used(key) || self.remote_projects.values().any(|p| p.db_key_used(key))
+    }
+
+    /// The way to the databases of `on`, a connected host.
+    pub(crate) fn host_db(&self, on: &str) -> Result<crate::db_remote::Line, String> {
+        let name = self.host_name(on);
+        let host = self.remote.iter().chain(&self.parked).find(|r| r.dest == on);
+        let client = host.and_then(|r| r.client.as_ref()).ok_or_else(|| format!("Not connected to {name}"))?;
+        client.db().ok_or_else(|| format!("{name} has an older Dirigent, update it to use its databases from here"))
+    }
+
+    /// The project the Database panel is for: the shown session's, on its machine.
+    fn db_place(&self) -> Option<crate::db::Place> {
+        match self.remote.as_ref().filter(|r| r.shown) {
+            Some(r) => {
+                // Also without a directory (not known yet, an older host): never this machine meanwhile.
+                let session = r.attached().and_then(|tab| r.sessions.iter().find(|s| s.id == tab));
+                let dir = session.map(|s| s.dir.as_str().into()).unwrap_or_default();
+                Some(crate::db::Place { on: r.dest.clone(), dir })
+            }
+            None => {
+                let dir = self.tabs.get(self.active).and_then(Self::tree_root)?;
+                Some(crate::db::Place { on: String::new(), dir })
+            }
+        }
+    }
+
+    fn sync_db(&mut self, cx: &mut Context<Self>) {
+        let at = self.db_place();
+        let project = at.as_ref().and_then(|a| self.projects_on(&a.on)?.of_dir(&a.dir));
+        let dbs = project.map(|p| p.dbs.clone()).unwrap_or_default();
+        let host = at.as_ref().filter(|a| !a.on.is_empty()).map(|a| self.host_name(&a.on));
+        self.db_panel.update(cx, |p, cx| p.set_project(at, host, dbs, cx));
+    }
+
+    /// Changes the saved connections of the project holding `at`; what they are then.
     pub(crate) fn change_dbs(
         &mut self,
-        dir: &Path,
+        at: &crate::db::Place,
         f: impl FnOnce(&mut crate::db::Connections),
         cx: &mut Context<Self>,
     ) -> crate::db::Connections {
-        let root = self.projects.of_dir(dir).map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
-        let mut dbs = self.projects.get(&root).map(|p| p.dbs.clone()).unwrap_or_default();
+        let project = self.projects_on(&at.on).and_then(|p| p.of_dir(&at.dir));
+        let mut dbs = project.map(|p| p.dbs.clone()).unwrap_or_default();
         let before = dbs.clone();
         f(&mut dbs);
         if dbs != before {
-            if self.projects.get(&root).is_none() {
-                self.projects.touch(&root, now_secs());
-            }
-            if let Some(p) = self.projects.get_mut(&root) {
+            if let Some(p) = self.project_at(at) {
                 p.dbs = dbs.clone();
             }
             self.mark_dirty(cx);
@@ -3940,17 +4064,18 @@ impl Workspace {
         dbs
     }
 
-    /// The SQL editor's text and history of the project holding `dir`.
-    pub(crate) fn sql(&self, dir: &Path) -> crate::db::Sql {
-        self.projects.of_dir(dir).map(|p| p.sql.clone()).unwrap_or_default()
+    /// The SQL editor's text and history of the project holding `at`.
+    pub(crate) fn sql(&self, at: &crate::db::Place) -> crate::db::Sql {
+        self.projects_on(&at.on).and_then(|p| p.of_dir(&at.dir)).map(|p| p.sql.clone()).unwrap_or_default()
     }
 
-    pub(crate) fn change_sql(&mut self, dir: &Path, f: impl FnOnce(&mut crate::db::Sql), cx: &mut Context<Self>) {
-        let root = self.projects.of_dir(dir).map_or_else(|| dir.to_path_buf(), |p| p.root.clone());
-        if self.projects.get(&root).is_none() {
-            self.projects.touch(&root, now_secs());
-        }
-        if let Some(p) = self.projects.get_mut(&root) {
+    pub(crate) fn change_sql(
+        &mut self,
+        at: &crate::db::Place,
+        f: impl FnOnce(&mut crate::db::Sql),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = self.project_at(at) {
             f(&mut p.sql);
             self.mark_dirty(cx);
         }
@@ -4324,22 +4449,41 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (m, ws) = (self.metrics.clone(), cx.entity().downgrade());
-        let draft = client.project.as_deref().map(|p| self.sql(p).draft).unwrap_or_default();
-        let view = cx.new(|cx| crate::db_panel::TableView::new(client, ws, db, table, &draft, &m, cx));
+        let draft = client.project.as_ref().map(|p| self.sql(p).draft).unwrap_or_default();
+        // A connection from before a host's session was shown: a write must not look like one there.
+        let shown = self.remote.as_ref().filter(|r| r.shown).map_or("", |r| &r.dest);
+        let here = client.project.as_ref().is_some_and(|p| p.on.is_empty()) && !shown.is_empty();
+        let view = cx.new(|cx| crate::db_panel::TableView::new(client, here, ws, db, table, &draft, &m, cx));
         self.show_overlay(Overlay::Table(view), window, cx);
     }
 
     /// The Database view's Send to Claude: `text` into the session's Claude prompt, then back to the terminal.
     pub fn send_to_claude(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        match self.agent(self.active).state {
+        // The session behind the view is a host's.
+        let host = self.remote.as_ref().filter(|r| r.shown);
+        let theirs = host.map(|r| {
+            let (tab, view) = r.view.as_ref()?;
+            Some((r.sessions.iter().find(|s| s.id == *tab)?.state, view.clone()))
+        });
+        let state = match &theirs {
+            None => self.agent(self.active).state,
+            Some(None) => agent::State::NoAgent,
+            Some(Some((state, _))) => match state {
+                crate::remote::AgentState::None | crate::remote::AgentState::Resumable => agent::State::NoAgent,
+                crate::remote::AgentState::NeedsYou => agent::State::NeedsYou,
+                _ => agent::State::Ready,
+            },
+        };
+        match state {
             agent::State::NoAgent => return self.flash("Start Claude in this session first".into(), cx),
             agent::State::NeedsYou => return self.flash("Claude is waiting for an answer: reply first".into(), cx),
             _ => {}
         }
-        if self.active >= self.tabs.len() {
-            return;
-        }
-        let view = self.ensure_spawned(self.active, window, cx);
+        let view = match theirs {
+            Some(Some((_, view))) => view,
+            _ if self.active >= self.tabs.len() => return,
+            _ => self.ensure_spawned(self.active, window, cx),
+        };
         view.update(cx, |v, cx| v.paste(&text, cx));
         self.close_overlay(window, cx);
     }
@@ -4377,7 +4521,7 @@ impl Workspace {
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Terminal(..)) | None => {} // terminals: above
         }
-        if let Some(e) = self.remote.as_ref().and_then(|r| r.edit.clone()) {
+        for e in self.remote.iter().chain(&self.parked).filter_map(|r| r.edit.clone()) {
             e.update(cx, |v, cx| v.set_metrics(&m, cx));
         }
         // Cached views replay their last frame until notified: every one of them lays out again, once.
@@ -4402,7 +4546,7 @@ impl Workspace {
             Some(Overlay::Settings(v)) => v.update(cx, |_, cx| cx.notify()),
             Some(Overlay::Terminal(..)) | None => {}
         }
-        if let Some(e) = self.remote.as_ref().and_then(|r| r.edit.clone()) {
+        for e in self.remote.iter().chain(&self.parked).filter_map(|r| r.edit.clone()) {
             e.update(cx, |_, cx| cx.notify());
         }
         self.git_panel.update(cx, |_, cx| cx.notify());
@@ -4601,8 +4745,12 @@ impl Workspace {
             },
             _ => None,
         };
-        let there = self.remote.as_ref().and_then(|r| r.edit.as_ref());
-        let there = there.filter(|_| matches!(leave, Leave::Host(_) | Leave::Quit | Leave::Update(..)));
+        let (front, parked) = match leave {
+            Leave::Quit | Leave::Update(..) => (self.remote.as_ref(), &self.parked[..]),
+            Leave::Host(_) => (self.remote.as_ref(), &[][..]),
+            _ => (None, &[][..]),
+        };
+        let there = front.into_iter().chain(parked).filter_map(|r| r.edit.as_ref());
         // File tabs behind a host's session keep their edits, with no overlay.
         let hidden = self.tabs.iter().flat_map(|t| t.files.iter().map(move |f| (t.id, f))).filter(|(tab, f)| {
             Some(*f) != here
@@ -4647,10 +4795,12 @@ impl Workspace {
         for f in &discarded {
             f.update(cx, |f, _| f.forget_edits());
         }
-        if matches!(leave, Leave::Host(_) | Leave::Update(..))
-            && let Some(r) = &mut self.remote
-        {
-            r.close_file(); // its buffer holds the discarded text
+        // Their buffers hold the discarded text.
+        if let (Leave::Host(_) | Leave::Update(..), Some(r)) = (&leave, &mut self.remote) {
+            r.close_file();
+        }
+        if let Leave::Update(..) = leave {
+            self.parked.iter_mut().for_each(|r| r.close_file());
         }
         match leave {
             Leave::CloseOverlay => self.close_overlay(window, cx),
@@ -5186,9 +5336,7 @@ impl Workspace {
             show_ignored: self.show_ignored,
         };
         self.files_panel.update(cx, |p, cx| p.set(data, reveal, cx));
-        let root = self.tabs.get(self.active).and_then(Self::tree_root);
-        let dbs = root.as_deref().and_then(|r| self.projects.of_dir(r)).map(|p| p.dbs.clone()).unwrap_or_default();
-        self.db_panel.update(cx, |p, cx| p.set_project(root, dbs, cx));
+        self.sync_db(cx);
     }
 
     fn change_tree(&mut self, f: impl FnOnce(&mut file_tree::TreeState), cx: &mut Context<Self>) {
@@ -5564,7 +5712,7 @@ fn type_into(session: std::rc::Rc<Session>, t: Typed, cx: &mut Context<Workspace
             .spawn(async move {
                 files
                     .iter()
-                    .filter_map(|(p, text)| agent::write_prompt(p, text).err().map(|e| (p.clone(), e)))
+                    .filter_map(|(p, text)| agent::write_private(p, text.as_bytes()).err().map(|e| (p.clone(), e)))
                     .collect::<Vec<_>>()
             })
             .await;

@@ -22,6 +22,10 @@ pub(super) struct LetIn {
 }
 
 pub(super) struct Remote {
+    /// This connection's own number: session ids are only unique on their host.
+    pub no: u32,
+    /// Another host is in front (`Workspace::parked`): nothing of this one is on screen but its sessions' rows.
+    parked: bool,
     pub dest: String,
     /// The host as shown: the name the user gave it, else `dest`.
     pub name: String,
@@ -76,7 +80,7 @@ pub(super) struct Remote {
     _task: Task<()>,
 }
 
-/// Set in a notification's tab id for a session on the connected host (its id in the low bits).
+/// Set in a notification's tab id for a session on a connected host (`Remote::notice`).
 pub(super) const REMOTE_NOTICE: u32 = 1 << 31;
 
 /// `Remote::want` while a new session is starting on the host: whichever arrives is it.
@@ -116,9 +120,19 @@ fn files_n(n: usize) -> String {
 }
 
 impl Remote {
+    /// The notification id of a session there: the host in 7 bits, the session in 24.
+    pub fn notice(&self, tab: u64) -> u32 {
+        REMOTE_NOTICE | (self.no & 0x7f) << 24 | (tab as u32 & 0xff_ffff)
+    }
+
     /// The session shown or being attached.
     pub fn attached(&self) -> Option<u64> {
         self.view.as_ref().map(|(t, _)| *t).or(self.want)
+    }
+
+    /// The session to show: the one before a reconnect, else the first.
+    fn first(&self) -> Option<u64> {
+        self.last.filter(|l| self.sessions.iter().any(|s| s.id == *l)).or(self.sessions.first().map(|s| s.id))
     }
 
     /// What is open over the terminal: a file or a diff of the shown session (its path, whether a diff).
@@ -261,8 +275,8 @@ impl Workspace {
             self.remote_names.insert(host.clone(), name.to_string());
         }
         let shown = self.host_name(&host);
-        if let Some(r) = self.remote.as_mut().filter(|r| r.dest == host) {
-            r.name = shown;
+        for r in self.remote.iter_mut().chain(&mut self.parked).filter(|r| r.dest == host) {
+            r.name = shown.clone();
         }
         self.mark_dirty(cx);
         self.sync_settings_view(cx);
@@ -527,8 +541,86 @@ impl Workspace {
         .into_any_element()
     }
 
-    /// ssh to `dest` running the attach helper, its events coming to `remote_event`.
+    /// Every connected host, in the order they were connected.
+    pub(super) fn hosts(&self) -> Vec<&Remote> {
+        let mut all: Vec<&Remote> = self.remote.iter().chain(&self.parked).collect();
+        all.sort_by_key(|r| r.no);
+        all
+    }
+
+    /// The host whose session has the header and the panels: its terminal is in the main area, or a table over it.
+    pub(super) fn host_in_front(&self) -> Option<&Remote> {
+        self.remote.as_ref().filter(|r| r.shown && matches!(self.overlay, None | Some(super::Overlay::Table(_))))
+    }
+
+    fn host_mut(&mut self, no: u32) -> Option<&mut Remote> {
+        self.remote.iter_mut().chain(&mut self.parked).find(|r| r.no == no)
+    }
+
+    /// Makes host `no` the one the main area and the panels show, keeping whether a host is shown at all.
+    pub(super) fn front_host(&mut self, no: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.parked.iter().position(|r| r.no == no) else { return };
+        let next = self.parked.remove(i);
+        self.swap_front(next, window, cx);
+    }
+
+    /// A host that connected behind another one has no session attached yet: the one to show.
+    fn attach_first(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = &self.remote else { return };
+        if r.attached().is_none()
+            && let Some(tab) = r.first()
+        {
+            self.remote_attach(tab, cx);
+        }
+    }
+
+    /// Parks the host in front (it stays connected, its unsaved edits too) and puts `next` there.
+    fn swap_front(&mut self, mut next: Remote, window: &mut Window, cx: &mut Context<Self>) {
+        // A dialog about the other host would act on this one.
+        if matches!(
+            &self.modal,
+            Some(Modal::RemoteCommit { .. } | Modal::RemoteRename { .. })
+                | Some(Modal::Confirm {
+                    then: Then::RemoteSwitch(..) | Then::RemoteDiscard(_) | Then::Leave(Leave::Host(_)),
+                    ..
+                })
+        ) || matches!(&self.modal, Some(Modal::Branches(b)) if b.remote.is_some())
+            || matches!(&self.modal, Some(Modal::Setup(s)) if s.host.is_some())
+        {
+            self.close_modal(window, cx);
+        }
+        next.parked = false;
+        let shown = self.remote.as_ref().is_some_and(|r| r.shown);
+        // Its session is attached right after this, once it has listed them.
+        let listed = next.status.is_none() && !next.sessions.is_empty();
+        let ready = next.client.is_some() && (next.attached().is_some() || listed);
+        if let Some(mut old) = self.remote.take() {
+            (next.shown, next.list) = (old.shown, old.list);
+            (old.shown, old.parked, old.search, old.confirm_close) = (false, true, None, None);
+            self.parked.push(old);
+        }
+        self.remote = Some(next);
+        // They show the other host's.
+        self.search_panel.update(cx, |p, cx| p.host_changed(ready, cx));
+        // Over a local session it is that one's.
+        if shown && matches!(self.overlay, Some(super::Overlay::Table(_))) {
+            self.drop_overlay();
+        }
+        self.mark_dirty(cx);
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    /// A click on a host's session: its host in front, the session in the main area.
+    pub(super) fn show_host_session(&mut self, no: u32, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.front_host(no, window, cx);
+        self.remote_attach(tab, cx);
+        self.show_remote(true, window, cx);
+    }
+
+    /// ssh to `dest` running the attach helper, its events coming to `host_event` as host `no`'s.
     fn start_client(
+        no: u32,
         dest: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -537,7 +629,7 @@ impl Workspace {
             Ok((client, events)) => {
                 let task = cx.spawn_in(window, async move |this, cx| {
                     while let Ok(ev) = events.recv().await {
-                        if this.update_in(cx, |w, window, cx| w.on_remote_event(ev, window, cx)).is_err() {
+                        if this.update_in(cx, |w, window, cx| w.host_event(no, ev, window, cx)).is_err() {
                             return;
                         }
                     }
@@ -548,14 +640,42 @@ impl Workspace {
         }
     }
 
+    /// Shows `dest`'s sessions: connects to it, or brings the connection there is to the front.
     pub(crate) fn connect_remote(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
-        let to = dest.clone();
-        if self.unsaved(Leave::Host(Box::new(move |w, window, cx| w.connect_remote(to, window, cx))), window, cx) {
-            return;
+        match self.hosts().iter().find(|r| r.dest == dest).map(|r| r.no) {
+            Some(no) => {
+                self.front_host(no, window, cx);
+                self.reconnect_host(no, window, cx);
+            }
+            None => {
+                let new = self.new_host(dest, window, cx);
+                self.swap_front(new, window, cx);
+            }
         }
-        self.remote = None;
-        let (client, status, task) = Self::start_client(&dest, window, cx);
-        self.remote = Some(Remote {
+        if let Some(r) = &mut self.remote {
+            (r.shown, r.list) = (true, true);
+        }
+        self.attach_first(cx);
+        self.drop_overlay();
+        self.mark_dirty(cx);
+        cx.notify();
+    }
+
+    /// Connects behind the host in front (at start, to those that were connected).
+    pub(super) fn connect_parked(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_some() && !self.hosts().iter().any(|r| r.dest == dest) {
+            let new = self.new_host(dest, window, cx);
+            self.parked.push(new);
+        }
+    }
+
+    fn new_host(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) -> Remote {
+        let no = self.hosts_made;
+        self.hosts_made += 1;
+        let (client, status, task) = Self::start_client(no, &dest, window, cx);
+        Remote {
+            no,
+            parked: true,
             name: self.host_name(&dest),
             dest,
             client,
@@ -581,37 +701,60 @@ impl Workspace {
             view: None,
             want: None,
             status,
-            shown: true,
-            list: true,
+            shown: false,
+            list: false,
             confirm_close: None,
             last: None,
             retries: 0,
             _retry: None,
             _task: task,
-        });
-        self.drop_overlay();
-        self.mark_dirty(cx);
-        cx.notify();
+        }
     }
 
     /// The connection again, keeping what is shown (Reconnect, or on its own after the connection broke).
-    pub(super) fn reconnect_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dest) = self.remote.as_ref().filter(|r| r.client.is_none()).map(|r| r.dest.clone()) else { return };
-        let (client, status, task) = Self::start_client(&dest, window, cx);
-        if let Some(r) = &mut self.remote {
+    pub(super) fn reconnect_host(&mut self, no: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dest) = self.host_mut(no).filter(|r| r.client.is_none()).map(|r| r.dest.clone()) else { return };
+        let (client, status, task) = Self::start_client(no, &dest, window, cx);
+        if let Some(r) = self.host_mut(no) {
             (r.client, r.status, r._task, r._retry) = (client, status, task, None);
         }
         cx.notify();
     }
 
+    /// Disconnects the host in front; another connected one takes its place, this machine's sessions the screen.
     pub(super) fn disconnect_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.unsaved(Leave::Host(Box::new(Self::disconnect_remote)), window, cx) {
             return;
         }
-        self.remote = None;
+        let gone = self.remote.take();
+        let list = gone.as_ref().is_some_and(|r| r.list);
+        if let Some(r) = gone {
+            self.db_panel.update(cx, |p, cx| p.host_ended(&r.dest, cx));
+        }
+        if let Some(mut next) = self.parked.pop() {
+            (next.parked, next.list) = (false, list);
+            self.remote = Some(next);
+        }
         self.mark_dirty(cx);
         self.focus_main(window, cx);
         cx.notify();
+    }
+
+    /// A host's x in the Sessions panel.
+    fn disconnect_host(&mut self, no: u32, window: &mut Window, cx: &mut Context<Self>) {
+        match self.parked.iter().position(|r| r.no == no) {
+            // Nothing of it to lose: what's on screen stays.
+            Some(i) if !self.parked[i].edit.as_ref().is_some_and(|e| e.read(cx).dirty()) => {
+                let r = self.parked.remove(i);
+                self.db_panel.update(cx, |p, cx| p.host_ended(&r.dest, cx));
+                self.mark_dirty(cx);
+                cx.notify();
+            }
+            _ => {
+                self.front_host(no, window, cx);
+                self.disconnect_remote(window, cx);
+            }
+        }
     }
 
     /// Shows the remote session (true) or the active local one.
@@ -619,6 +762,7 @@ impl Workspace {
         let Some(r) = &mut self.remote else { return };
         r.shown = on;
         if on {
+            self.attach_first(cx);
             self.drop_overlay();
         }
         self.focus_main(window, cx);
@@ -635,6 +779,7 @@ impl Workspace {
     ) {
         match root {
             Some(dir) if self.settings.plus_opens.claude(false, shift).is_none() => {
+                self.attach_first(cx); // what the dialog leaves on screen when it is cancelled
                 self.open_remote_setup(dir, window, cx)
             }
             root => self.remote_new(root.unwrap_or_default(), window, cx),
@@ -645,6 +790,26 @@ impl Workspace {
     pub(crate) fn forget_host(&mut self, host: &str, cx: &mut Context<Self>) {
         self.remote_hosts.retain(|h| h != host);
         self.remote_names.remove(host);
+        // Its database connections, their passwords, and the SQL history.
+        let projects = self.remote_projects.remove(host).unwrap_or_default();
+        let saved = projects.0.iter().flat_map(|p| p.dbs.iter()).filter(|s| s.kind != crate::db::Kind::Sqlite);
+        let keys: HashSet<String> = saved.map(|s| s.key()).filter(|k| !self.db_key_used(k)).collect();
+        if !keys.is_empty() {
+            let gone = cx.background_executor().spawn(async move {
+                let mut result = Ok(());
+                for key in keys {
+                    result = result.and(crate::keyring::delete(&key).await);
+                }
+                result
+            });
+            cx.spawn(async move |this, cx| {
+                if let Err(e) = gone.await {
+                    let _ = this.update(cx, |w, cx| w.flash(format!("The passwords weren't deleted: {e}"), cx));
+                }
+            })
+            .detach();
+        }
+        self.db_panel.update(cx, |p, cx| p.host_forgotten(host, cx));
         if self.settings.remote_start == host {
             self.change_settings(|s| s.remote_start = "last".into(), cx);
         }
@@ -716,6 +881,79 @@ impl Workspace {
             c.send(&Msg::Switch(tab, how, name));
             r.git = Some(None);
         }
+        cx.notify();
+    }
+
+    /// A host session's name, edited in its row (its pencil, F2).
+    pub(super) fn remote_rename(&mut self, host: u32, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.host_mut(host) else { return };
+        let Some(was) = r.sessions.iter().find(|s| s.id == tab).map(|s| s.title.clone()) else { return };
+        if !r.client.as_ref().is_some_and(|c| c.manages()) {
+            let text = format!("The Dirigent on {} is too old for this: update it there", r.name);
+            return self.flash(text, cx);
+        }
+        self.show_remote_list(true, cx);
+        self.modal = Some(Modal::RemoteRename { host, tab, edit: LineEdit::new(was.clone()), was });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The row's field is done (Enter, or a click outside it).
+    pub(super) fn remote_renamed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::RemoteRename { host, tab, edit, was }) = self.modal.take() else { return };
+        let name = edit.text.trim();
+        if name != was.trim()
+            && let Some(r) = self.host_mut(host)
+            && let Some(c) = &r.client
+        {
+            c.send(&Msg::Rename(tab, name.to_string()));
+            // Shown at once; the host's list says the same within a second (and the automatic name).
+            if let Some(s) = r.sessions.iter_mut().find(|s| s.id == tab && !name.is_empty()) {
+                s.title = name.to_string();
+            }
+        }
+        self.close_modal(window, cx);
+    }
+
+    /// An image pasted into the host session on screen.
+    pub(crate) fn remote_paste_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let Some(r) = &self.remote else { return };
+        let (Some((tab, _)), Some(c)) = (&r.view, &r.client) else { return };
+        if !c.takes_images() {
+            let text = format!("The Dirigent on {} is too old for this: update it there", r.name);
+            return self.flash(text, cx);
+        }
+        let failed = c.paste_image(*tab, bytes);
+        self.flash(format!("Sending the image to {}…", r.name), cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(why) = failed.recv().await {
+                let _ = this.update(cx, |w, cx| w.flash(why, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// A changed file's trash button there: asks first.
+    fn ask_remote_discard(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = &self.remote else { return };
+        let Some(c) = &r.changes else { return };
+        let Some(f) = c.files.iter().find(|f| f.path == path) else { return };
+        let (what, body) = match f.kind {
+            '?' => ("", "The untracked file goes to the trash there."),
+            _ => (
+                "all changes in ",
+                "Staged and unstaged changes go back to the last commit (HEAD). Files the last commit doesn't have go to the trash there.",
+            ),
+        };
+        self.modal = Some(Modal::Confirm {
+            title: format!("Discard {what}{path} on {}?", r.name),
+            body: body.into(),
+            files: Vec::new(),
+            ok: "Discard",
+            danger: true,
+            then: Then::RemoteDiscard(crate::remote::Discard { tab: c.tab, root: c.root.clone(), paths: vec![path] }),
+        });
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1000,6 +1238,7 @@ impl Workspace {
         // An older host only commits all.
         let picks = r.client.as_ref().is_some_and(|c| c.commits_files());
         let picked = self.remote_picked().len();
+        let discards = !busy && r.client.as_ref().is_some_and(|c| c.manages());
         let rows = c.files.iter().enumerate().map(|(i, f)| {
             let (dir, name) = match f.path.rsplit_once('/') {
                 Some((d, n)) => (format!("{d}/"), n.to_string()),
@@ -1055,6 +1294,26 @@ impl Workspace {
                     )
                     .child(dir),
                 )
+                .when(discards, |d| {
+                    let path = f.path.clone();
+                    d.child(
+                        div()
+                            .id(("remote-discard", i))
+                            .flex_none()
+                            .invisible()
+                            .group_hover("remote-change", |s| s.visible())
+                            .p(z(2.))
+                            .rounded(z(radius::SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg.elevated))
+                            .child(ui::icon(icon::TRASH, 12., t.text.muted))
+                            .tooltip(ui::tip("Discard changes…"))
+                            .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                w.ask_remote_discard(path.clone(), window, cx);
+                            })),
+                    )
+                })
                 .child(div().flex_none().text_size(z(text_size::XS)).child(ui::line_counts(f.lines)))
         });
         let sum = c.files.iter().filter_map(|f| f.lines).fold((0, 0), |a, l| (a.0 + l.0, a.1 + l.1));
@@ -1198,8 +1457,8 @@ impl Workspace {
     }
 
     /// A host session's x: closes it there; asks first (a second click) when an agent runs in it.
-    pub(super) fn remote_close(&mut self, tab: u64, cx: &mut Context<Self>) {
-        let Some(r) = &mut self.remote else { return };
+    pub(super) fn remote_close(&mut self, no: u32, tab: u64, cx: &mut Context<Self>) {
+        let Some(r) = self.host_mut(no) else { return };
         let agent = r
             .sessions
             .iter()
@@ -1234,6 +1493,23 @@ impl Workspace {
             c.send(&Msg::Attach(tab));
         }
         cx.notify();
+    }
+
+    /// An event of host `no`'s connection. One behind the front host is handled in its place for the moment.
+    fn host_event(&mut self, no: u32, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.parked.iter().position(|r| r.no == no) else {
+            return self.on_remote_event(ev, window, cx);
+        };
+        // Answers for a dialog that was closed when it went behind.
+        if matches!(ev, Event::BranchList(_) | Event::ProjectInfo(_) | Event::Created(_)) {
+            return;
+        }
+        let it = self.parked.remove(i);
+        let front = self.remote.replace(it);
+        self.remote_event(ev, window, cx);
+        if let Some(it) = std::mem::replace(&mut self.remote, front) {
+            self.parked.insert(i, it);
+        }
     }
 
     /// `remote_event`, and the keys to the editor when that brought it on screen (or took it away).
@@ -1296,6 +1572,7 @@ impl Workspace {
                     }
                 }
             }
+            Event::Note(s) => self.flash(s, cx),
             Event::GitDone(g) => {
                 if Some(g.tab) == r.attached() {
                     r.git = Some(Some((g.ok, g.text)));
@@ -1351,11 +1628,11 @@ impl Workspace {
                         // Coloring a big file takes a while: off the UI thread.
                         let rel = f.rel.clone();
                         let code = cx.background_executor().spawn(async move { Code::file(&rel, &text) });
-                        let (tab, rel) = (f.tab, f.rel.clone());
+                        let (no, tab, rel) = (r.no, f.tab, f.rel.clone());
                         cx.spawn(async move |this, cx| {
                             let mut code = code.await;
                             let _ = this.update(cx, |w, cx| {
-                                let Some(r) = &mut w.remote else { return };
+                                let Some(r) = w.host_mut(no) else { return };
                                 if r.file.as_ref().is_some_and(|f| f.tab == tab && f.rel == rel) {
                                     code.mark = r.goto.take().map(|l| l.saturating_sub(1) as usize);
                                     if let Some(ix) = code.mark {
@@ -1384,14 +1661,11 @@ impl Workspace {
                 cx.notify();
             }
             Event::Sessions(list) => {
-                r.status = None;
+                let connected = r.status.take().is_some();
                 if r.view.as_ref().is_some_and(|(t, _)| !list.iter().any(|i| i.id == *t)) {
                     r.view = None;
                 }
                 r.retries = 0;
-                // The one shown before a reconnect, else the first.
-                let pick = r.last.filter(|l| list.iter().any(|i| i.id == *l)).or(list.first().map(|i| i.id));
-                let first = (r.view.is_none() && r.want.is_none()).then_some(pick).flatten();
                 // Its agent now needs you or finished: notified as a local one would be.
                 let mut notices = Vec::new();
                 for s in &list {
@@ -1409,7 +1683,7 @@ impl Workspace {
                     {
                         let urgent = s.state == AgentState::NeedsYou;
                         notices.push(crate::notify::Notice {
-                            tab: REMOTE_NOTICE | (s.id as u32 & !REMOTE_NOTICE),
+                            tab: r.notice(s.id),
                             title: format!("{} · {}", s.title.chars().take(60).collect::<String>(), r.name),
                             body: if urgent { "Needs your input" } else { "Finished" }.into(),
                             urgent,
@@ -1418,6 +1692,8 @@ impl Workspace {
                     }
                 }
                 r.sessions = list;
+                // Not behind another host: attaching takes the session's size there, for nobody.
+                let first = (r.attached().is_none() && !r.parked).then(|| r.first()).flatten();
                 // Its session is gone: unsaved edits stay on screen, else back to the terminal.
                 if let (Some(e), Some(f)) = (&r.edit, &r.file)
                     && !r.sessions.iter().any(|s| s.id == f.tab)
@@ -1427,7 +1703,7 @@ impl Workspace {
                 }
                 // It answered: remembered for Connect… (a mistyped one never gets here).
                 let dest = r.dest.clone();
-                if self.remote_hosts.first() != Some(&dest) {
+                if connected && self.remote_hosts.first() != Some(&dest) {
                     remember(&mut self.remote_hosts, dest);
                     self.mark_dirty(cx);
                 }
@@ -1457,7 +1733,7 @@ impl Workspace {
                 let (metrics, ws) = (self.metrics.clone(), cx.entity().downgrade());
                 let view = cx.new(|cx| {
                     let mut v = TerminalView::new(session, metrics, ws, cx);
-                    v.unix = true;
+                    (v.unix, v.host) = (true, true);
                     v
                 });
                 // The host fits its terminal to the smaller of its size and this one.
@@ -1507,12 +1783,15 @@ impl Workspace {
                 r.search = None; // its panel stops waiting
                 r.git = None;
                 r.view = None; // its terminal would offer a restart
+                let dest = r.dest.clone();
+                self.db_panel.update(cx, |p, cx| p.host_ended(&dest, cx));
                 (r.reads, r.stale) = (0, 0);
                 if let Some(e) = r.edit.clone() {
                     e.update(cx, |v, cx| v.host_lost(cx));
                 }
                 if let Some(Modal::Setup(s)) = &mut self.modal
                     && s.host.is_some()
+                    && !r.parked
                 {
                     s.busy = false;
                     s.error = Some((None, "The connection to the host was lost".into()));
@@ -1526,9 +1805,10 @@ impl Workspace {
                     let wait = [2, 5, 10, 30][r.retries.min(3) as usize];
                     r.retries += 1;
                     r.status = Some(format!("{why} · reconnecting in {wait} s"));
+                    let no = r.no;
                     r._retry = Some(cx.spawn_in(window, async move |this, cx| {
                         cx.background_executor().timer(Duration::from_secs(wait)).await;
-                        let _ = this.update_in(cx, |w, window, cx| w.reconnect_remote(window, cx));
+                        let _ = this.update_in(cx, |w, window, cx| w.reconnect_host(no, window, cx));
                     }));
                 }
             }
@@ -1559,7 +1839,7 @@ impl Workspace {
     /// connection is doing on a line below.
     pub(super) fn remote_group(&self, r: &Remote, items: &mut Vec<gpui::AnyElement>, cx: &mut Context<Self>) {
         let t = theme::get();
-        let on = r.client.is_some();
+        let (on, no) = (r.client.is_some(), r.no);
         let action = |id: &'static str, glyph: &'static str, hint: &'static str| {
             div()
                 .id(id)
@@ -1576,12 +1856,14 @@ impl Workspace {
         };
         items.push(
             div()
-                .id("remote-group")
+                .id(("remote-host", no as usize))
                 .flex()
                 .items_center()
                 .gap(z(space::XS))
                 .h(z(height::group_header()))
-                .mt(z(space::MD))
+                // A line between machines, more room than between one's projects.
+                .mt(z(if items.is_empty() { space::MD } else { space::XL }))
+                .when(!items.is_empty(), |d| d.border_t_1().border_color(t.border.subtle))
                 .pl(z(space::MD))
                 .pr(z(space::XS))
                 .mx(z(space::SM))
@@ -1598,14 +1880,18 @@ impl Workspace {
                         .child(r.name.clone()),
                 )
                 .child(match on {
-                    true => action("remote-new", icon::PLUS, "New session there (where its last one opened)")
-                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.remote_new(String::new(), window, cx))),
+                    true => action("remote-new", icon::PLUS, "New session there (where its last one opened)").on_click(
+                        cx.listener(move |w, _: &ClickEvent, window, cx| {
+                            w.front_host(no, window, cx);
+                            w.remote_new(String::new(), window, cx)
+                        }),
+                    ),
                     false => action("remote-reconnect", icon::REFRESH, "Reconnect")
-                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.reconnect_remote(window, cx))),
+                        .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.reconnect_host(no, window, cx))),
                 })
                 .child(
                     action("remote-disconnect", icon::CLOSE, "Disconnect (the sessions keep running there)")
-                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.disconnect_remote(window, cx))),
+                        .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.disconnect_host(no, window, cx))),
                 )
                 .into_any_element(),
         );
@@ -1625,7 +1911,7 @@ impl Workspace {
     /// The session header row in remote mode: the host, the session (a tab while a file or diff is open over it) and
     /// its agent's state, as a local session's header.
     pub(super) fn remote_header(&self, r: &Remote, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let t = theme::get();
+        let (t, no) = (theme::get(), r.no);
         let info = r.attached().and_then(|a| r.sessions.iter().find(|s| s.id == a));
         let open = r.open().map(|(p, diff)| (p.to_string(), diff));
         let state = info.and_then(|s| {
@@ -1717,7 +2003,7 @@ impl Workspace {
                 d.child(
                     bar_button("remote-reconnect-h", true)
                         .child("Reconnect")
-                        .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.reconnect_remote(window, cx))),
+                        .on_click(cx.listener(move |w, _: &ClickEvent, window, cx| w.reconnect_host(no, window, cx))),
                 )
             })
             .into_any_element()
@@ -1826,7 +2112,9 @@ impl Workspace {
                         .group_hover(gname, |s| s.opacity(1.))
                         .hover(|s| s.bg(t.bg.selected))
                         .child(ui::icon(icon::CLOSE, 12., t.text.muted))
-                        .tooltip(ui::tip("Forget this host"))
+                        .tooltip(ui::tip(
+                            "Forget this host; its saved database connections, their passwords and SQL history go too",
+                        ))
                         .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             w.forget_host(&gone, cx);

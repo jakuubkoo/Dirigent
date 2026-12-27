@@ -2,9 +2,10 @@
 //! the SQL dialects), and the MySQL / MariaDB client; PostgreSQL is in `db_pg`, SQLite in `db_sqlite`. Clients are
 //! blocking: call them off the UI thread. TLS through rustls (`Tls`).
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -150,8 +151,10 @@ impl Halt for Gate {
     }
 }
 
-/// Where to connect. The password stays in memory: never in settings, state, the log or error text.
-#[derive(Clone, Default, PartialEq)]
+/// Where to connect. The password stays in memory: never in settings, state, the log or error text (serialized only for
+/// the connection to a host in remote mode: `db_remote`).
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Target {
     pub kind: Kind,
     pub host: String,
@@ -164,6 +167,16 @@ pub struct Target {
     /// An SSH destination (`user@bastion`, a `~/.ssh/config` host) to tunnel through; `host` / `port` are then as
     /// that server sees them. Empty: direct.
     pub ssh: String,
+    /// The host (remote mode) whose Dirigent connects: the rest is as that machine sees it. Empty: this one.
+    #[serde(skip)]
+    pub on: String,
+}
+
+/// A project's directory, on this machine or on a host of remote mode (its ssh destination; empty: this machine).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub on: String,
+    pub dir: PathBuf,
 }
 
 /// Encryption of the connection.
@@ -188,6 +201,9 @@ impl std::fmt::Debug for Target {
         write!(f, "{} {}@{}:{}/{}", self.kind.name(), self.user, self.host, self.port, self.db)?;
         if !self.ssh.is_empty() {
             write!(f, " via {}", self.ssh)?;
+        }
+        if !self.on.is_empty() {
+            write!(f, " on {}", self.on)?;
         }
         Ok(())
     }
@@ -297,6 +313,9 @@ pub struct Saved {
     pub tls: Tls,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssh: String,
+    /// `Target::on`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub on: String,
 }
 
 impl Saved {
@@ -309,17 +328,19 @@ impl Saved {
             db: t.db.clone(),
             tls: t.tls,
             ssh: t.ssh.clone(),
+            on: t.on.clone(),
         }
     }
 
-    /// The keyring entry's name (with the SSH server: behind two of them, `127.0.0.1:3306` are two databases).
+    /// The keyring entry's name (with the SSH server and the host: from two of them, `127.0.0.1:3306` are two databases).
     pub fn key(&self) -> String {
         let server = format!("{}@{}:{}", self.user, self.host, self.port);
-        match (self.kind, self.ssh.as_str()) {
+        let key = match (self.kind, self.ssh.as_str()) {
             (Kind::Sqlite, _) => self.db.clone(),
             (_, "") => server,
             (_, ssh) => format!("{server} via {ssh}"),
-        }
+        };
+        if self.on.is_empty() { key } else { format!("{key} on {}", self.on) }
     }
 }
 
@@ -429,7 +450,7 @@ pub fn from_vars(vars: &HashMap<String, String>) -> Option<Target> {
         user: get(&["DB_USERNAME", "DB_USER"]),
         pass: get(&["DB_PASSWORD", "DB_PASS"]),
         db: get(&["DB_DATABASE", "DB_NAME"]),
-        ssh: String::new(),
+        ..Default::default()
     })
 }
 
@@ -490,7 +511,7 @@ pub fn parse_url(url: &str) -> Option<Target> {
         user: decode(user),
         pass: decode(pass),
         db: decode(db.trim_end_matches('/')),
-        ssh: String::new(),
+        ..Default::default()
     })
 }
 
@@ -542,7 +563,8 @@ pub(crate) const FULL_BYTES: usize = 16 << 20;
 const SYSTEM: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
 
 /// One page of a table: a page past the end has no rows; `more` says another page follows.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Page {
     pub columns: Vec<String>,
     pub numeric: Vec<bool>,
@@ -550,11 +572,12 @@ pub struct Page {
     pub rows: Vec<Vec<Option<String>>>,
     pub more: bool,
     /// What to know about it besides the rows.
-    pub note: Option<&'static str>,
+    pub note: Option<Cow<'static, str>>,
 }
 
 /// How a table's rows are picked and ordered, on the server.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct View {
     /// A column's name, and whether descending. None: the primary key's order.
     pub sort: Option<(String, bool)>,
@@ -562,7 +585,8 @@ pub struct View {
     pub filter: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Table {
     pub name: String,
     pub view: bool,
@@ -1086,7 +1110,7 @@ impl Client {
                 if itself {
                     committed(&mut page);
                 } else {
-                    page.note = Some(ENDED);
+                    page.note = Some(ENDED.into());
                 }
                 Ok(page)
             }
@@ -2589,7 +2613,7 @@ mod tests {
             admin.query_drop(format!("CREATE PROCEDURE dirigent_probe() BEGIN {body}; END")).unwrap();
             let r = c.write(&t.db, "CALL dirigent_probe()");
             match &r {
-                Ok(p) => assert!(ok && p.note == Some(ENDED) && !is_committed(p), "{body}: {p:?}"),
+                Ok(p) => assert!(ok && p.note.as_deref() == Some(ENDED) && !is_committed(p), "{body}: {p:?}"),
                 Err(e) => assert!(!ok && e.contains(ENDED), "{body}: {e}"),
             }
             assert!(!c.waits(&c.job.clone()));
