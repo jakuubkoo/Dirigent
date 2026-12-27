@@ -16,6 +16,10 @@ All notable changes to Dirigent are recorded here. The format follows
 - SQL editor (#99): a `SELECT` without a `LIMIT` stops on the server after the 1000 rows shown; the rest of a big
   table is no longer downloaded and thrown away.
 
+### Fixed
+
+- Comments in SQL have their color (`.sql` files in the editor, previews and diffs too).
+
 ## [0.8.0] - 2026-12-27
 
 ### Added
