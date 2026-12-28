@@ -165,7 +165,8 @@ async function () {
         if (bottom === 0) throw "not kept";
         // The first that isn't a library's: one may wrap React's (Emotion). Made outside a component (a constant, an
         // event), what comes after that one only led there.
-        const mine = calls.slice(0, bottom < 0 ? calls.length : bottom).filter((l) => !library(l) && !l.includes("<anonymous>"));
+        const native = /[( ]<anonymous>(:\d+:\d+)?\)?$/; // `at Array.map (<anonymous>)`, not `at <anonymous> (http…)`
+        const mine = calls.slice(0, bottom < 0 ? calls.length : bottom).filter((l) => !library(l) && !native.test(l));
         if (bottom < 0) mine.splice(1);
         for (const call of mine) {
           const place = call.match(/^\s+at (?:.*? \()?((?:https?|about|webpack-internal|data):.*):(\d+):(\d+)\)?$/);

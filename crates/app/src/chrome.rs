@@ -375,6 +375,10 @@ mod tests {
         assert_eq!(source(&react("\n\n<p>", "node_modules/ui/i.js", call)).1, "/app/Other.tsx:1");
         let wrapped = format!("    at jsx (http://x/node_modules/css/i.js:1:1)\n{call}");
         assert_eq!(source(&react("\n\n<p>", "Card.tsx", &wrapped)), card("/app/Card.tsx:3"));
+        // A function without a name is the app's, too; one of the browser's own has no address.
+        for calls in ["    at <anonymous> (JS:2:6)", "    at Array.map (<anonymous>:1:18)\n    at Card (JS:2:6)"] {
+            assert_eq!(source(&react("\n\n<p>", "Card.tsx", calls)), card("/app/Card.tsx:3"));
+        }
         let outside = react("\n\n<p>", "Card.tsx", &wrapped).replace("react_stack_bottom_frame", "x");
         assert_eq!(source(&outside), card("/app/Card.tsx:3"), "made outside a component");
         // Without a map, or a call React didn't keep: nothing, not what is around it.
