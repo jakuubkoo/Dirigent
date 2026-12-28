@@ -364,13 +364,19 @@ mod tests {
         let of = |code: &str| source(&react(code, "Card.tsx", call));
         assert_eq!(of("\n\n<p>"), card("/app/Card.tsx:3"));
         assert_eq!(of("\n\n\n\n<p>"), card("/app/Card.tsx (around line 5)"), "edited since");
-        assert_eq!(of("<p>\n\n<h2>\n<p>"), card("/app/Card.tsx"), "which one can't be told");
+        assert_eq!(of("<p>\n\n<h2>\n<p>"), card("/app/Card.tsx (around line 3)"), "which one can't be told");
         assert_eq!(of("<p>\n\n<p>"), card("/app/Card.tsx (around line 3)"));
-        assert_eq!(of("const Tag = 'p';\n<Tag>\n\n<p>"), card("/app/Card.tsx"), "may be the variable's");
+        assert_eq!(
+            of("const Tag = 'p';\n<Tag>\n\n<p>"),
+            card("/app/Card.tsx (around line 3)"),
+            "may be the variable's"
+        );
         // A library's: where the app used it, also when the library only wraps React's call.
         assert_eq!(source(&react("\n\n<p>", "node_modules/ui/i.js", call)).1, "/app/Other.tsx:1");
         let wrapped = format!("    at jsx (http://x/node_modules/css/i.js:1:1)\n{call}");
         assert_eq!(source(&react("\n\n<p>", "Card.tsx", &wrapped)), card("/app/Card.tsx:3"));
+        let outside = react("\n\n<p>", "Card.tsx", &wrapped).replace("react_stack_bottom_frame", "x");
+        assert_eq!(source(&outside), card("/app/Card.tsx:3"), "made outside a component");
         // Without a map, or a call React didn't keep: nothing, not what is around it.
         assert_eq!(source(&react("\n\n<p>", "Card.tsx", call).replace("sourceMappingURL", "none")), card(""));
         assert_eq!(source(&react("\n\n<p>", "Card.tsx", "    at Object.react_stack_bottom_frame (JS:2:6)")), card(""));
@@ -387,6 +393,17 @@ mod tests {
         let svelte = "const e = document.createElement('p'); const at = (file, line) => ({ type: 'component', file, line });
             e.__svelte_meta = { loc: at('node_modules/ui/B.svelte', 1), parent: { ...at('src/App.svelte', 12), type: 'if', parent: at('src/App.svelte', 9) } }; return e;";
         assert_eq!(source(svelte).1, "src/App.svelte:9");
+        let old = "const e = document.createElement('p'); e.__svelte_meta = { loc: { file: 'src/A.svelte', line: 2, column: 0, char: 9 } }; return e;";
+        assert_eq!(source(old).1, "src/A.svelte:3");
+        // Many library levels over a big map: still the app's in the end, and in time.
+        let deep = r#"const part = { version: 3, sources: ["file:///a/node_modules/ui/i.js", "file:///app/Card.tsx"], sourcesContent: ["", "<p>"], mappings: "AAAA;ACAA" + ";AAAA".repeat(600000) + ";ADAA" };
+            const url = URL.createObjectURL(new Blob(["//# sourceMappingURL=data:application/json," + encodeURIComponent(JSON.stringify(part))]));
+            const real = window.fetch; window.fetch = (u, o) => real(u === "http://big/x.js" ? url : u, o);
+            const at = (line) => ({ stack: `Error\n    at jsx (http://big/x.js:1:1)\n    at C (http://big/x.js:${line}:1)\n    at Object.react_stack_bottom_frame (http://big/x.js:1:1)` });
+            let f = { type: "p", _debugStack: at(2), _debugOwner: { name: "Card" } };
+            for (let i = 0; i < 60; i++) f = { type: "div", _debugStack: at(600003), return: f };
+            const e = document.createElement("p"); e.__reactFiber$x = f; return e;"#;
+        assert_eq!(source(deep), card("/app/Card.tsx:1"));
         // A page whose own `fetch` never answers.
         let dead = format!("window.fetch = () => new Promise(() => {{}}); {}", react("\n\n<p>", "Card.tsx", call));
         assert_eq!(source(&dead), card(""));
