@@ -856,6 +856,7 @@ impl BrowserView {
                     json!({
                         "objectId": object["object"]["objectId"],
                         "functionDeclaration": PICK_JS,
+                        "awaitPromise": true, // it may read a source map
                         "returnByValue": true,
                     }),
                 )

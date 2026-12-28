@@ -316,7 +316,7 @@ mod tests {
         let object = ask("DOM.resolveNode", json!({ "backendNodeId": node }))["object"]["objectId"].clone();
         let told = ask(
             "Runtime.callFunctionOn",
-            json!({ "objectId": object, "functionDeclaration": crate::browser::PICK_JS, "returnByValue": true }),
+            json!({ "objectId": object, "functionDeclaration": crate::browser::PICK_JS, "awaitPromise": true, "returnByValue": true }),
         );
         let picked: crate::browser::Picked = serde_json::from_str(told["result"]["value"].as_str().unwrap()).unwrap();
         assert_eq!((picked.label.as_str(), picked.selector.as_str()), ("div#box.card.big", "#box"));
@@ -332,10 +332,85 @@ mod tests {
         let object = ask("Runtime.evaluate", json!({ "expression": form }))["result"]["objectId"].clone();
         let told = ask(
             "Runtime.callFunctionOn",
-            json!({ "objectId": object, "functionDeclaration": crate::browser::PICK_JS, "returnByValue": true }),
+            json!({ "objectId": object, "functionDeclaration": crate::browser::PICK_JS, "awaitPromise": true, "returnByValue": true }),
         );
         let picked: crate::browser::Picked = serde_json::from_str(told["result"]["value"].as_str().unwrap()).unwrap();
         assert!(!picked.selector.contains("object") && picked.parents[0] == "form", "{picked:?}");
+        // Where the frameworks' dev builds say it is.
+        let source = |setup: &str| {
+            let made = ask("Runtime.evaluate", json!({ "expression": format!("(() => {{ {setup} }})()") }));
+            let told = ask(
+                "Runtime.callFunctionOn",
+                json!({ "objectId": made["result"]["objectId"], "functionDeclaration": crate::browser::PICK_JS, "awaitPromise": true, "returnByValue": true }),
+            );
+            let p: crate::browser::Picked = serde_json::from_str(told["result"]["value"].as_str().unwrap()).unwrap();
+            (p.component.unwrap_or_default(), p.source.unwrap_or_default())
+        };
+        // React 19 has the calls that made it, in the served script: its line 2 is the source's line 3.
+        let react = |code: &str, name: &str, calls: &str| {
+            format!(
+                r#"const part = {{ version: 3, sources: ["file:///app/x.ts", "file:///app/{name}"], sourcesContent: ["", {code:?}], mappings: "AAIA,CCFA" }};
+                const map = {{ version: 3, sections: [{{ offset: {{ line: 0, column: 0 }}, map: {{ ...part, mappings: "AAAA" }} }}, {{ offset: {{ line: 1, column: 4 }}, map: part }}] }};
+                const js = "data:text/javascript;base64," + btoa("1;\n    2;\n//# sourceMappingURL=data:application/json;base64," + btoa(JSON.stringify(map)));
+                const e = document.createElement("p");
+                const stack = "Error\n    at jsxDEV (" + js + ":1:1)\n" + {calls:?}.replace("JS", js) + "\n    at Object.react_stack_bottom_frame (http://x/node_modules/r.js:1:1)";
+                const around = {{ type: "div", _debugSource: {{ fileName: "/app/Other.tsx", lineNumber: 1 }} }};
+                e.__reactFiber$x = {{ type: "p", _debugStack: {{ stack }}, _debugOwner: {{ name: "Card" }}, return: around }};
+                return e;"#
+            )
+        };
+        let call = "    at Card (JS:2:6)";
+        let card = |s: &str| ("Card".to_string(), s.to_string());
+        let of = |code: &str| source(&react(code, "Card.tsx", call));
+        assert_eq!(of("\n\n<p>"), card("/app/Card.tsx:3"));
+        assert_eq!(of("\n\n\n\n<p>"), card("/app/Card.tsx (around line 5)"), "edited since");
+        assert_eq!(of("<p>\n\n<h2>\n<p>"), card("/app/Card.tsx (around line 3)"), "which one can't be told");
+        assert_eq!(of("<p>\n\n<p>"), card("/app/Card.tsx (around line 3)"));
+        assert_eq!(
+            of("const Tag = 'p';\n<Tag>\n\n<p>"),
+            card("/app/Card.tsx (around line 3)"),
+            "may be the variable's"
+        );
+        // A library's: where the app used it, also when the library only wraps React's call.
+        assert_eq!(source(&react("\n\n<p>", "node_modules/ui/i.js", call)).1, "/app/Other.tsx:1");
+        let wrapped = format!("    at jsx (http://x/node_modules/css/i.js:1:1)\n{call}");
+        assert_eq!(source(&react("\n\n<p>", "Card.tsx", &wrapped)), card("/app/Card.tsx:3"));
+        // A function without a name is the app's, too; one of the browser's own has no address.
+        for calls in ["    at <anonymous> (JS:2:6)", "    at Array.map (<anonymous>:1:18)\n    at Card (JS:2:6)"] {
+            assert_eq!(source(&react("\n\n<p>", "Card.tsx", calls)), card("/app/Card.tsx:3"));
+        }
+        let outside = react("\n\n<p>", "Card.tsx", &wrapped).replace("react_stack_bottom_frame", "x");
+        assert_eq!(source(&outside), card("/app/Card.tsx:3"), "made outside a component");
+        // Without a map, or a call React didn't keep: nothing, not what is around it.
+        assert_eq!(source(&react("\n\n<p>", "Card.tsx", call).replace("sourceMappingURL", "none")), card(""));
+        assert_eq!(source(&react("\n\n<p>", "Card.tsx", "    at Object.react_stack_bottom_frame (JS:2:6)")), card(""));
+        // Vue: what fills a slot is in the component that wrote it, not in the one that shows it.
+        let vue = "const e = document.createElement('p'); const at = (f, vnode) => ({ type: { __file: f, __name: 'N' }, slots: { default: 1 }, vnode });
+            const props = LINE; const app = at('/app/App.vue'); e.__vueParentComponent = at('/app/Box.vue'); ";
+        let slot = format!("{vue} e.__vnode = {{ ctx: app, props }}; return e;");
+        assert_eq!(source(&slot.replace("LINE", "null")).1, "/app/App.vue");
+        assert_eq!(source(&slot.replace("LINE", "{ __v_inspector: 'src/App.vue:10:5' }")).1, "src/App.vue:10");
+        let lib =
+            format!("{vue} e.__vnode = {{ ctx: at('/app/node_modules/ui/B.vue', {{ ctx: app, props }}) }}; return e;");
+        assert_eq!(source(&lib.replace("LINE", "{ __v_inspector: 'src/App.vue:12:5' }")).1, "src/App.vue:12");
+        assert_eq!(source(&format!("{vue} return e;").replace("LINE", "null")).1, "", "an old Vue doesn't tell");
+        let svelte = "const e = document.createElement('p'); const at = (file, line) => ({ type: 'component', file, line });
+            e.__svelte_meta = { loc: at('node_modules/ui/B.svelte', 1), parent: { ...at('src/App.svelte', 12), type: 'if', parent: at('src/App.svelte', 9) } }; return e;";
+        assert_eq!(source(svelte).1, "src/App.svelte:9");
+        let old = "const e = document.createElement('p'); e.__svelte_meta = { loc: { file: 'src/A.svelte', line: 2, column: 0, char: 9 } }; return e;";
+        assert_eq!(source(old).1, "src/A.svelte:3");
+        // Many library levels over a big map: still the app's in the end, and in time.
+        let deep = r#"const part = { version: 3, sources: ["file:///a/node_modules/ui/i.js", "file:///app/Card.tsx"], sourcesContent: ["", "<p>"], mappings: "AAAA;ACAA" + ";AAAA".repeat(600000) + ";ADAA" };
+            const url = URL.createObjectURL(new Blob(["//# sourceMappingURL=data:application/json," + encodeURIComponent(JSON.stringify(part))]));
+            const real = window.fetch; window.fetch = (u, o) => real(u === "http://big/x.js" ? url : u, o);
+            const at = (line) => ({ stack: `Error\n    at jsx (http://big/x.js:1:1)\n    at C (http://big/x.js:${line}:1)\n    at Object.react_stack_bottom_frame (http://big/x.js:1:1)` });
+            let f = { type: "p", _debugStack: at(2), _debugOwner: { name: "Card" } };
+            for (let i = 0; i < 60; i++) f = { type: "div", _debugStack: at(600003), return: f };
+            const e = document.createElement("p"); e.__reactFiber$x = f; return e;"#;
+        assert_eq!(source(deep), card("/app/Card.tsx:1"));
+        // A page whose own `fetch` never answers.
+        let dead = format!("window.fetch = () => new Promise(() => {{}}); {}", react("\n\n<p>", "Card.tsx", call));
+        assert_eq!(source(&dead), card(""));
         drop(chrome);
         wait(&|e| matches!(e, Event::Gone));
         let _ = std::fs::remove_dir_all(&dir);
