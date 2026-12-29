@@ -15,6 +15,8 @@ syntax.workspace = true
 serde_json = "1"
 # Plugin fingerprints (what `plugins.trusted` records); already in the graph.
 sha2 = "0.10"
+# Unpacks the built-in browser's download (MIT; a small Linux has no unzip); over the flate2 already in the graph.
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 # A catalog bundle's pictures (base64 in its JSON); already in the graph.
 base64 = "0.22"
 # Transcript prefilter in history.rs; already in the graph (git, regex).

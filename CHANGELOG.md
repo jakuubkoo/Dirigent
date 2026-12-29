@@ -11,6 +11,9 @@ All notable changes to Dirigent are recorded here. The format follows
 - Built-in browser (#64): the globe in the session's header (Ctrl+Shift+L) opens a page beside the terminal, and offers the
   dev servers running on this computer. Its page stays while you work in the terminal; sign-ins are kept in a profile of
   its own. It runs the Chrome, Edge, Chromium or Brave you have installed, without a window.
+- Without any of them, or to not depend on them: Download browser (Settings → Browser, or the browser itself when there is
+  none) fetches one only for Dirigent, about 130 MB from Google. It is kept up to date while Check for updates is on, and
+  Remove deletes it.
 - Design mode (#64): Pick element in the browser, click what you want changed and write how. The notes collect under the
   page (hover one to see its element, click to edit it) and Send to Claude puts them into Claude's prompt together: your
   text, where each element is, a screenshot and, when the framework's dev build tells (React, Next.js, Vue, Svelte), its

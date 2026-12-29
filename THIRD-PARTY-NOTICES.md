@@ -59,7 +59,7 @@ The Foxit fonts' license (from PDFium):
 
 ## Linked crates
 
-522 crates linked into the Linux build (`cargo tree -e normal --target x86_64-unknown-linux-gnu`).
+525 crates linked into the Linux build (`cargo tree -e normal --target x86_64-unknown-linux-gnu`).
 
 | Crate | Version | License | Source |
 |---|---|---|---|
@@ -135,6 +135,7 @@ The Foxit fonts' license (from PDFium):
 | const-oid | 0.10.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
 | const-oid | 0.9.6 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats/tree/master/const-oid |
 | const-random | 0.1.18 | MIT OR Apache-2.0 | https://github.com/tkaitchuck/constrandom |
+| constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://codeberg.org/cesarb/constant_time_eq |
 | convert_case | 0.10.0 | MIT | https://github.com/rutrum/convert-case |
 | core_detect | 1.0.0 | MIT/Apache-2.0 | https://github.com/thomcc/core_detect |
 | core_maths | 0.1.1 | MIT | https://github.com/robertbastian/core_maths |
@@ -506,6 +507,7 @@ The Foxit fonts' license (from PDFium):
 | tree-sitter-yaml | 0.7.2 | MIT | https://github.com/tree-sitter-grammars/tree-sitter-yaml |
 | ttf-parser | 0.25.1 | MIT OR Apache-2.0 | https://github.com/harfbuzz/ttf-parser |
 | twox-hash | 2.1.5 | MIT | https://github.com/shepmaster/twox-hash |
+| typed-path | 0.13.0 | MIT OR Apache-2.0 | https://github.com/chipsenkbeil/typed-path |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | https://github.com/paholg/typenum |
 | unicase | 2.10.0 | MIT OR Apache-2.0 | https://github.com/seanmonstar/unicase |
 | unicode-bidi | 0.3.18 | MIT OR Apache-2.0 | https://github.com/servo/unicode-bidi |
@@ -577,6 +579,7 @@ The Foxit fonts' license (from PDFium):
 | zeroize | 1.9.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
 | zerotrie | 0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zerovec | 0.11.9 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
+| zip | 9.10.1 | MIT | https://github.com/zip-rs/zip2 |
 | zlib-rs | 0.6.8 | Zlib | https://github.com/trifectatechfoundation/zlib-rs |
 | zmij | 1.0.23 | MIT | https://github.com/dtolnay/zmij |
 | ztracing | 0.1.0 | Apache-2.0 |  |

@@ -153,7 +153,8 @@ pub struct Settings {
     pub name_with_claude: bool,
     pub plus_opens: PlusOpens,
     /// `general.check_updates`: at start and every 3 hours, ask github.com for the newest release; a newer one shows in the status
-    /// bar (`update.rs`). Dirigent's only request of its own to the internet (besides a database the Database panel
+    /// bar (`update.rs`). It also lets a downloaded browser look for a newer one (`browser_own.rs`).
+    /// Dirigent's only requests of its own to the internet (besides a database the Database panel
     /// connects to).
     pub check_updates: bool,
     /// `general.limits_remaining`: the status bar's Claude limits show what's left instead of what's used.
