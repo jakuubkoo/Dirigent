@@ -5,6 +5,7 @@ mod agent;
 mod assets;
 mod blur;
 mod browser;
+mod browser_own;
 mod changes;
 mod chrome;
 mod cli;
@@ -186,6 +187,7 @@ fn main() {
     // ended without cleaning up. Without the socket another instance may be using those files.
     if listener.is_some() {
         persist::sweep_scrollback();
+        std::thread::spawn(|| browser_own::tidy(&browser_own::base()));
     }
     let launch = cli::Launch { req, listener, sock, headless: cmd.headless };
     perf::process_started();

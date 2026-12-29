@@ -41,7 +41,9 @@ More screenshots on the [website](https://jakuubkoo.github.io/Dirigent/).
   and result Send to Claude pastes into Claude's prompt. Read-only until you confirm a statement that does more, connects only on a click; TLS for servers that aren't local, or an SSH tunnel through the
   system `ssh`. A Compose service or a container needs no published port.
 - **Browser:** your running app beside Claude (Ctrl+Shift+L); with **Pick element** you write notes at its
-  elements and send them to Claude together, each with a screenshot and, when known, the source file. Needs Chrome, Edge, Chromium or Brave installed.
+  elements and send them to Claude together, each with a screenshot and, when known, the source file. Runs the Chrome, Edge, Chromium or
+  Brave you have, or a browser of its own that one click downloads (Settings → Browser; not on Ubuntu 23.10 and newer, which
+  don't let it use its sandbox: install Chrome there).
 - **Remote:** show and drive the sessions of Dirigent on other machines over your own `ssh`, several at once, also on a
   server without a display (`dirigent --headless`), see [docs/remote.md](docs/remote.md).
 - **Layout:** two docks around the terminal; Sessions, Files, Changes, Search and Database go in either one (drag a
@@ -198,7 +200,8 @@ launcher entry with its icon. `dirigent --version` shows the installed build.
 ## Update
 
 At start and every 3 hours Dirigent asks github.com for the newest release (its only request of its own to the
-internet, besides a database you connect to and pages you open in the browser; Settings → General → Check for updates turns it off;
+internet, besides a database you connect to, pages you open in the browser and that browser, if you download it: from Google, which is then
+asked for a newer one at most once a day, when the browser starts; Settings → General → Check for updates turns both off;
 the Chrome or Edge behind the built-in browser also makes some requests of its own to its maker while it runs). A newer version
 shows in the status bar. Installed with the Windows installer or into `~/.local` (a release tarball's
 `install.sh --prebuilt`, or `scripts/install.sh`), a click installs it: Dirigent downloads the installer or tarball, checks it against the release's `SHA256SUMS`,

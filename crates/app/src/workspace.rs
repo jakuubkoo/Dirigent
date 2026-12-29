@@ -682,6 +682,8 @@ pub struct Workspace {
     overlay: Option<Overlay>,
     /// The built-in browser, a card beside the main area: hidden, its page stays.
     browser: Option<Entity<crate::browser::BrowserView>>,
+    /// The browser downloaded for it, if any.
+    pub own_browser: crate::browser_own::State,
     browser_open: bool,
     /// Its part of the two cards' width.
     browser_share: f32,
@@ -880,6 +882,10 @@ impl Workspace {
             git_panel,
             overlay: None,
             browser: None,
+            own_browser: crate::browser_own::State {
+                installed: crate::browser_own::installed(&crate::browser_own::base()).map(|(v, _)| v),
+                ..Default::default()
+            },
             browser_open: false,
             browser_share: 0.5,
             _overlay_task: None,
@@ -4547,6 +4553,7 @@ impl Workspace {
         }
         // Deferred: it may be what asked for this.
         cx.defer(move |cx| view.update(cx, |v, cx| v.set_shown(open, cx)));
+        self.sync_settings_view(cx); // no Remove while there is a browser
         cx.notify();
     }
 
@@ -4555,9 +4562,104 @@ impl Workspace {
         if self.browser_open {
             self.toggle_browser(window, cx);
         }
+        self.own_browser.said = None; // it may be about the one that ends
         if let Some(view) = self.browser.take() {
+            self.sync_settings_view(cx); // Remove is allowed now
             // Deferred: it asked for this.
             window.defer(cx, move |window, cx| view.update(cx, |v, _| v.forget_pictures(window)));
+        }
+    }
+
+    /// Its program runs, or may any moment.
+    pub fn browser_running(&self) -> bool {
+        self.browser.is_some()
+    }
+
+    /// Downloads the browser's own program, or a newer one. `quiet`: nobody asked, so a failure isn't shown.
+    pub fn download_browser(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        use crate::browser_own as own;
+        if self.own_browser.running.is_some() || self.own_browser.removing {
+            return;
+        }
+        let progress = Arc::<own::Progress>::default();
+        self.own_browser.running = Some(progress.clone());
+        self.own_browser.said = None;
+        self.own_browser_changed(cx);
+        let done = cx.background_executor().spawn({
+            let progress = progress.clone();
+            async move { (own::download(&own::base(), quiet, &progress), own::installed(&own::base())) }
+        });
+        // Shows how far it is.
+        cx.spawn(async move |this, cx| {
+            let running = |w: &mut Self, cx: &mut Context<Self>| {
+                w.own_browser_changed(cx);
+                w.own_browser.running.is_some()
+            };
+            while this.update(cx, running).unwrap_or(false) {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let (result, installed) = done.await;
+            let _ = this.update(cx, |w, cx| {
+                w.own_browser.running = None;
+                w.own_browser.installed = installed.map(|(v, _)| v);
+                w.own_browser.said = match result {
+                    Err(e) if quiet => {
+                        eprintln!("dirigent: the browser's update: {e}");
+                        None
+                    }
+                    Err(e) => Some((format!("Couldn't download it. {e}"), true)),
+                    Ok(Some(v)) if w.browser.as_ref().is_some_and(|b| b.read(cx).running()) => {
+                        Some((format!("{} is used from the browser's next start.", own::show(v)), false))
+                    }
+                    Ok(None) if !quiet && !progress.stop.load(std::sync::atomic::Ordering::Relaxed) => {
+                        Some(("This is the newest version.".into(), false))
+                    }
+                    Ok(_) => None,
+                };
+                if let Some(view) = &w.browser {
+                    view.update(cx, |v, cx| v.downloaded(cx));
+                }
+                w.own_browser_changed(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn stop_browser_download(&self) {
+        if let Some(p) = &self.own_browser.running {
+            p.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn remove_browser(&mut self, cx: &mut Context<Self>) {
+        use crate::browser_own as own;
+        if self.browser_running() || self.own_browser.running.is_some() || self.own_browser.removing {
+            return;
+        }
+        self.own_browser.said = None;
+        self.own_browser.removing = true;
+        self.own_browser_changed(cx);
+        let done = cx.background_executor().spawn(async { (own::remove(&own::base()), own::installed(&own::base())) });
+        cx.spawn(async move |this, cx| {
+            let (result, installed) = done.await;
+            let _ = this.update(cx, |w, cx| {
+                w.own_browser.installed = installed.map(|(v, _)| v);
+                w.own_browser.said = result.err().map(|e| (e, true));
+                w.own_browser.removing = false;
+                w.own_browser_changed(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// `browser_own::controls` are in views of their own, drawn anew only when told.
+    fn own_browser_changed(&self, cx: &mut Context<Self>) {
+        self.sync_settings_view(cx);
+        if let Some(view) = &self.browser {
+            view.update(cx, |_, cx| cx.notify());
         }
     }
 

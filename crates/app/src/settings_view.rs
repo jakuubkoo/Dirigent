@@ -34,13 +34,14 @@ enum Cat {
     Layout,
     Notifications,
     Remote,
+    Browser,
     Diff,
     Git,
     Projects,
     Keyboard,
 }
 
-const CATS: [(Cat, &str); 12] = [
+const CATS: [(Cat, &str); 13] = [
     (Cat::General, "General"),
     (Cat::Appearance, "Appearance"),
     (Cat::Plugins, "Plugins"),
@@ -49,6 +50,7 @@ const CATS: [(Cat, &str); 12] = [
     (Cat::Layout, "Layout"),
     (Cat::Notifications, "Notifications"),
     (Cat::Remote, "Remote"),
+    (Cat::Browser, "Browser"),
     (Cat::Diff, "Diff"),
     (Cat::Git, "Git"),
     (Cat::Projects, "Projects"),
@@ -134,7 +136,7 @@ const ITEMS: &[Item] = &[
         key: Key::CheckUpdates,
         cat: Cat::General,
         label: "Check for updates",
-        desc: "At start and every 3 hours, ask github.com for the newest release; nothing else is sent. A newer version shows in the status bar: with the Windows installer a click installs it, otherwise it opens the release.",
+        desc: "At start and every 3 hours, ask github.com for the newest release; nothing else is sent. A newer version shows in the status bar: with the Windows installer a click installs it, otherwise it opens the release. Also keeps a downloaded browser up to date (Browser).",
         ctl: Ctl::Toggle,
     },
     Item {
@@ -865,6 +867,7 @@ impl SettingsView {
                 Self::hit(q, &["remote hosts machines ssh pair pairing code connect"])
                     || !self.items_of(c, q).is_empty()
             }
+            Cat::Browser => Self::hit(q, &["browser download chrome edge chromium web page own update remove"]),
             Cat::Keyboard => !Self::keys_of(q).is_empty(),
             Cat::Appearance => {
                 Self::hit(q, &["appearance theme themes colors dark light contrast"])
@@ -1407,6 +1410,7 @@ impl Render for SettingsView {
                         );
                     }
                 }
+                Cat::Browser => rows.push(Self::browser_card(&ws, cx)),
                 c => {
                     if c == Cat::Remote {
                         rows.extend(Self::hosts_section(&w, &s, &view, &ws, cx));
@@ -1726,6 +1730,29 @@ impl SettingsView {
             ));
         }
         rows
+    }
+
+    fn browser_card(ws: &WeakEntity<Workspace>, cx: &gpui::App) -> gpui::AnyElement {
+        let t = theme::get();
+        div()
+            .flex()
+            .flex_col()
+            .gap(z(space::MD))
+            .p(z(space::LG))
+            .rounded(z(radius::LG))
+            .border_1()
+            .border_color(t.border.subtle)
+            .bg(t.bg.elevated)
+            .child(div().flex().items_center().gap(z(space::MD)).child(ui::icon(icon::GLOBE, 15., t.text.muted)).child(
+                div().text_size(z(text_size::SM)).font_weight(FontWeight::MEDIUM).child("Dirigent's own browser"),
+            ))
+            .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(
+                "Chrome without a window, only for the built-in browser: with it you need no Chrome or Edge installed. \
+                 Once downloaded it is used instead of an installed one, with sign-ins of its own. It is kept up to \
+                 date while \"Check for updates\" in General is on.",
+            ))
+            .child(crate::browser_own::controls(ws, cx))
+            .into_any_element()
     }
 
     /// Settings → Remote: the saved hosts, and letting a machine in.

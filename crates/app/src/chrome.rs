@@ -1,11 +1,12 @@
-//! The user's own Chrome (or Edge, Chromium, Brave) without a window, for the built-in browser (`browser`). It is
+//! Chrome without a window, for the built-in browser (`browser`): the one downloaded for it (`browser_own`), or else the
+//! user's own (or their Edge, Chromium, Brave). It is
 //! driven with the DevTools protocol over two pipes, so no port is opened; it sends pictures of its page and ends when
 //! the pipes close, also after a crash of ours.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -25,7 +26,11 @@ pub enum Event {
 }
 
 type Answer = Result<Value, String>;
-type Waiting = Arc<Mutex<HashMap<u64, async_channel::Sender<Answer>>>>;
+/// Calls without an answer yet. None: it ended, there will be none.
+type Waiting = Arc<Mutex<Option<HashMap<u64, async_channel::Sender<Answer>>>>>;
+
+/// How long a start may take: one that hangs would block the next one, and its removal.
+const START: Duration = Duration::from_secs(60);
 
 /// A running Chrome with one page. Dropped: it ends.
 pub struct Chrome {
@@ -40,10 +45,11 @@ pub struct Chrome {
     pub scale: f32,
 }
 
-pub const MISSING: &str = "The built-in browser needs Chrome, Edge, Chromium or Brave on this computer.";
+pub const MISSING: &str =
+    "There is no Chrome, Edge, Chromium or Brave on this computer. Dirigent can download a browser of its own.";
 
-/// The browser to run: the first one installed.
-fn find() -> Option<PathBuf> {
+/// The user's browser to run: the first one installed.
+pub fn find() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let roots = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].map(std::env::var_os);
@@ -79,14 +85,24 @@ fn find() -> Option<PathBuf> {
 }
 
 /// Starts it with its ends of the pipes: it reads `from_us` and writes `to_us`.
-fn spawn(exe: &Path, profile: &Path, scale: f32, from_us: PipeReader, to_us: PipeWriter) -> std::io::Result<Child> {
-    let mut c = Command::new(exe);
+fn spawn(
+    exe: &Path,
+    profile: &Path,
+    own: bool,
+    scale: f32,
+    from_us: PipeReader,
+    to_us: PipeWriter,
+) -> std::io::Result<Child> {
+    // The downloaded one is a console program: without a window of its own on Windows.
+    let mut c = git::cmd(exe);
     c.args(["--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check"])
         // Fewer requests of its own.
         .args(["--disable-background-networking", "--disable-component-update", "--disable-sync"])
         // A page's pictures come in CSS pixels otherwise: blurred on a scaled display.
         .arg(format!("--force-device-scale-factor={scale}"))
         .arg(format!("--user-data-dir={}", profile.display()))
+        // The downloaded one has no WebGL otherwise; an installed one draws it the same way without a window.
+        .args(own.then_some("--enable-unsafe-swiftshader"))
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -128,26 +144,61 @@ fn spawn(exe: &Path, profile: &Path, scale: f32, from_us: PipeReader, to_us: Pip
 }
 
 impl Chrome {
-    /// Starts Chrome with its own profile in `profile` (sign-ins stay there). Blocking.
-    pub fn start(profile: &Path, scale: f32) -> Result<(Chrome, async_channel::Receiver<Event>), String> {
-        let exe = find().ok_or(MISSING)?;
+    /// Starts Chrome with a profile of its own in `base` (sign-ins stay there). Blocking. Only one at a time.
+    pub fn start(base: &Path, scale: f32) -> Result<(Chrome, async_channel::Receiver<Event>), String> {
+        let _use = crate::browser_own::in_use();
+        let own = crate::browser_own::installed(base);
+        // A profile each: an older Chrome doesn't open a newer one's, and can't read its sign-ins.
+        let profile = &base.join(if own.is_some() { "browser-own" } else { "browser" });
+        let exe = match &own {
+            Some((_, exe)) => exe.clone(),
+            None => find().ok_or(MISSING)?,
+        };
         std::fs::create_dir_all(profile).map_err(|e| format!("Couldn't create {}: {e}", profile.display()))?;
-        let mut tries = 0;
+        let (mut tries, began) = (0, Instant::now());
         loop {
             // One that is just ending still holds the profile: the new one gives up at once.
-            match Self::open(&exe, profile, scale) {
-                Err(_) if tries < 8 => tries += 1,
-                done => return done.map_err(|e| format!("Couldn't start {}: {e}", exe.display())),
+            match Self::open(&exe, profile, own.is_some(), scale, START) {
+                Err(_) if tries < 8 && began.elapsed() < START => tries += 1,
+                Err(e) if own.is_some() => {
+                    let to_do = "Without it (Settings → Browser → Remove) an installed Chrome or Edge is used.";
+                    return Err(format!("Couldn't start {}: {e}. {to_do}", exe.display()));
+                }
+                Err(e) => return Err(format!("Couldn't start {}: {e}", exe.display())),
+                Ok(started) => {
+                    // Only now: the ones before are not needed.
+                    if let Some((v, _)) = own {
+                        crate::browser_own::sweep(base, v);
+                    }
+                    return Ok(started);
+                }
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     }
 
-    fn open(exe: &Path, profile: &Path, scale: f32) -> Result<(Chrome, async_channel::Receiver<Event>), String> {
+    fn open(
+        exe: &Path,
+        profile: &Path,
+        own: bool,
+        scale: f32,
+        limit: Duration,
+    ) -> Result<(Chrome, async_channel::Receiver<Event>), String> {
         let text = |e: std::io::Error| e.to_string();
         let (from_us, mut to_chrome) = std::io::pipe().map_err(text)?;
         let (from_chrome, to_us) = std::io::pipe().map_err(text)?;
-        let mut child = spawn(exe, profile, scale, from_us, to_us).map_err(text)?;
+        let child = spawn(exe, profile, own, scale, from_us, to_us).map_err(text)?;
+        let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
+        let child = Arc::new(Mutex::new(child));
+        // Until `open` returns: `_started` is dropped.
+        let (_started, wait) = mpsc::channel::<()>();
+        let (late, unanswered) = (child.clone(), waiting.clone());
+        std::thread::spawn(move || {
+            if wait.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+                *unanswered.lock().unwrap() = None;
+                let _ = late.lock().unwrap().kill();
+            }
+        });
         let (out, lines) = mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
             for line in lines {
@@ -157,14 +208,13 @@ impl Chrome {
             }
         });
         let (events, rx) = async_channel::unbounded();
-        let waiting = Waiting::default();
         let answers = waiting.clone();
         std::thread::spawn(move || {
             read(BufReader::with_capacity(1 << 20, from_chrome), &answers, &events);
             // Nobody waits for ever: a dropped sender is an answer too.
-            answers.lock().unwrap().clear();
+            *answers.lock().unwrap() = None;
             let _ = events.send_blocking(Event::Gone);
-            let _ = child.wait();
+            let _ = child.lock().unwrap().wait();
         });
         let mut chrome =
             Chrome { out, next: AtomicU64::new(1), waiting, session: String::new(), page: String::new(), scale };
@@ -193,11 +243,16 @@ impl Chrome {
         if !self.session.is_empty() && !method.starts_with("Target.") {
             msg["sessionId"] = self.session.as_str().into();
         }
-        self.waiting.lock().unwrap().insert(id, tx);
+        match self.waiting.lock().unwrap().as_mut() {
+            Some(waiting) => drop(waiting.insert(id, tx)),
+            None => return rx,
+        }
         let mut line = msg.to_string().into_bytes();
         line.push(0);
-        if self.out.send(line).is_err() {
-            self.waiting.lock().unwrap().remove(&id);
+        if self.out.send(line).is_err()
+            && let Some(waiting) = self.waiting.lock().unwrap().as_mut()
+        {
+            waiting.remove(&id);
         }
         rx
     }
@@ -222,7 +277,7 @@ fn read(mut from: impl BufRead, answers: &Waiting, events: &async_channel::Sende
                 Some(e) => Err(e.to_string()),
                 None => Ok(msg["result"].take()),
             };
-            let waits = answers.lock().unwrap().remove(&id);
+            let waits = answers.lock().unwrap().as_mut().and_then(|w| w.remove(&id));
             if let Some(tx) = waits {
                 let _ = tx.try_send(answer);
             }
@@ -259,10 +314,9 @@ mod tests {
 
     #[test]
     fn answers_and_events_are_told_apart() {
-        let waiting = Waiting::default();
         let (tx, ok) = async_channel::bounded(1);
         let (tx2, bad) = async_channel::bounded(1);
-        waiting.lock().unwrap().extend([(1, tx), (2, tx2)]);
+        let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::from([(1, tx), (2, tx2)]))));
         let (events, rx) = async_channel::unbounded();
         let said = concat!(
             r#"{"id":1,"result":{"a":5}}"#,
@@ -281,6 +335,30 @@ mod tests {
         // Still told: one without an answer holds up those after it.
         assert!(matches!(rx.try_recv(), Ok(Event::Frame(None, 1, _))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_call_after_the_end_is_answered() {
+        let (out, _lines) = mpsc::channel();
+        let (next, session, page) = (AtomicU64::new(1), String::new(), String::new());
+        let chrome = Chrome { out, next, waiting: Arc::new(Mutex::new(None)), session, page, scale: 1. };
+        assert!(chrome.call("Page.enable", json!({})).recv_blocking().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_hangs_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dirigent-chrome-hangs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("browser");
+        std::fs::write(&exe, "#!/bin/sh\nsleep 15\nexit\n").unwrap();
+        std::fs::set_permissions(&exe, PermissionsExt::from_mode(0o755)).unwrap();
+        // Its child holds the pipes after the kill.
+        let began = Instant::now();
+        assert!(Chrome::open(&exe, &dir, true, 1., Duration::from_millis(300)).is_err());
+        assert!(began.elapsed() < Duration::from_secs(10));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Needs a browser: `cargo test -p dirigent chrome -- --ignored`.

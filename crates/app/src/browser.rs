@@ -387,6 +387,10 @@ pub struct BrowserView {
     /// Looks for them until one answers; the first look is over when `looked`.
     looking: Option<gpui::Task<()>>,
     looked: bool,
+    /// No browser to run, neither installed nor downloaded.
+    missing: bool,
+    /// What the last start was asked with.
+    scale: f32,
 }
 
 impl BrowserView {
@@ -426,7 +430,13 @@ impl BrowserView {
             servers: Vec::new(),
             looking: None,
             looked: false,
+            missing: false,
+            scale: 1.,
         }
+    }
+
+    pub fn running(&self) -> bool {
+        self.chrome().is_some()
     }
 
     fn chrome(&self) -> Option<&Chrome> {
@@ -475,9 +485,15 @@ impl BrowserView {
     fn look_for_servers(&mut self, cx: &mut Context<Self>) {
         self.looking = Some(cx.spawn(async move |this, cx| {
             loop {
-                let found = cx.background_executor().spawn(async { dev_servers() }).await;
+                let (found, none) = cx
+                    .background_executor()
+                    .spawn(async {
+                        let own = crate::browser_own::installed(&crate::browser_own::base()).is_some();
+                        (dev_servers(), !own && crate::chrome::find().is_none())
+                    })
+                    .await;
                 let go_on = this.update(cx, |v, cx| {
-                    (v.servers, v.looked) = (found, true);
+                    (v.servers, v.looked, v.missing) = (found, true, none);
                     cx.notify();
                     v.shown && v.servers.is_empty() && matches!(v.state, State::Blank | State::Failed(_))
                 });
@@ -506,8 +522,8 @@ impl BrowserView {
 
     fn start(&mut self, scale: f32, cx: &mut Context<Self>) {
         self.state = State::Starting;
-        let profile = crate::persist::path().with_file_name("browser");
-        let started = cx.background_executor().spawn(async move { Chrome::start(&profile, scale) });
+        self.scale = scale;
+        let started = cx.background_executor().spawn(async move { Chrome::start(&crate::browser_own::base(), scale) });
         cx.spawn(async move |this, cx| {
             let events = match started.await {
                 Ok((chrome, events)) => {
@@ -525,6 +541,7 @@ impl BrowserView {
                         v.cast();
                         let url = v.at.clone();
                         v.navigate(url, cx);
+                        v.keep_current(cx);
                     });
                     if ready.is_err() {
                         return;
@@ -546,6 +563,36 @@ impl BrowserView {
             }
         })
         .detach();
+    }
+
+    /// The downloaded browser has no updates of its own: a newer one is fetched beside it, for the next start.
+    fn keep_current(&self, cx: &mut Context<Self>) {
+        let ws = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            let asks = |w: &mut Workspace, _: &mut Context<Workspace>| {
+                w.settings.check_updates && w.own_browser.installed.is_some()
+            };
+            if ws.update(cx, asks).unwrap_or(false)
+                && cx
+                    .background_executor()
+                    .spawn(async { crate::browser_own::stale(&crate::browser_own::base()) })
+                    .await
+            {
+                let _ = ws.update(cx, |w, cx| w.download_browser(true, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// A download of the browser ended: the page that waited for one opens.
+    pub fn downloaded(&mut self, cx: &mut Context<Self>) {
+        self.look_for_servers(cx);
+        if matches!(&self.state, State::Failed(why) if why == crate::chrome::MISSING)
+            && crate::browser_own::installed(&crate::browser_own::base()).is_some()
+        {
+            self.start(self.scale, cx);
+        }
+        cx.notify();
     }
 
     fn navigate(&mut self, url: String, cx: &mut Context<Self>) {
@@ -1252,6 +1299,7 @@ impl BrowserView {
     fn blank(&self, cx: &mut Context<Self>) -> gpui::Div {
         let t = theme::get();
         let (title, text): (&str, SharedString) = match &self.state {
+            State::Failed(_) | State::Blank if self.missing => ("No browser yet", crate::chrome::MISSING.into()),
             State::Failed(why) => ("No page", why.clone().into()),
             State::Starting => ("Starting the browser…", "".into()),
             _ if self.looked && self.servers.is_empty() => (
@@ -1276,6 +1324,7 @@ impl BrowserView {
             .child(ui::icon(icon::GLOBE, 28., t.text.dim))
             .child(div().text_color(t.text.primary).font_weight(gpui::FontWeight::MEDIUM).child(title))
             .child(div().max_w(z(420.)).text_center().text_size(z(text_size::SM)).text_color(t.text.muted).child(text))
+            .when(self.missing, |d| d.child(crate::browser_own::controls(&self.workspace, cx).items_center()))
             .children(servers.filter(|s| !s.is_empty()).map(|s| {
                 div()
                     .flex()
