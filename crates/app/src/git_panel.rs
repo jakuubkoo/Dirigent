@@ -2,9 +2,11 @@
 //! the diff view shown over the terminal. Both views are separate entities rendered with `.cached(..)` and only
 //! virtualized lists (`uniform_list`): a 10k-line diff shapes only the rows on screen.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use async_channel::{Receiver, Sender};
@@ -28,32 +30,67 @@ use syntax::structural::Fail;
 /// inotify watches).
 pub struct Repos {
     map: HashMap<PathBuf, Entry>,
-    /// Pinged (bounded(1), coalescing) after any watcher's refresh.
-    ping: Sender<()>,
-    /// Directories whose listing changed (from all repo watchers and the app's `DirWatcher`), for file trees.
-    dirty: Arc<Mutex<HashSet<PathBuf>>>,
-    /// Repos where any listing may have changed (`git::Update::relist`).
-    relist: Arc<Mutex<HashSet<PathBuf>>>,
+    news: Arc<News>,
     /// Gets every status (per-agent changed files), on the watcher threads.
     tracker: Arc<crate::changes::Tracker>,
+    watched: Watched,
+}
+
+/// What the watchers tell one window.
+struct News {
+    /// Pinged (bounded(1), coalescing) after any watcher's refresh.
+    ping: Sender<()>,
+    /// Directories whose listing changed (from all repo watchers and the window's `DirWatcher`), for file trees.
+    dirty: Mutex<HashSet<PathBuf>>,
+    /// Repos where any listing may have changed (`git::Update::relist`).
+    relist: Mutex<HashSet<PathBuf>>,
+}
+
+impl News {
+    fn report(&self, dirs: Vec<PathBuf>) {
+        if !dirs.is_empty() {
+            self.dirty.lock().unwrap().extend(dirs);
+        }
+        let _ = self.ping.try_send(());
+    }
 }
 
 struct Entry {
+    watch: Rc<Watch>,
+    tabs: usize,
+}
+
+/// The watched repos of all windows: one watcher per repo, however many windows show it (the tracker counts a
+/// repo's file events against one watcher).
+pub type Watched = Rc<RefCell<HashMap<PathBuf, std::rc::Weak<Watch>>>>;
+
+pub struct Watch {
     repo: git::Repo,
     watcher: git::Watcher,
-    tabs: usize,
     /// The repo's file list (quick open, content search): built on first use, then patched on the watcher thread
     /// from each update's changed directories.
     index: IndexSlot,
+    windows: Arc<Mutex<Vec<std::sync::Weak<News>>>>,
+    /// Last: dropped after the watcher.
+    _untrack: Untrack,
+}
+
+struct Untrack(Arc<crate::changes::Tracker>, PathBuf);
+
+impl Drop for Untrack {
+    fn drop(&mut self) {
+        self.0.remove_repo(&self.1);
+    }
 }
 
 /// None until first used.
 pub type IndexSlot = Arc<Mutex<Option<git::index::Index>>>;
 
 impl Repos {
-    pub fn new(tracker: Arc<crate::changes::Tracker>) -> (Self, Receiver<()>) {
+    pub fn new(tracker: Arc<crate::changes::Tracker>, watched: Watched) -> (Self, Receiver<()>) {
         let (ping, rx) = async_channel::bounded(1);
-        (Self { map: HashMap::new(), ping, dirty: Default::default(), relist: Default::default(), tracker }, rx)
+        let news = Arc::new(News { ping, dirty: Default::default(), relist: Default::default() });
+        (Self { map: HashMap::new(), news, tracker, watched }, rx)
     }
 
     pub fn acquire(&mut self, repo: git::Repo) {
@@ -61,8 +98,16 @@ impl Repos {
             e.tabs += 1;
             return;
         }
-        let report = self.reporter();
-        let (tracker, root, relist) = (self.tracker.clone(), repo.root.clone(), self.relist.clone());
+        // Another window watches it already.
+        let had = self.watched.borrow().get(&repo.root).and_then(|w| w.upgrade());
+        if let Some(watch) = had {
+            watch.windows.lock().unwrap().push(Arc::downgrade(&self.news));
+            self.map.insert(repo.root, Entry { watch, tabs: 1 });
+            self.news.report(Vec::new());
+            return;
+        }
+        let windows = Arc::new(Mutex::new(vec![Arc::downgrade(&self.news)]));
+        let (tracker, root, told) = (self.tracker.clone(), repo.root.clone(), windows.clone());
         let index: IndexSlot = Default::default();
         let ix = index.clone();
         let on_update = move |u: git::Update| {
@@ -72,12 +117,15 @@ impl Repos {
             {
                 ix.refresh(&u.dirs);
             }
-            if u.relist {
-                relist.lock().unwrap().insert(root.clone());
-            }
             // Batches of only ignored paths are reported for the tracker; the UI has nothing to do then.
-            if u.refreshed || u.relist || !u.dirs.is_empty() {
-                report(u.dirs);
+            if !(u.refreshed || u.relist || !u.dirs.is_empty()) {
+                return;
+            }
+            for w in told.lock().unwrap().iter().filter_map(|w| w.upgrade()) {
+                if u.relist {
+                    w.relist.lock().unwrap().insert(root.clone());
+                }
+                w.report(u.dirs.clone());
             }
         };
         match git::Watcher::start(repo.clone(), on_update) {
@@ -86,7 +134,13 @@ impl Repos {
                 if git::wsl::of(&repo.root).is_some() {
                     self.tracker.set_toucher(&repo.root, watcher.toucher());
                 }
-                self.map.insert(repo.root.clone(), Entry { repo, watcher, tabs: 1, index });
+                let root = repo.root.clone();
+                let _untrack = Untrack(self.tracker.clone(), root.clone());
+                let watch = Rc::new(Watch { repo, watcher, index, windows, _untrack });
+                let mut watched = self.watched.borrow_mut();
+                watched.retain(|_, w| w.strong_count() > 0);
+                watched.insert(root.clone(), Rc::downgrade(&watch));
+                self.map.insert(root, Entry { watch, tabs: 1 });
             }
             Err(e) => eprintln!("dirigent: can't watch {}: {e}", repo.root.display()),
         }
@@ -96,48 +150,49 @@ impl Repos {
         if let Some(e) = self.map.get_mut(root) {
             e.tabs -= 1;
             if e.tabs == 0 {
+                let mine = Arc::as_ptr(&self.news);
+                e.watch.windows.lock().unwrap().retain(|w| !std::ptr::eq(w.as_ptr(), mine));
                 self.map.remove(root);
-                self.tracker.remove_repo(root);
             }
         }
+    }
+
+    /// Keeps `root` watched while a session on it moves to another window.
+    pub fn hold(&self, root: &Path) -> Option<Rc<Watch>> {
+        self.map.get(root).map(|e| e.watch.clone())
     }
 
     /// A callback that records changed directories and pings the UI (for watcher threads).
     pub fn reporter(&self) -> impl Fn(Vec<PathBuf>) + Send + 'static {
-        let (ping, dirty) = (self.ping.clone(), self.dirty.clone());
-        move |dirs| {
-            if !dirs.is_empty() {
-                dirty.lock().unwrap().extend(dirs);
-            }
-            let _ = ping.try_send(());
-        }
+        let news = self.news.clone();
+        move |dirs| news.report(dirs)
     }
 
     pub fn take_dirty_dirs(&self) -> HashSet<PathBuf> {
-        std::mem::take(&mut *self.dirty.lock().unwrap())
+        std::mem::take(&mut *self.news.dirty.lock().unwrap())
     }
 
     /// Repos whose shown directories all need listing again.
     pub fn take_relist(&self) -> Vec<PathBuf> {
-        self.relist.lock().unwrap().drain().collect()
+        self.news.relist.lock().unwrap().drain().collect()
     }
 
     pub fn status(&self, root: &Path) -> Option<Arc<Status>> {
-        self.map.get(root)?.watcher.latest()
+        self.map.get(root)?.watch.watcher.latest()
     }
 
     /// The repo's file index slot (None: no watcher for that root).
     pub fn index(&self, root: &Path) -> Option<IndexSlot> {
-        self.map.get(root).map(|e| e.index.clone())
+        self.map.get(root).map(|e| e.watch.index.clone())
     }
 
     pub fn repo(&self, root: &Path) -> Option<&git::Repo> {
-        self.map.get(root).map(|e| &e.repo)
+        self.map.get(root).map(|e| &e.watch.repo)
     }
 
     /// Changes whenever the repo's `git status` ran again (an open diff re-reads then).
     pub fn refreshes(&self, root: &Path) -> u64 {
-        self.map.get(root).map_or(0, |e| e.watcher.refreshes())
+        self.map.get(root).map_or(0, |e| e.watch.watcher.refreshes())
     }
 
     pub fn roots(&self) -> impl Iterator<Item = &PathBuf> {
@@ -146,12 +201,12 @@ impl Repos {
 
     /// Refreshes `root` from other threads; only for repos without watches (inside WSL).
     pub fn toucher(&self, root: &Path) -> Option<git::Toucher> {
-        self.map.get(root).filter(|_| git::wsl::of(root).is_some()).map(|e| e.watcher.toucher())
+        self.map.get(root).filter(|_| git::wsl::of(root).is_some()).map(|e| e.watch.watcher.toucher())
     }
 
     pub fn refresh(&self, root: &Path) {
         if let Some(e) = self.map.get(root) {
-            e.watcher.refresh();
+            e.watch.watcher.refresh();
         }
     }
 
@@ -2603,9 +2658,32 @@ mod tests {
     }
 
     #[test]
+    fn two_windows_share_a_repos_watcher() {
+        let (a, tracker, watched) = (repo("shared"), crate::changes::Tracker::new().0, Watched::default());
+        let (mut one, _rx) = Repos::new(tracker.clone(), watched.clone());
+        let (mut two, rx) = Repos::new(tracker, watched.clone());
+        one.acquire(a.clone());
+        two.acquire(a.clone());
+        assert!(Rc::ptr_eq(&one.hold(&a.root).unwrap(), &two.hold(&a.root).unwrap()));
+        assert!(rx.try_recv().is_ok(), "the second window shows the status there is");
+        // The session moved: the first window lets go, the second is still told.
+        one.release(&a.root);
+        assert_eq!(two.hold(&a.root).unwrap().windows.lock().unwrap().len(), 1);
+        std::fs::write(a.root.join("new"), "x").unwrap();
+        let start = std::time::Instant::now();
+        while rx.try_recv().is_err() {
+            assert!(start.elapsed().as_secs() < 10, "no news in the second window");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        two.release(&a.root);
+        assert!(watched.borrow().values().all(|w| w.upgrade().is_none()), "nobody watches it");
+        let _ = std::fs::remove_dir_all(a.root);
+    }
+
+    #[test]
     fn watchers_are_shared_and_dropped_with_the_last_tab() {
         let (a, b) = (repo("a"), repo("b"));
-        let (mut repos, _rx) = Repos::new(crate::changes::Tracker::new().0);
+        let (mut repos, _rx) = Repos::new(crate::changes::Tracker::new().0, Default::default());
         repos.acquire(a.clone());
         repos.acquire(a.clone()); // second tab in the same repo
         assert_eq!(repos.watched(), vec![(a.root.clone(), 2)]);

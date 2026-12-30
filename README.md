@@ -243,6 +243,10 @@ Each project has its group. To split one project's sessions, `⋯` → Duplicate
 group… under the list makes one for sessions of any project. Drag a session onto a group, or right click it → Move to
 group…. Removing a group closes nothing: its sessions go back to their projects' groups.
 
+To see two sessions side by side on two screens, drag one out of the window, or right click it → Move to new window. What
+runs in it goes on. Drop it on another window (or Move to other window) to bring it back. Closing a window while another
+one is open asks whether its sessions move there or end.
+
 ## Shortcuts
 
 | Keys | Action |

@@ -77,9 +77,11 @@ impl Workspace {
         // A fresh flag per job: Cancel stops this one (queued jobs keep theirs).
         let cancel = git::remote::Cancel::default();
         ops.cancel = cancel.clone();
-        let lock = ops.lock.clone();
+        let lock = crate::git_ops::lock(&root);
         crate::perf::event_with(|| format!("git write: {}", job.label()));
         self.sync_panel(cx);
+        // Its sessions and the box may be in another window by then.
+        let (from, commit) = (self.window_id(), self.commit_boxes.get(&root).cloned());
         cx.spawn(async move |this, cx| {
             let j = job.clone();
             let result = cx
@@ -89,26 +91,45 @@ impl Workspace {
                     j.run(&repo, &cancel)
                 })
                 .await;
-            let _ = this.update(cx, |w, cx| w.git_done(root, job, result, cx));
+            cx.update(|cx| {
+                // A commit that went through (also when a later push in the same sequence failed) clears the box.
+                let committed = match &result {
+                    Ok(_) => job.is_commit(),
+                    Err(f) => job.is_commit() && !f.retry.is_commit(),
+                };
+                if let (true, Some(message)) = (committed, job.message()) {
+                    // The box it came from, unless another window's took its text over.
+                    let mut boxes = crate::windows::boxes(&root, cx);
+                    match commit.filter(|b| boxes.contains(b)) {
+                        Some(b) => boxes = vec![b],
+                        None => boxes.retain(|b| b.read(cx).holds(message)),
+                    }
+                    for b in boxes {
+                        b.update(cx, |b, cx| b.committed(message, cx));
+                    }
+                }
+                let _ = this.update(cx, |w, cx| w.git_ended(&root, cx));
+                let at = root.clone();
+                crate::windows::deliver(from, |w| w.has_repo(&at), cx, |w, cx| w.git_done(root, job, result, cx));
+            });
         })
         .detach();
     }
 
-    fn git_done(&mut self, root: PathBuf, job: Job, result: Result<Done, Failed>, cx: &mut Context<Self>) {
-        let ops = self.git_ops.entry(root.clone()).or_default();
+    /// A job started here ended.
+    fn git_ended(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let ops = self.git_ops.entry(root.to_path_buf()).or_default();
         ops.inflight = ops.inflight.saturating_sub(1);
         if ops.inflight == 0 {
             ops.view.running = None;
             ops.view.cancellable = false;
         }
-        // A commit that went through (also when a later push in the same sequence failed) clears the box.
-        let committed = match &result {
-            Ok(_) => job.is_commit(),
-            Err(f) => job.is_commit() && !f.retry.is_commit(),
-        };
-        if committed && let Some(b) = self.commit_boxes.get(&root) {
-            b.update(cx, |b, cx| b.committed(cx));
-        }
+        self.sync_panel(cx);
+    }
+
+    /// What a job said, in the window that has the repo now.
+    fn git_done(&mut self, root: PathBuf, job: Job, result: Result<Done, Failed>, cx: &mut Context<Self>) {
+        let ops = self.git_ops.entry(root.clone()).or_default();
         match result {
             Ok(done) => {
                 crate::perf::event_with(|| format!("git write done: {}", job.label()));
@@ -240,8 +261,7 @@ impl Workspace {
     /// Fetches each watched repo that has a remote, one after another, under its write lock, without touching the
     /// panel (no progress label); a failure is a status-bar note. Ahead/behind and the PR strip follow.
     fn background_fetch(&mut self, cx: &mut Context<Self>) {
-        let jobs: Vec<_> =
-            self.repos.roots().map(|r| (r.clone(), self.git_ops.entry(r.clone()).or_default().lock.clone())).collect();
+        let jobs: Vec<_> = self.repos.roots().map(|r| (r.clone(), crate::git_ops::lock(r))).collect();
         crate::perf::event_with(|| format!("background fetch: {} repos", jobs.len()));
         cx.spawn(async move |this, cx| {
             for (root, lock) in jobs {

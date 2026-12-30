@@ -670,8 +670,8 @@ impl Workspace {
     }
 
     fn new_host(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) -> Remote {
-        let no = self.hosts_made;
-        self.hosts_made += 1;
+        let no = self.hosts_made.get();
+        self.hosts_made.set(no + 1);
         let (client, status, task) = Self::start_client(no, &dest, window, cx);
         Remote {
             no,

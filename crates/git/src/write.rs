@@ -131,15 +131,15 @@ pub fn trash(path: &Path) -> Result<()> {
     }
 }
 
-/// The app's main window (owner of any shell window `trash` shows) and its UI thread.
+/// The app's window used last (owner of any shell window `trash` shows) and its UI thread.
 #[cfg(windows)]
-static UI_OWNER: std::sync::OnceLock<(isize, std::thread::ThreadId)> = std::sync::OnceLock::new();
+static UI_OWNER: std::sync::Mutex<Option<(isize, std::thread::ThreadId)>> = std::sync::Mutex::new(None);
 
-/// Windows: call once on the UI thread with the main window's HWND. Shell windows of `trash` are then owned by that
+/// Windows: call on the UI thread with the HWND of the window now used. Shell windows of `trash` are then owned by that
 /// window (on top of it, never hidden behind it), and `trash` refuses to run on that thread.
 #[cfg(windows)]
 pub fn set_ui_owner(hwnd: isize) {
-    let _ = UI_OWNER.set((hwnd, std::thread::current().id()));
+    *UI_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd, std::thread::current().id()));
 }
 
 /// Moves a file or directory to the Recycle Bin; never deletes. If the shell can't recycle it (a drive without a
@@ -148,8 +148,8 @@ pub fn set_ui_owner(hwnd: isize) {
 #[cfg(windows)]
 pub fn trash(path: &Path) -> Result<()> {
     use crate::recycle::NotRecycled;
-    let owner = UI_OWNER.get();
-    if owner.is_some_and(|(_, ui)| *ui == std::thread::current().id()) {
+    let owner = *UI_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    if owner.is_some_and(|(_, ui)| ui == std::thread::current().id()) {
         return Err(GitError::Failed("trash must not run on the UI thread".into()));
     }
     let fail = |why: &str| GitError::Failed(format!("Couldn't move {} to the Recycle Bin: {why}", path.display()));
@@ -157,7 +157,7 @@ pub fn trash(path: &Path) -> Result<()> {
         return Err(fail("files inside WSL have no Recycle Bin. Nothing was deleted"));
     }
     let abs = crate::plain_path(std::path::absolute(path).map_err(GitError::Io)?);
-    match crate::recycle::recycle(&abs, owner.map(|(h, _)| *h).filter(|h| *h != 0)) {
+    match crate::recycle::recycle(&abs, owner.map(|(h, _)| h).filter(|h| *h != 0)) {
         Ok(()) => Ok(()),
         Err(NotRecycled::NoBin) => {
             Err(fail("this drive has no Recycle Bin, or the item is too big for it. Nothing was deleted"))

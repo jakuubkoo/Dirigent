@@ -136,15 +136,20 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// It moved to another window.
+    pub fn set_workspace(&mut self, workspace: WeakEntity<Workspace>) {
+        self.workspace = workspace;
+        (self.pointer, self.hover, self.press) = (None, None, None);
+    }
+
     pub fn new(session: Session, metrics: Metrics, workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let session = Rc::new(session);
         let rx = session.wakeups.clone();
-        let ws = workspace.clone();
         // Visible: repaint the terminal (gpui coalesces to ≤1 frame). Hidden: the reader thread sends only the
         // unread flip, which repaints just the sidebar. Channel closed = shell exited.
         let wakeups = cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
-                let Ok((visible, moved, id, renamed)) = this.update(cx, |this, cx| {
+                let Ok((visible, moved, id, renamed, ws)) = this.update(cx, |this, cx| {
                     let visible = this.session.is_visible();
                     crate::perf::event(if visible { "wakeup (visible)" } else { "wakeup (unread flip)" });
                     let copied = this.session.clipboard.lock().unwrap().take();
@@ -163,7 +168,7 @@ impl TerminalView {
                     }
                     let renamed = this.refresh_proc_name();
                     this.check_name_soon(cx);
-                    (visible, this.session.take_cwd_change(), cx.entity_id(), renamed)
+                    (visible, this.session.take_cwd_change(), cx.entity_id(), renamed, this.workspace.clone())
                 }) else {
                     return;
                 };
@@ -173,10 +178,10 @@ impl TerminalView {
                     let _ = ws.update(cx, |_, cx| cx.notify());
                 }
             }
-            let Ok(id) = this.update(cx, |this, cx| {
+            let Ok((id, ws)) = this.update(cx, |this, cx| {
                 this.proc_name = None;
                 cx.notify();
-                cx.entity_id()
+                (cx.entity_id(), this.workspace.clone())
             }) else {
                 return;
             };

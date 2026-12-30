@@ -117,9 +117,15 @@ impl Job {
     }
 
     pub fn is_commit(&self) -> bool {
+        self.message().is_some()
+    }
+
+    /// The message it commits (first).
+    pub fn message(&self) -> Option<&str> {
         match self {
-            Job::Seq(jobs) => jobs.first().is_some_and(Job::is_commit),
-            j => matches!(j, Job::Commit { .. } | Job::CommitOnly { .. }),
+            Job::Seq(jobs) => jobs.first().and_then(Job::message),
+            Job::Commit { message, .. } | Job::CommitOnly { message, .. } => Some(message),
+            _ => None,
         }
     }
 
@@ -289,10 +295,16 @@ pub struct OpError {
     pub retry: Option<Job>,
 }
 
-/// Per repo: the lock that serializes its writes, and the view.
+/// The lock that serializes writes in `root`: one for all windows.
+pub fn lock(root: &std::path::Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<std::collections::BTreeMap<std::path::PathBuf, Arc<Mutex<()>>>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    LOCKS.lock().unwrap().entry(root.to_path_buf()).or_default().clone()
+}
+
+/// Per repo, as one window sees it: its writes and the view.
 #[derive(Default)]
 pub struct RepoOps {
-    pub lock: Arc<Mutex<()>>,
     pub inflight: usize,
     pub view: OpsView,
     /// Cancels the running network job (a fresh flag per job).

@@ -923,6 +923,11 @@ const POPUP_ROWS: usize = 10;
 const MAX_CHOICES: usize = 200;
 
 impl FileView {
+    /// Its session moved to another window.
+    pub fn set_workspace(&mut self, workspace: WeakEntity<Workspace>) {
+        self.workspace = workspace;
+    }
+
     pub fn new(
         path: PathBuf,
         repo: Option<PathBuf>,

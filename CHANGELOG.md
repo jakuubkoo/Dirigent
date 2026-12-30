@@ -21,6 +21,10 @@ All notable changes to Dirigent are recorded here. The format follows
 - Groups of your own in Sessions (#152): Duplicate group… in a project's ⋯ menu adds another group for the same project,
   New group… under the list one for sessions of any project. Drag sessions between them, or use Move to group… in a
   session's right-click menu. A group has its own name and color and stays when it is empty; removing it closes nothing.
+- More windows (#151): drag a session out of the window, or use Move to new window in its right-click menu, and it goes on
+  in a window of its own; nothing in it restarts. Drop it on another window, or use Move to other window, to put it there.
+  Closing a window while another one is open asks whether to move its sessions or close them (Settings → General →
+  Closing a window remembers it). The windows come back after a restart.
 
 ### Fixed
 

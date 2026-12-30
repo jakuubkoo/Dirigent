@@ -54,9 +54,11 @@ mod theme;
 mod ui;
 mod update;
 mod window_chrome;
+mod windows;
 mod workspace;
 
-use gpui::{App, Bounds, WindowBounds, WindowDecorations, WindowOptions, point, prelude::*, px, size};
+use gpui::App;
+#[cfg(target_os = "macos")]
 use workspace::*;
 
 use std::path::PathBuf;
@@ -255,19 +257,6 @@ fn main() {
             cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitApp, Some("Workspace"))]);
             cx.set_menus(mac::menus());
         }
-        // Wayland doesn't let clients place windows: only size + maximized/fullscreen take effect there.
-        let window_bounds = match saved.window {
-            // A size saved while minimized (older builds) opens at the default instead of the minimum.
-            Some(w) if w.w >= persist::MIN_WINDOW.0 && w.h >= persist::MIN_WINDOW.1 => {
-                let b = Bounds { origin: point(px(w.x), px(w.y)), size: size(px(w.w), px(w.h)) }; // unscaled: the compositor's window size
-                match w.mode {
-                    persist::WindowMode::Windowed => WindowBounds::Windowed(b),
-                    persist::WindowMode::Maximized => WindowBounds::Maximized(b),
-                    persist::WindowMode::Fullscreen => WindowBounds::Fullscreen(b),
-                }
-            }
-            _ => WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(750.)), cx)), // unscaled: window size
-        };
         // Custom title bar: Windows hides its caption and lets the workspace's bar stand in (hit-tested by the OS,
         // so snapping and the window menu keep working); Linux asks for client-side decorations. Otherwise
         // server-side where the platform has them (X11, KDE); GNOME Wayland falls back to client-side anyway and
@@ -276,49 +265,14 @@ fn main() {
         window_chrome::WINDOWS_CUSTOM.store(cfg!(windows) && custom, std::sync::atomic::Ordering::Relaxed);
         terminal_view::OPTION_AS_META
             .store(loaded.parsed.settings.option_as_meta, std::sync::atomic::Ordering::Relaxed);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(window_bounds),
-                titlebar: Some(gpui::TitlebarOptions {
-                    appears_transparent: cfg!(windows) && custom,
-                    ..Default::default()
-                }),
-                window_decorations: Some(if custom && !cfg!(windows) {
-                    WindowDecorations::Client
-                } else {
-                    WindowDecorations::Server
-                }),
-                window_background: backdrop,
-                app_id: Some("dirigent".into()),
-                // X11 only; on Wayland the dock takes the icon from dirigent.desktop (`--install-desktop`).
-                icon: image::load_from_memory(assets::APP_ICON_PNG).ok().map(|i| std::sync::Arc::new(i.into_rgba8())),
-                ..Default::default()
-            },
-            |window, cx| {
-                #[cfg(windows)]
-                ui_owner(window);
-                cx.new(|cx| {
-                    Workspace::new(
-                        saved.clone(),
-                        state_path.clone(),
-                        (settings_path, loaded),
-                        auto_blur,
-                        launch,
-                        window,
-                        cx,
-                    )
-                })
-            },
-        )
-        .expect("open window");
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        windows::start(saved, state_path, (settings_path, loaded), auto_blur, launch, cx);
         cx.activate(true);
     });
 }
 
-/// The main window owns the Recycle Bin's questions; `git::write::trash` refuses this (the UI) thread.
+/// The window used last owns the Recycle Bin's questions; `git::write::trash` refuses this (the UI) thread.
 #[cfg(windows)]
-fn ui_owner(window: &gpui::Window) {
+pub(crate) fn ui_owner(window: &gpui::Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(h) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(w) = h.as_raw()

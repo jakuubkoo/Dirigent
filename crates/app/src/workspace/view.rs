@@ -116,6 +116,7 @@ impl Render for Workspace {
             .when(chrome.border > z(0.), |d| d.border(chrome.border).border_color(t.border.strong))
             // Capture phase: an open modal gets every key first, wherever focus ended up (a click can focus the diff).
             .capture_key_down(cx.listener(Self::modal_key))
+            .child(self.drop_watch(cx))
             // A click outside the inline session rename field saves it (like Enter).
             .on_mouse_down(
                 MouseButton::Left,
@@ -668,7 +669,7 @@ impl Workspace {
     }
 
     /// For an attached Dirigent (`crate::remote`): the sessions as this Sessions panel shows them, in its order.
-    pub(super) fn remote_rows(&self, cx: &gpui::App) -> Vec<crate::remote::Info> {
+    pub fn remote_rows(&self, cx: &gpui::App) -> Vec<crate::remote::Info> {
         use crate::remote::{AgentState, Info};
         let now = now_secs();
         let mut out = Vec::new();
@@ -1474,7 +1475,7 @@ impl Workspace {
         let takes = self.group_takes(&group);
         let name: SharedString = self.tab_title(i).into();
         let drag = SessionDrag { id: tab.id, group: group.clone(), project, pos: i, name: name.clone() };
-        let (tab_id, accent, anchor) = (tab.id, t.accent, self.active_row.clone());
+        let (tab_id, accent, anchor, dragged) = (tab.id, t.accent, self.active_row.clone(), self.row_drag.clone());
         div()
             .id(("tab", tab.id))
             .group(row)
@@ -1513,7 +1514,11 @@ impl Workspace {
             )
             // A line where it will land: within the group above when moving up, below when moving down; in another
             // group that takes the session, above.
-            .on_drag(drag, |d: &SessionDrag, _, _, cx| cx.new(|_| RowGhost(d.name.clone())))
+            // Outside the window: into a new one, or into the one it is dropped on (`drop_watch`).
+            .on_drag(drag, move |d: &SessionDrag, _, _, cx| {
+                dragged.set(Some(d.id));
+                cx.new(|_| RowGhost(d.name.clone()))
+            })
             .drag_over::<SessionDrag>(move |s, d, _, _| match () {
                 _ if d.id == tab_id => s,
                 _ if d.group != group && takes.as_ref().is_some_and(|p| *p != d.project) => s,
@@ -1553,6 +1558,37 @@ impl Workspace {
             )
             .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(second))
             .into_any_element()
+    }
+
+    /// Sees a dragged session row let go outside the window (the window a drag began in gets the pointer until then),
+    /// and the pointer coming in, which on Wayland tells where such a row landed.
+    fn drop_watch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (dragged, ws) = (self.row_drag.clone(), cx.entity().downgrade());
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || e.button != MouseButton::Left {
+                        return;
+                    }
+                    let inside = gpui::Bounds::new(Default::default(), window.viewport_size()).contains(&e.position);
+                    if let Some(id) = dragged.take()
+                        && !inside
+                        && cx.has_active_drag()
+                        && let Ok(only) = ws.read_with(cx, |w, _| w.tabs.len() == 1)
+                    {
+                        crate::windows::dropped_out(id, e.position, only, window, cx);
+                    }
+                });
+                window.on_mouse_event(|_: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        crate::windows::pointer_in(window.window_handle().window_id(), cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     /// Above the terminal: the session (name, short path) and the agent state with how long it's been in it. With
@@ -2298,6 +2334,98 @@ impl Workspace {
                                     }))),
                             )
                             .child(div().text_size(z(text_size::XS)).text_color(t.text.dim).child(format!("Enter to {} · Esc to cancel", ok.to_lowercase()))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(Modal::CloseWindow { remember }) = &self.modal {
+            let n = self.tabs.len();
+            let sessions = if n == 1 { "its session".to_string() } else { format!("its {n} sessions") };
+            let button = |id: &'static str, label: &'static str| {
+                div()
+                    .id(id)
+                    .px(z(space::MD))
+                    .py(z(space::XS))
+                    .rounded(z(radius::MD))
+                    .text_size(z(text_size::SM))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .child(label)
+            };
+            return Some(
+                scrim()
+                    .child(
+                        card()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Close this window and {sessions}?")),
+                            )
+                            .child(div().text_size(z(text_size::SM)).text_color(t.text.muted).child(
+                                "Moving keeps everything running, in the other window. Closing stops what runs there.",
+                            ))
+                            .child(
+                                div()
+                                    .id("close-window-remember")
+                                    .flex()
+                                    .items_center()
+                                    .gap(z(space::SM))
+                                    .text_size(z(text_size::SM))
+                                    .cursor_pointer()
+                                    .child(ui::checkbox(if *remember { ui::Check::On } else { ui::Check::Off }))
+                                    .child("Don't ask again")
+                                    .child(
+                                        div()
+                                            .text_size(z(text_size::XS))
+                                            .text_color(t.text.dim)
+                                            .child("Settings → General changes it back"),
+                                    )
+                                    .on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                                        if let Some(Modal::CloseWindow { remember }) = &mut w.modal {
+                                            *remember = !*remember;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(z(space::SM))
+                                    .child(
+                                        button("close-window-cancel", "Cancel")
+                                            .border_1()
+                                            .border_color(t.border.strong)
+                                            .on_click(
+                                                cx.listener(|w, _: &ClickEvent, window, cx| w.close_modal(window, cx)),
+                                            ),
+                                    )
+                                    .child(
+                                        button(
+                                            "close-window-end",
+                                            if n == 1 { "Close session" } else { "Close sessions" },
+                                        )
+                                        .bg(t.state.error)
+                                        .text_color(t.text.on_accent)
+                                        .on_click(cx.listener(
+                                            |w, _: &ClickEvent, window, cx| w.close_window_as(false, window, cx),
+                                        )),
+                                    )
+                                    .child(
+                                        button("close-window-move", "Move to the other window")
+                                            .bg(t.accent)
+                                            .text_color(t.text.on_accent)
+                                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                                                w.close_window_as(true, window, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(z(text_size::XS))
+                                    .text_color(t.text.dim)
+                                    .child("Enter to move · Space: don't ask again · Esc to cancel"),
+                            ),
                     )
                     .into_any_element(),
             );
