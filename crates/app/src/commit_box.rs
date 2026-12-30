@@ -94,8 +94,8 @@ impl CommitBox {
         if ctrl && ks.key == "enter" {
             if self.can_commit() {
                 let (root, ws) = (self.root.clone(), self.workspace.clone());
-                // Not now: the workspace reads this box back while committing.
-                cx.defer_in(window, move |_, window, cx| {
+                // Later, and not `cx.defer_in` (it holds this box): the workspace reads the box back while committing.
+                window.defer(cx, move |window, cx| {
                     let _ = ws.update(cx, |w, cx| w.commit_main(root, Vec::new(), window, cx));
                 });
             }

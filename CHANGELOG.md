@@ -22,6 +22,10 @@ All notable changes to Dirigent are recorded here. The format follows
   New group… under the list one for sessions of any project. Drag sessions between them, or use Move to group… in a
   session's right-click menu. A group has its own name and color and stays when it is empty; removing it closes nothing.
 
+### Fixed
+
+- Ctrl+Enter in the commit message closed Dirigent with an error instead of committing.
+
 ## [0.8.2] - 2026-12-27
 
 ### Fixed
