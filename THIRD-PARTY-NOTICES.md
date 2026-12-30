@@ -566,7 +566,7 @@ The Foxit fonts' license (from PDFium):
 | yazi | 0.2.2 | Apache-2.0 OR MIT | https://github.com/dfrg/yazi |
 | yeslogic-fontconfig-sys | 6.0.1 | MIT | https://github.com/yeslogic/fontconfig-rs |
 | yoke | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
-| zbus | 5.19.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| zbus | 5.19.2 | MIT | https://github.com/z-galaxy/zbus/ |
 | zbus-lockstep | 0.5.2 | MIT | https://github.com/luukvanderduim/zbus-lockstep |
 | zbus_names | 4.3.5 | MIT | https://github.com/z-galaxy/zbus/ |
 | zbus_xml | 5.2.1 | MIT | https://github.com/z-galaxy/zbus/ |
@@ -586,5 +586,5 @@ The Foxit fonts' license (from PDFium):
 | zune-core | 0.5.3 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
 | zune-inflate | 0.2.54 | MIT OR Apache-2.0 OR Zlib |  |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
-| zvariant | 5.15.1 | MIT | https://github.com/z-galaxy/zbus/ |
-| zvariant_utils | 4.2.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| zvariant | 5.15.2 | MIT | https://github.com/z-galaxy/zbus/ |
+| zvariant_utils | 4.2.1 | MIT | https://github.com/z-galaxy/zbus/ |
