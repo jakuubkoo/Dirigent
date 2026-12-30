@@ -188,10 +188,12 @@ fn dir_watcher_follows_a_recreated_directory() {
     std::fs::create_dir(&dist).unwrap();
     std::fs::write(dist.join("early.js"), "").unwrap();
     std::thread::sleep(Duration::from_millis(400));
+    while rx.try_recv().is_ok() {} // about the old one
     w.rewatch(&dist); // the app: its parent's listing changed
     w.rewatch(&d); // not watched: stays so
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).as_ref(), Ok(&vec![dist.clone()]), "listed again once watched");
     std::thread::sleep(Duration::from_millis(400));
-    assert!(rx.try_iter().last().is_some_and(|v| v == [dist.clone()]), "listed again once watched");
+    while rx.try_recv().is_ok() {}
     assert_eq!(w.watched(), 1);
     std::fs::write(dist.join("late.js"), "").unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), vec![dist.clone()]);
