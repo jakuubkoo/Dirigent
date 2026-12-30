@@ -773,6 +773,7 @@ impl Workspace {
     pub(super) fn remote_plus(
         &mut self,
         root: Option<String>,
+        group: Option<u64>,
         shift: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -780,9 +781,9 @@ impl Workspace {
         match root {
             Some(dir) if self.settings.plus_opens.claude(false, shift).is_none() => {
                 self.attach_first(cx); // what the dialog leaves on screen when it is cancelled
-                self.open_remote_setup(dir, window, cx)
+                self.open_remote_setup(dir, group, window, cx)
             }
-            root => self.remote_new(root.unwrap_or_default(), window, cx),
+            root => self.remote_new(root.unwrap_or_default(), group, window, cx),
         }
     }
 
@@ -840,12 +841,15 @@ impl Workspace {
     }
 
     /// A new session on the host in `dir` ("": where its last one opened), attached as soon as it's there.
-    pub(super) fn remote_new(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remote_new(&mut self, dir: String, group: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.remote.as_ref().and_then(|r| r.client.clone()) else { return };
         if let Some(r) = &mut self.remote {
             r.want = Some(NEW);
         }
-        c.send(&Msg::New(dir));
+        c.send(&match group {
+            Some(group) => Msg::NewIn(group, dir),
+            None => Msg::New(dir),
+        });
         self.show_remote(true, window, cx);
     }
 
@@ -1905,7 +1909,7 @@ impl Workspace {
                     true => action("remote-new", icon::PLUS, "New session there (where its last one opened)").on_click(
                         cx.listener(move |w, _: &ClickEvent, window, cx| {
                             w.front_host(no, window, cx);
-                            w.remote_new(String::new(), window, cx)
+                            w.remote_new(String::new(), None, window, cx)
                         }),
                     ),
                     false => action("remote-reconnect", icon::REFRESH, "Reconnect")

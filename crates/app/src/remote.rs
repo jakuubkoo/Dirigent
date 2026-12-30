@@ -78,6 +78,7 @@ const READS: &[u8] = &[
     NOTE,
     DB,
     DB_ANSWER,
+    NEW_IN,
 ];
 const SAVE: u8 = 38;
 const SAVED: u8 = 27;
@@ -88,6 +89,7 @@ const IMAGE: u8 = 42;
 const NOTE: u8 = 28;
 const DB: u8 = 43;
 const DB_ANSWER: u8 = 29;
+const NEW_IN: u8 = 44;
 const MAX_FRAME: usize = 64 << 20;
 
 /// In what a host says that doesn't take clients (Settings → Remote).
@@ -153,6 +155,8 @@ pub struct Info {
     pub group: String,
     pub root: Option<String>,
     pub color: Option<u32>,
+    /// The host user's own group it is in (`OwnGroup::id`): new sessions from its row or header go there, too.
+    pub own_group: Option<u64>,
     /// The second line: the branch (`branch`), else the short path.
     pub second: String,
     pub branch: bool,
@@ -369,6 +373,8 @@ pub struct NewReq {
     pub prompt: Option<String>,
     /// In a new worktree (where that project puts them): the branch to create and its base.
     pub worktree: Option<(String, String)>,
+    /// `Info::own_group`.
+    pub group: Option<u64>,
 }
 
 /// A new session as `q` asks, its worktree first (git runs a while: not on the UI thread).
@@ -582,6 +588,8 @@ pub enum Msg {
     Resize(u64, u16, u16),
     /// A new session in this directory on the host ("": where its last one opened); the client gets it attached.
     New(String),
+    /// The same, in this own group (`Info::own_group`).
+    NewIn(u64, String),
     /// The New session dialog for a project's directory there (`ProjectInfo` answers), and its Create (`Created`
     /// answers: the new session's id, or why there is none).
     Project(String),
@@ -673,6 +681,10 @@ pub fn encode(m: &Msg) -> io::Result<Vec<u8>> {
         }
         Msg::New(dir) => {
             b.push(5);
+            b.extend(dir.as_bytes());
+        }
+        Msg::NewIn(group, dir) => {
+            tab(&mut b, NEW_IN, *group);
             b.extend(dir.as_bytes());
         }
         Msg::Project(dir) => {
@@ -874,6 +886,7 @@ pub fn read(r: &mut dyn Read) -> io::Result<Msg> {
         3 => Msg::Input(u64_at(0)?, rest(8)?),
         4 => Msg::Resize(u64_at(0)?, u16_at(8)?, u16_at(10)?),
         5 => Msg::New(String::from_utf8_lossy(p).into_owned()),
+        NEW_IN => Msg::NewIn(u64_at(0)?, String::from_utf8_lossy(&rest(8)?).into_owned()),
         7 => Msg::Close(u64_at(0)?),
         37 => Msg::Banner(u64_at(0)?, rest(8)?.first() == Some(&1)),
         35 => Msg::Project(String::from_utf8_lossy(p).into_owned()),
@@ -934,8 +947,8 @@ pub enum HostReq {
     Banner(u64, bool),
     /// A session's directory: its repo's root, else where it runs.
     Root(u64, std::sync::mpsc::Sender<Option<PathBuf>>),
-    /// A new session in a directory: its id, None when the directory isn't there.
-    New(String, std::sync::mpsc::Sender<Option<u64>>),
+    /// A new session in a directory and own group: its id, None when the directory isn't there.
+    New(String, Option<u64>, std::sync::mpsc::Sender<Option<u64>>),
     /// A project's defaults (the default ones when it isn't remembered).
     Defaults(PathBuf, std::sync::mpsc::Sender<crate::projects::Project>),
     /// The dialog's session, in this new worktree if any: its id, None when the directory isn't there.
@@ -1115,14 +1128,19 @@ fn host_client(
     loop {
         // A new session is attached right away.
         let m = match read(&mut r) {
-            Ok(Msg::New(dir)) => match ask(ui, |tx| HostReq::New(dir.clone(), tx)).flatten() {
+            Ok(Msg::New(dir)) => Ok((dir, None)),
+            Ok(Msg::NewIn(group, dir)) => Ok((dir, Some(group))),
+            m => Err(m),
+        };
+        let m = match m {
+            Ok((dir, group)) => match ask(ui, |tx| HostReq::New(dir.clone(), group, tx)).flatten() {
                 Some(id) => Ok(Msg::Attach(id)),
                 None => {
                     send(&Msg::Error(format!("no such directory on the host: {dir}")));
                     continue;
                 }
             },
-            m => m,
+            Err(m) => m,
         };
         if !allowed() {
             break;
@@ -1893,6 +1911,7 @@ mod tests {
             Msg::Input(7, b"ls\r".to_vec()),
             Msg::Resize(7, 120, 40),
             Msg::New("/srv/api".into()),
+            Msg::NewIn(3, "/srv/api".into()),
             Msg::Project("/srv/api".into()),
             Msg::Create(NewReq {
                 dir: "/srv/api".into(),
@@ -1900,6 +1919,7 @@ mod tests {
                 claude: true,
                 prompt: Some("Fix Esc\nplease".into()),
                 worktree: Some(("fix/esc".into(), "main".into())),
+                group: Some(3),
             }),
             Msg::ProjectInfo(ProjectInfo {
                 dir: "/srv/api".into(),
@@ -2144,7 +2164,9 @@ mod tests {
                     HostReq::Rename(id, name) => drop(renamed_tx.send((id, name))),
                     HostReq::PasteFile(_, path) => drop(pasted_tx.send(path)),
                     HostReq::Root(_, tx) => drop(tx.send(None)),
-                    HostReq::New(_, tx) => drop(tx.send(None)),
+                    HostReq::New(dir, group, tx) => {
+                        let _ = tx.send((dir == "/there" && group == Some(3)).then_some(1));
+                    }
                     HostReq::Defaults(_, tx) => drop(tx.send(Default::default())),
                     HostReq::Create(q, path, tx) => {
                         let made = q.dir == "/there" && path.is_none() && q.name.is_some();
@@ -2191,7 +2213,10 @@ mod tests {
         assert_eq!(saved, sizes);
         write(&mut w, &Msg::Attach(9)).unwrap();
         assert_eq!(read(&mut r).unwrap(), Msg::Ended(9), "no such session");
-        write(&mut w, &Msg::Attach(1)).unwrap();
+        // A new session is attached right away; its group goes along.
+        write(&mut w, &Msg::New("/there".into())).unwrap();
+        assert!(matches!(read(&mut r).unwrap(), Msg::Error(_)), "the group is missing");
+        write(&mut w, &Msg::NewIn(3, "/there".into())).unwrap();
         let Msg::Snapshot(1, 40, 5, snap) = read(&mut r).unwrap() else { panic!("a snapshot") };
         assert!(String::from_utf8_lossy(&snap).contains("ready"));
         write(&mut w, &Msg::Input(1, b"yes\r".to_vec())).unwrap();

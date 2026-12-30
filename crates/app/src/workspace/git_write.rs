@@ -531,8 +531,13 @@ impl Workspace {
             }
             "send_new" => {
                 if let Some(prompt) = self.comment_batch(&root, cx) {
-                    let project = self.tab_group(self.active);
-                    let opts = SessionOpts { claude: Some(true), prompt: Some(prompt), project, ..Default::default() };
+                    let opts = SessionOpts {
+                        claude: Some(true),
+                        prompt: Some(prompt),
+                        project: self.tab_project(self.active),
+                        group: self.group_key(self.active).own(),
+                        ..Default::default()
+                    };
                     self.new_session_with(root, opts, window, cx);
                 }
             }
@@ -600,7 +605,8 @@ impl Workspace {
             name: Some(format!("Review: {branch}")),
             claude: Some(true),
             prompt: Some(crate::review::review_prompt(&scope, &branch)),
-            project: self.tab_group(self.active),
+            project: self.tab_project(self.active),
+            group: self.group_key(self.active).own(),
             args: crate::review::READ_ONLY_ARGS.iter().map(|a| a.to_string()).collect(),
             ..Default::default()
         };
@@ -793,7 +799,7 @@ impl Workspace {
                     self.close_own_shell(i, window, cx);
                 }
             }
-            Then::Resume { dir, id, project } => self.resume_new(dir, id, project, window, cx),
+            Then::Resume { dir, id, project, group } => self.resume_new(dir, id, project, group, window, cx),
             Then::Review(root, scope) => self.start_review(root, scope, window, cx),
             Then::ShutOut(m) => self.shut_out(m, cx),
             Then::ForgetHost(h) => self.forget_host(&h, cx),

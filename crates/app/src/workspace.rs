@@ -120,6 +120,10 @@ struct Tab {
     tree: file_tree::TreeState,
     /// Sidebar group of a tab that isn't spawned yet (nearest ancestor with `.git`; no git call, no watcher).
     group_hint: Option<PathBuf>,
+    /// `hint_groups` has looked (None there: no repo).
+    hinted: bool,
+    /// The own group it was put in (`OwnGroup::id`); `group_key` says whether it shows there.
+    group: Option<u64>,
     /// The agent's `notice_seq` last considered for a desktop notification.
     notified_seq: u64,
     /// The agent's `exits` last seen: a new exit offers the resume banner.
@@ -166,6 +170,8 @@ pub(super) struct SessionOpts {
     pub resume: Option<String>,
     /// Flags after the project's (a review session's read-only tools).
     pub args: Vec<String>,
+    /// The own group it opens in.
+    pub group: Option<u64>,
 }
 
 /// What covers the terminal area: a diff, a file preview or Settings. The active session is hidden meanwhile.
@@ -210,6 +216,12 @@ enum Modal {
     },
     ProjectRename {
         root: PathBuf,
+        edit: LineEdit,
+    },
+    /// An own group's name; `group` None: a new one, for `project` or for any.
+    GroupName {
+        group: Option<u64>,
+        project: Option<PathBuf>,
         edit: LineEdit,
     },
     /// Remote: Connect…: the host to ssh into.
@@ -321,6 +333,7 @@ enum Then {
         dir: PathBuf,
         id: String,
         project: PathBuf,
+        group: Option<u64>,
     },
     /// Take this paired machine's ssh key out.
     ShutOut(crate::pair::Machine),
@@ -353,11 +366,12 @@ enum Leave {
 
 type HostThen = dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>);
 
-/// A session row being dragged: its tab id, sidebar group and vector index when the drag began.
+/// A session row being dragged: its tab id, group, project and vector index when the drag began.
 #[derive(Clone)]
 pub(super) struct SessionDrag {
     id: usize,
-    group: Option<PathBuf>,
+    group: GroupKey,
+    project: Option<PathBuf>,
     pos: usize,
     name: SharedString,
 }
@@ -723,6 +737,8 @@ pub struct Workspace {
     dir_watched: HashMap<PathBuf, bool>,
     /// Collapsed sidebar groups (repo roots; `""` = "Other"), persisted.
     collapsed: HashSet<PathBuf>,
+    /// The user's own groups in the Sessions list, persisted.
+    own_groups: Vec<crate::projects::OwnGroup>,
     /// What `appearance.backdrop = auto` means here (`blur::decide`).
     auto_blur: bool,
     /// The window background last applied; render applies a changed setting (it needs the window).
@@ -909,6 +925,7 @@ impl Workspace {
             dir_watcher,
             dir_watched: HashMap::new(),
             collapsed: saved.collapsed_groups.iter().cloned().collect(),
+            own_groups: saved.groups.clone(),
             auto_blur,
             backdrop,
             spinner_drawn: Default::default(),
@@ -1108,6 +1125,7 @@ impl Workspace {
                 let i = this.add_tab(custom, t.cwd, t.claude_session, t.claude_args, t.expanded);
                 this.tabs[i].auto = t.auto;
                 this.tabs[i].pending_terms = t.terms;
+                this.tabs[i].group = t.group;
                 if let Some(d) = &t.wsl {
                     this.tabs[i]._wsl_server = Some(git::wsl::Hold::new(d));
                     this.tabs[i].wsl = t.wsl;
@@ -1118,7 +1136,10 @@ impl Workspace {
                 }
             }
             let active = saved.active.min(this.tabs.len() - 1);
+            // Showing a session reveals its group; at start the groups stay as they were left.
+            let (collapsed, own_groups) = (this.collapsed.clone(), this.own_groups.clone());
             this.activate(active, window, cx);
+            (this.collapsed, this.own_groups) = (collapsed, own_groups);
             this.check_resumable(cx);
             this.hint_groups(cx);
             let _ = this.open_request(launch_req, window, cx);
@@ -1253,7 +1274,8 @@ impl Workspace {
                         return;
                     };
                     let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else { return };
-                    let drag = SessionDrag { id: w.tabs[last].id, group, pos: last, name: SharedString::default() };
+                    let (id, project) = (w.tabs[last].id, w.tab_project(last));
+                    let drag = SessionDrag { id, group, project, pos: last, name: SharedString::default() };
                     w.drop_session(&drag, first, cx);
                 });
                 cx.background_executor().timer(Duration::from_millis(ms)).await;
@@ -1406,7 +1428,7 @@ impl Workspace {
                             w.picker_open(None, false, false, window, cx)
                         }
                         "enter" => w.history_open(None, window, cx),
-                        "picker" => w.open_picker(true, window, cx),
+                        "picker" => w.open_picker(true, None, window, cx),
                         _ => w.history_of_active(window, cx),
                     });
                 })
@@ -1757,6 +1779,8 @@ impl Workspace {
             hook_cwd: None,
             tree: file_tree::TreeState { expanded: expanded.into_iter().collect(), selected: None },
             group_hint: None,
+            hinted: false,
+            group: None,
             notified_seq: 0,
             exits_seen: 0,
             agent_only: None,
@@ -1886,7 +1910,7 @@ impl Workspace {
         if let Some(r) = &mut self.remote {
             r.shown = false; // a local session again; the status bar's Remote item goes back
         }
-        if let Some(g) = self.tab_group(idx)
+        if let Some(g) = self.tab_project(idx)
             && let Some(p) = self.projects.get_mut(&g)
         {
             p.last_used = now_secs(); // saved with the next change
@@ -1896,11 +1920,8 @@ impl Workspace {
         let before = self.screen_terminals();
         let view = self.ensure_spawned(idx, window, cx);
         // Showing a session reveals its group.
-        let group = match &self.tabs[idx].repo {
-            TabRepo::Repo(root) => root.clone(),
-            _ => PathBuf::new(),
-        };
-        if self.collapsed.remove(&group) {
+        let group = self.group_key(idx);
+        if self.set_collapsed(&group, false) {
             self.mark_dirty(cx);
         }
         if self.active != idx {
@@ -1958,7 +1979,7 @@ impl Workspace {
                                 id,
                                 d.ancestors()
                                     .find(|a| a.join(".git").exists())
-                                    .map(|a| main_checkout(a).unwrap_or_else(|| a.to_path_buf())),
+                                    .map(|a| main_checkout(a).unwrap_or_else(|| physical(a))),
                             )
                         })
                         .collect()
@@ -1974,6 +1995,7 @@ impl Workspace {
                             w.projects.touch(hint.as_deref().unwrap_or(&t.cwd), now - n as i64);
                         }
                         t.group_hint = hint;
+                        t.hinted = true;
                     }
                 }
                 if seed {
@@ -1985,20 +2007,6 @@ impl Workspace {
         .detach();
     }
 
-    /// Sidebar groups: (repo root or None for "Other", tab indices), see `group_order`.
-    fn groups(&self) -> Vec<(Option<PathBuf>, Vec<usize>)> {
-        let keys: Vec<Option<PathBuf>> = (0..self.tabs.len()).map(|i| self.tab_group(i)).collect();
-        let pinned: Vec<PathBuf> = self
-            .projects
-            .sorted()
-            .into_iter()
-            .map(|i| &self.projects.0[i])
-            .filter(|p| p.pinned)
-            .map(|p| p.root.clone())
-            .collect();
-        with_pinned(group_order(&keys), &pinned)
-    }
-
     /// A group's color: its project's pick, else (a repo never opened as a project) one from its path.
     pub(crate) fn project_color(&self, root: &Path) -> gpui::Rgba {
         let ix = self.projects.get(root).and_then(|p| p.color).map_or_else(
@@ -2008,16 +2016,22 @@ impl Workspace {
         crate::theme::project_color(ix)
     }
 
-    /// A tab's sidebar group: its repo root; outside repos the known project its directory is in, else "Other".
-    fn tab_group(&self, i: usize) -> Option<PathBuf> {
+    /// A tab's project: its repo root; outside repos the known project its directory is in.
+    fn tab_project(&self, i: usize) -> Option<PathBuf> {
         let t = &self.tabs[i];
         if let Some(main) = &t.main_root {
-            return Some(main.clone()); // worktrees sit in their project's group
+            return Some(main.clone()); // worktrees belong to their project
         }
         match &t.repo {
             TabRepo::Repo(root) => Some(root.clone()),
             TabRepo::Unknown | TabRepo::Pending if t.group_hint.is_some() => t.group_hint.clone(),
-            _ => self.projects.of_dir(&t.cwd).map(|p| p.root.clone()),
+            _ => {
+                // Also one no longer remembered, while the user's groups are for it.
+                let known = self.projects.of_dir(&t.cwd).map(|p| &p.root);
+                let own = self.own_groups.iter().filter_map(|g| g.project.as_ref());
+                let own = own.filter(|p| git::path_under(&t.cwd, p));
+                known.into_iter().chain(own).max_by_key(|p| p.components().count()).cloned()
+            }
         }
     }
 
@@ -2050,6 +2064,8 @@ impl Workspace {
         self.last_dir = dir.clone();
         let i = self.add_tab(opts.name.filter(|n| !n.trim().is_empty()), dir, None, Vec::new(), Vec::new());
         self.tabs[i].remember = true;
+        // The group may be gone by now (removed while a worktree was made).
+        self.tabs[i].group = opts.group.filter(|&id| self.own_group(id).is_some());
         self.activate(i, window, cx);
         self.mark_dirty(cx);
         self.plugin_event(i, "session_new", None, cx);
@@ -2086,29 +2102,23 @@ impl Workspace {
         i
     }
 
-    /// Ctrl+Shift+N: a new session in the active session's project (its group), no dialog; with a host session shown,
+    /// Ctrl+Shift+N: a new session in the active session's project and group, no dialog; with a host session shown,
     /// one in its project there.
     fn new_in_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A host session on screen: a new one in its project there.
+        // A host session on screen: a new one in its project and group there.
         if let Some(r) = self.remote.as_ref().filter(|r| r.shown && r.client.is_some()) {
-            let root = r.attached().and_then(|a| r.sessions.iter().find(|s| s.id == a)).and_then(|s| s.root.clone());
-            return self.remote_new(root.unwrap_or_default(), window, cx);
+            let shown = r.attached().and_then(|a| r.sessions.iter().find(|s| s.id == a));
+            let (root, group) = shown.map(|s| (s.root.clone(), s.own_group)).unwrap_or_default();
+            return self.remote_new(root.unwrap_or_default(), group, window, cx);
         }
         let Some(t) = self.tabs.get(self.active) else { return self.open_new_session(window, cx) };
-        let dir = self.tab_group(self.active).unwrap_or_else(|| t.cwd.clone());
-        self.new_session(dir, None, window, cx);
+        let dir = self.tab_project(self.active).unwrap_or_else(|| t.cwd.clone());
+        let group = self.group_key(self.active).own();
+        self.new_session_with(dir, SessionOpts { group, ..Default::default() }, window, cx);
     }
 
     fn visual_order(&self) -> Vec<usize> {
         self.groups().into_iter().flat_map(|(_, members)| members).collect()
-    }
-
-    fn toggle_group(&mut self, id: PathBuf, cx: &mut Context<Self>) {
-        if !self.collapsed.remove(&id) {
-            self.collapsed.insert(id);
-        }
-        self.mark_dirty(cx);
-        cx.notify();
     }
 
     /// The agent state shown for tab `i` (default when the integration is off).
@@ -2156,8 +2166,9 @@ impl Workspace {
     pub(super) fn duplicate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get(i) else { return };
         let (dir, id) = (t.cwd.clone(), t.id);
-        let project = t.main_root.clone().or_else(|| self.tab_group(i));
-        let new = self.new_session_with(dir, SessionOpts { project, ..Default::default() }, window, cx);
+        let project = t.main_root.clone().or_else(|| self.tab_project(i));
+        let group = self.group_key(i).own();
+        let new = self.new_session_with(dir, SessionOpts { project, group, ..Default::default() }, window, cx);
         // Pushed last: move it behind the original (everything else keeps its relative order, groups too).
         let tab = self.tabs.remove(new);
         let at = self.tab_idx(id).map_or(self.tabs.len(), |o| o + 1);
@@ -2200,12 +2211,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Drop of a dragged session row on row `target`: within its group only (another group is refused).
+    /// Drop of a dragged session row on row `target`: to its place in the group, or before it in another one that
+    /// takes the session.
     pub(super) fn drop_session(&mut self, drag: &SessionDrag, target: usize, cx: &mut Context<Self>) {
-        let Some(from) = self.tab_idx(drag.id) else { return };
-        let group = self.tab_group(from);
-        if group != drag.group || target >= self.tabs.len() || self.tab_group(target) != group {
-            return;
+        let Some(from) = self.tab_idx(drag.id).filter(|_| target < self.tabs.len()) else { return };
+        let group = self.group_key(from);
+        let to = self.group_key(target);
+        if group != to {
+            return self.move_session(from, &to, Some(target), cx);
         }
         let Some((_, slots)) = self.groups().into_iter().find(|(k, _)| *k == group) else { return };
         let (Some(a), Some(b)) = (slots.iter().position(|&s| s == from), slots.iter().position(|&s| s == target))
@@ -2215,7 +2228,13 @@ impl Workspace {
         if a == b {
             return;
         }
-        let order = reorder(self.tabs.len(), &slots, a, b);
+        self.reorder_tabs(&reorder(self.tabs.len(), &slots, a, b));
+        self.mark_dirty(cx);
+        cx.notify();
+    }
+
+    /// `order`: the old index at each new position.
+    fn reorder_tabs(&mut self, order: &[usize]) {
         let mut old: Vec<Option<Tab>> = std::mem::take(&mut self.tabs).into_iter().map(Some).collect();
         self.tabs = order.iter().map(|&j| old[j].take().expect("a permutation")).collect();
         let new_pos = |i: usize| order.iter().position(|&j| j == i).unwrap_or(i);
@@ -2223,8 +2242,6 @@ impl Workspace {
         if let Some(Modal::Rename { tab, .. }) = &mut self.modal {
             *tab = new_pos(*tab);
         }
-        self.mark_dirty(cx);
-        cx.notify();
     }
 
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2475,6 +2492,7 @@ impl Workspace {
             Modal::Rename { edit, .. }
             | Modal::RemoteRename { edit, .. }
             | Modal::ProjectRename { edit, .. }
+            | Modal::GroupName { edit, .. }
             | Modal::Comment { edit, .. }
             | Modal::Connect { edit }
             | Modal::HostRename { edit, .. }
@@ -2529,6 +2547,12 @@ impl Workspace {
                         p.name = (!name.is_empty() && name != folder).then(|| name.to_string());
                         self.mark_dirty(cx);
                     }
+                    self.close_modal(window, cx);
+                }
+                // Without a name it stays open.
+                Some(Modal::GroupName { group, project, edit }) if !edit.text.trim().is_empty() => {
+                    self.name_group(group, project, edit.text.trim());
+                    self.mark_dirty(cx);
                     self.close_modal(window, cx);
                 }
                 Some(Modal::Comment { mut at, was, edit }) => {
@@ -2939,10 +2963,10 @@ impl Workspace {
         let view = |w: &Self, id: u64| w.tabs.iter().find(|t| t.id as u64 == id).and_then(|t| t.view.clone());
         match req {
             // A new session in a group's directory ("": where the last one opened), as its `+` does here.
-            HostReq::New(dir, tx) => {
+            HostReq::New(dir, group, tx) => {
                 let dir = if dir.is_empty() { self.last_dir.clone() } else { PathBuf::from(dir) };
                 let id = dir.is_dir().then(|| {
-                    let i = self.new_session(dir, None, window, cx);
+                    let i = self.new_session_with(dir, SessionOpts { group, ..Default::default() }, window, cx);
                     self.tabs[i].id as u64
                 });
                 let _ = tx.send(id);
@@ -2961,6 +2985,7 @@ impl Workspace {
                         prompt: q.prompt,
                         setup,
                         project: Some(project),
+                        group: q.group,
                         ..Default::default()
                     };
                     let i = self.new_session_with(dir, opts, window, cx);
@@ -3243,6 +3268,7 @@ impl Workspace {
                     changes: self.tracker.saved(t.id as u32),
                     wsl: t.wsl.clone(),
                     terms: t.terms.len() + t.pending_terms,
+                    group: t.group,
                 })
                 .collect(),
             active: self.active.min(self.tabs.len().saturating_sub(1)),
@@ -3254,6 +3280,7 @@ impl Workspace {
             window: self.window_state,
             last_dir: Some(self.last_dir.clone()),
             collapsed_groups: self.collapsed.iter().cloned().collect(),
+            groups: self.own_groups.clone(),
             git_panel: persist::PanelState {
                 width: self.docks[1].width,
                 open: self.docks[1].open,
@@ -3499,6 +3526,7 @@ impl Workspace {
 mod branches_ui;
 mod command_center;
 mod git_write;
+mod groups;
 mod history_ui;
 mod perf_editor;
 mod plugin_run;
@@ -3510,6 +3538,7 @@ pub(crate) use remote_ui::host_status;
 mod setup;
 mod view;
 
+use groups::GroupKey;
 use projects_ui::Menu;
 
 /// Git: repo resolution per tab, cwd following, the panel and the diff view.
@@ -5839,17 +5868,9 @@ impl Workspace {
     }
 }
 
-/// Groups in order of their first session; "Other" (None) last. Sessions keep their order within a group.
-fn group_order(keys: &[Option<PathBuf>]) -> Vec<(Option<PathBuf>, Vec<usize>)> {
-    let mut groups: Vec<(Option<PathBuf>, Vec<usize>)> = Vec::new();
-    for (i, k) in keys.iter().enumerate() {
-        match groups.iter_mut().find(|(g, _)| g == k) {
-            Some((_, members)) => members.push(i),
-            None => groups.push((k.clone(), vec![i])),
-        }
-    }
-    groups.sort_by_key(|(k, _)| k.is_none()); // stable: keeps first-appearance order otherwise
-    groups
+/// `dir` as git names a repo's root: symlinks resolved (Windows: as it is, `canonicalize` makes it `\\?\…` there).
+fn physical(dir: &Path) -> PathBuf {
+    if cfg!(windows) { dir.to_path_buf() } else { dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()) }
 }
 
 /// `dir/.git` is a file (a linked worktree): its main checkout, from `gitdir: <main>/.git/worktrees/<name>`.
@@ -5861,21 +5882,6 @@ fn main_checkout(dir: &Path) -> Option<PathBuf> {
     (gitdir.parent()?.file_name()? == "worktrees" && common.file_name()? == ".git")
         .then(|| common.parent().map(Path::to_path_buf))
         .flatten()
-}
-
-/// Pinned projects without tabs become empty groups after the tab groups (before "Other").
-fn with_pinned(
-    mut groups: Vec<(Option<PathBuf>, Vec<usize>)>,
-    pinned: &[PathBuf],
-) -> Vec<(Option<PathBuf>, Vec<usize>)> {
-    let at = groups.iter().position(|(k, _)| k.is_none()).unwrap_or(groups.len());
-    let empty: Vec<_> = pinned
-        .iter()
-        .filter(|p| !groups.iter().any(|(k, _)| k.as_ref() == Some(*p)))
-        .map(|p| (Some(p.clone()), Vec::new()))
-        .collect();
-    groups.splice(at..at, empty);
-    groups
 }
 
 /// A cwd a WSL shell reported (`\home\x`, a Linux path: `session` doesn't know the distro) as the app's path in
@@ -6017,7 +6023,7 @@ fn is_default_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_remaining, from_wsl_shell, group_order, is_default_name, reorder, sh_word, with_pinned};
+    use super::{fmt_remaining, from_wsl_shell, is_default_name, reorder, sh_word};
     use std::path::PathBuf;
 
     #[test]
@@ -6085,36 +6091,6 @@ mod tests {
             assert_eq!(order[k], k);
         }
         assert!(slots.contains(&order[1]));
-        // Group order survives: first-occurrence order of the keys is the same before and after.
-        let keys = [
-            Some(PathBuf::from("/b")),
-            Some(PathBuf::from("/a")),
-            None,
-            Some(PathBuf::from("/a")),
-            Some(PathBuf::from("/a")),
-            Some(PathBuf::from("/b")),
-        ];
-        let after: Vec<_> = order.iter().map(|&j| keys[j].clone()).collect();
-        let firsts = |k: &[Option<PathBuf>]| group_order(k).into_iter().map(|(g, _)| g).collect::<Vec<_>>();
-        assert_eq!(firsts(&keys), firsts(&after));
-    }
-
-    #[test]
-    fn grouping_and_order() {
-        let a = Some(PathBuf::from("/a"));
-        let b = Some(PathBuf::from("/b"));
-        let groups = group_order(&[None, b.clone(), a.clone(), b.clone(), None]);
-        assert_eq!(groups, vec![(b, vec![1, 3]), (a, vec![2]), (None, vec![0, 4])]);
-        let order: Vec<usize> = groups.into_iter().flat_map(|(_, m)| m).collect();
-        assert_eq!(order, vec![1, 3, 2, 0, 4], "Ctrl+Tab / Ctrl+N follow this order");
-    }
-
-    #[test]
-    fn pinned_projects_without_tabs_are_empty_groups_before_other() {
-        let (a, p) = (PathBuf::from("/a"), PathBuf::from("/p"));
-        let groups = with_pinned(group_order(&[None, Some(a.clone())]), &[a.clone(), p.clone()]);
-        assert_eq!(groups, vec![(Some(a), vec![1]), (Some(p.clone()), vec![]), (None, vec![0])], "a has tabs: once");
-        assert_eq!(with_pinned(Vec::new(), std::slice::from_ref(&p)), vec![(Some(p), vec![])]);
     }
 
     #[test]

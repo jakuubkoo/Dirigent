@@ -18,6 +18,9 @@ All notable changes to Dirigent are recorded here. The format follows
   page (hover one to see its element, click to edit it) and Send to Claude puts them into Claude's prompt together: your
   text, where each element is, a screenshot and, when the framework's dev build tells (React, Next.js, Vue, Svelte), its
   component, source file and line (Vue: the line with its devtools plugin); on request its CSS and HTML, too.
+- Groups of your own in Sessions (#152): Duplicate group… in a project's ⋯ menu adds another group for the same project,
+  New group… under the list one for sessions of any project. Drag sessions between them, or use Move to group… in a
+  session's right-click menu. A group has its own name and color and stays when it is empty; removing it closes nothing.
 
 ## [0.8.2] - 2026-12-27
 

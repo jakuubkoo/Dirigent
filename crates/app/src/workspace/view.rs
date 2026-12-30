@@ -667,19 +667,6 @@ impl Workspace {
             })
     }
 
-    /// Group name and color of a sidebar group (`None`: "Other").
-    fn group_label(&self, key: &Option<PathBuf>) -> (String, Option<gpui::Rgba>) {
-        match key {
-            Some(root) => (
-                self.projects.get(root).map(|p| p.display()).unwrap_or_else(|| {
-                    root.file_name().map_or(root.display().to_string(), |n| n.to_string_lossy().into_owned())
-                }),
-                Some(self.project_color(root)),
-            ),
-            None => ("Other".into(), None),
-        }
-    }
-
     /// For an attached Dirigent (`crate::remote`): the sessions as this Sessions panel shows them, in its order.
     pub(super) fn remote_rows(&self, cx: &gpui::App) -> Vec<crate::remote::Info> {
         use crate::remote::{AgentState, Info};
@@ -687,7 +674,8 @@ impl Workspace {
         let mut out = Vec::new();
         for (key, members) in self.groups() {
             let (group, color) = self.group_label(&key);
-            for i in members {
+            let projects = self.row_projects(&key, &members);
+            for (n, &i) in members.iter().enumerate() {
                 let tab = &self.tabs[i];
                 let view = tab.view.as_ref().map(|v| v.read(cx));
                 let exited = view.is_some_and(|v| v.session.is_exited());
@@ -720,10 +708,14 @@ impl Workspace {
                     cwd: tab.cwd.display().to_string(),
                     dir: Self::tree_root(tab).map(|d| d.display().to_string()).unwrap_or_default(),
                     group: group.clone(),
-                    root: key.as_ref().map(|r| r.display().to_string()),
+                    root: self.group_root(&key).or_else(|| self.tab_project(i)).map(|r| r.display().to_string()),
                     color: color.map(theme::pack),
+                    own_group: key.own(),
                     branch: branch.is_some(),
-                    second: branch.unwrap_or_else(|| short_path(&tab.cwd)),
+                    second: of_project(
+                        projects.as_ref().map(|p| p[n].as_str()),
+                        branch.unwrap_or_else(|| short_path(&tab.cwd)),
+                    ),
                     state,
                     unseen: agent.unseen,
                     ago: agent.last_activity.map(|a| ui::fmt_ago(now - a)),
@@ -747,7 +739,8 @@ impl Workspace {
         let mut i = 0;
         while i < r.sessions.len() {
             let group = &r.sessions[i].group;
-            let n = r.sessions[i..].iter().take_while(|s| &s.group == group).count();
+            let own = r.sessions[i].own_group;
+            let n = r.sessions[i..].iter().take_while(|s| (&s.group, s.own_group) == (group, own)).count();
             let members = &r.sessions[i..i + n];
             let needs = members.iter().filter(|s| s.state == crate::remote::AgentState::NeedsYou).count();
             let root = members[0].root.clone();
@@ -822,7 +815,7 @@ impl Workspace {
                                     .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
                                         w.front_host(no, window, cx);
-                                        w.remote_plus(root.clone(), ev.modifiers().shift, window, cx);
+                                        w.remote_plus(root.clone(), own, ev.modifiers().shift, window, cx);
                                     })),
                             ),
                     )
@@ -1049,32 +1042,29 @@ impl Workspace {
             return div().id("sessions").size_full().overflow_y_scroll().pb(z(space::MD)).children(items);
         }
         for (gi, (key, members)) in self.groups().into_iter().enumerate() {
-            let collapsed = self.collapsed.contains(&group_id(&key));
+            let collapsed = self.is_collapsed(&key);
             let needs = members.iter().filter(|&&i| self.agent(i).state == agent::State::NeedsYou).count();
-            let project = key.as_ref().and_then(|r| self.projects.get(r));
-            let pinned = project.is_some_and(|p| p.pinned);
-            let name: SharedString = match &key {
-                Some(root) => project
-                    .map(|p| p.display())
-                    .unwrap_or_else(|| {
-                        root.file_name().map_or(root.display().to_string(), |n| n.to_string_lossy().into_owned())
-                    })
-                    .into(),
-                None => "Other".into(),
-            };
-            let id = group_id(&key);
-            let gname = SharedString::from(format!("gh-{}", id.display()));
-            let menu_here = self
-                .menu
-                .as_ref()
-                .is_some_and(|m| !matches!(m.kind, projects_ui::MenuKind::Session(_)) && Some(&m.root) == key.as_ref());
+            let root = self.group_root(&key);
+            let pinned = matches!(&key, GroupKey::Project(r) if self.projects.get(r).is_some_and(|p| p.pinned));
+            let (name, color) = self.group_label(&key);
+            let gname = SharedString::from(format!("gh-{}", key.uid()));
+            let menu_here = self.menu.as_ref().is_some_and(|m| match m.kind {
+                projects_ui::MenuKind::Group(id)
+                | projects_ui::MenuKind::GroupColor(id)
+                | projects_ui::MenuKind::New(Some(id)) => key == GroupKey::Own(id),
+                projects_ui::MenuKind::Project
+                | projects_ui::MenuKind::ProjectColor
+                | projects_ui::MenuKind::New(None) => matches!(&key, GroupKey::Project(r) if *r == m.root),
+                _ => false,
+            });
             // Hover buttons: + (per `plus_opens`, by default the setup dialog), ▾ (with/without claude),
             // ⋯ (pin, rename, defaults, remove). Never toggle the group.
             let plus_hint = match self.settings.plus_opens {
+                _ if root.is_none() => "New session… (picks the project first)",
                 crate::settings::PlusOpens::Dialog => "New session… (Shift: start one right away)",
                 _ => "New session here (Shift: the other claude choice)",
             };
-            let buttons = key.clone().map(|root| {
+            let buttons = (key != GroupKey::Other).then(|| {
                 let b = |id: &'static str, glyph: &'static str, hint: &'static str| {
                     div()
                         .id(id)
@@ -1089,7 +1079,12 @@ impl Workspace {
                         .child(ui::icon(glyph, 13., t.text.muted))
                         .tooltip(tip(hint))
                 };
-                let (r1, r2, r3) = (root.clone(), root.clone(), root);
+                let (k1, group) = (key.clone(), key.own());
+                let (r2, r3) = (root.clone(), root.clone().unwrap_or_default());
+                let (more, more_hint) = match group {
+                    Some(id) => (projects_ui::MenuKind::Group(id), "Group: rename, color, remove"),
+                    None => (projects_ui::MenuKind::Project, "Project: pin, rename, color, defaults"),
+                };
                 // Over the header's right end (no room reserved), on the header's hover background.
                 div()
                     .absolute()
@@ -1104,19 +1099,21 @@ impl Workspace {
                     .child(b("g-plus", icon::PLUS, plus_hint).on_click(cx.listener(
                         move |w, ev: &ClickEvent, window, cx| {
                             cx.stop_propagation();
-                            w.group_plus(r1.clone(), ev.modifiers().shift, window, cx);
+                            w.group_plus(&k1, ev.modifiers().shift, window, cx);
                         },
                     )))
-                    .child(b("g-new", icon::CHEVRON_DOWN, "New session…").on_click(cx.listener(
+                    .children(r2.map(|root| {
+                        b("g-new", icon::CHEVRON_DOWN, "New session…").on_click(cx.listener(
+                            move |w, ev: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                w.open_menu(root.clone(), projects_ui::MenuKind::New(group), ev.position(), cx);
+                            },
+                        ))
+                    }))
+                    .child(b("g-more", icon::MORE, more_hint).on_click(cx.listener(
                         move |w, ev: &ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            w.open_menu(r2.clone(), projects_ui::MenuKind::New, ev.position(), cx);
-                        },
-                    )))
-                    .child(b("g-more", icon::MORE, "Project: pin, rename, color, defaults").on_click(cx.listener(
-                        move |w, ev: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            w.open_menu(r3.clone(), projects_ui::MenuKind::Project, ev.position(), cx);
+                            w.open_menu(r3.clone(), more, ev.position(), cx);
                         },
                     )))
             });
@@ -1125,10 +1122,12 @@ impl Workspace {
             if gi > 0 && !modern {
                 items.push(div().h(z(1.)).mx(z(space::MD)).mt(z(space::MD)).bg(t.border.strong).into_any_element());
             }
-            let dot = key.as_ref().map(|r| div().flex_none().size(z(8.)).rounded_full().bg(self.project_color(r)));
+            let dot = color.map(|c| div().flex_none().size(z(8.)).rounded_full().bg(c));
+            let projects = self.row_projects(&key, &members);
+            let (takes, k1, k2, k3) = (self.group_takes(&key), key.clone(), key.clone(), key.clone());
             items.push(
                 div()
-                    .id(SharedString::from(format!("group-{}", id.display())))
+                    .id(SharedString::from(format!("group-{}", key.uid())))
                     .relative()
                     .when(menu_here, |d| d.bg(t.bg.hover)) // its buttons stay shown on the hover background
                     .flex()
@@ -1176,15 +1175,49 @@ impl Workspace {
                         )
                     })
                     .children(buttons)
-                    .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.toggle_group(id.clone(), cx)))
+                    // A session dropped on the header goes to the group's end (also collapsed or empty).
+                    .drag_over::<SessionDrag>(move |s, d, _, _| {
+                        if d.group != k1 && takes.as_ref().is_none_or(|p| *p == d.project) {
+                            s.bg(t.bg.selected)
+                        } else {
+                            s
+                        }
+                    })
+                    .on_drop(cx.listener(move |w, d: &SessionDrag, _, cx| {
+                        if let Some(from) = w.tab_idx(d.id) {
+                            w.move_session(from, &k2, None, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| w.toggle_group(&k3, cx)))
                     .into_any_element(),
             );
             if !collapsed {
-                for i in members {
-                    items.push(self.session_row(i, now, cx));
+                for (n, i) in members.into_iter().enumerate() {
+                    items.push(self.session_row(i, projects.as_ref().map(|p| p[n].as_str()), now, cx));
                 }
             }
         }
+        items.push(
+            div()
+                .id("new-group")
+                .flex()
+                .items_center()
+                .gap(z(space::SM))
+                .h(z(height::group_header()))
+                .mt(z(space::MD))
+                .px(z(space::MD))
+                .mx(z(space::SM))
+                .rounded(z(radius::MD))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg.hover))
+                .text_size(z(text_size::SM))
+                .text_color(t.text.dim)
+                .child(ui::icon(icon::PLUS, 13., t.text.dim))
+                .child("New group…")
+                .tooltip(tip("A group of your own, for sessions of any project"))
+                .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.ask_new_group(None, window, cx)))
+                .into_any_element(),
+        );
         div().id("sessions").size_full().overflow_y_scroll().pb(z(space::MD)).children(items)
     }
 
@@ -1274,7 +1307,8 @@ impl Workspace {
         )
     }
 
-    fn session_row(&self, i: usize, now: i64, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// `project`: named in the row, in a group that holds several.
+    fn session_row(&self, i: usize, project: Option<&str>, now: i64, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
         let tab = &self.tabs[i];
         let session = tab.view.as_ref().map(|v| v.read(cx).session.clone());
@@ -1379,14 +1413,14 @@ impl Workspace {
                 .child(div().min_w_0().truncate().child(format!("missing · {}", tilde(&tab.cwd))))
                 .into_any_element()
         } else {
-            let label = branch.unwrap_or_else(|| short_path(&tab.cwd));
+            let label = of_project(project, branch.unwrap_or_else(|| short_path(&tab.cwd)));
             div()
                 .flex()
                 .items_center()
                 .gap(z(space::XS))
                 // A linked worktree's branch: accent icon (its own checkout; it groups under the main project).
                 .when(matches!(tab.repo, TabRepo::Repo(_)), |d| {
-                    let plain = self.tab_group(i).map_or(t.text.dim, |r| self.project_color(&r));
+                    let plain = self.tab_project(i).map_or(t.text.dim, |r| self.project_color(&r));
                     d.child(ui::icon(icon::BRANCH, 11., if tab.main_root.is_some() { t.accent } else { plain }))
                 })
                 .child(div().min_w_0().truncate().child(label))
@@ -1436,9 +1470,10 @@ impl Workspace {
                 cx.stop_propagation();
                 w.close_session(i, false, window, cx);
             }));
-        let group = self.tab_group(i);
+        let (group, project) = (self.group_key(i), self.tab_project(i));
+        let takes = self.group_takes(&group);
         let name: SharedString = self.tab_title(i).into();
-        let drag = SessionDrag { id: tab.id, group: group.clone(), pos: i, name: name.clone() };
+        let drag = SessionDrag { id: tab.id, group: group.clone(), project, pos: i, name: name.clone() };
         let (tab_id, accent, anchor) = (tab.id, t.accent, self.active_row.clone());
         div()
             .id(("tab", tab.id))
@@ -1476,10 +1511,13 @@ impl Workspace {
                 MouseButton::Middle,
                 cx.listener(move |w, _, window, cx| w.close_session(i, false, window, cx)),
             )
-            // Reorder within the group: a line where it will land (above when moving up, below when moving down).
+            // A line where it will land: within the group above when moving up, below when moving down; in another
+            // group that takes the session, above.
             .on_drag(drag, |d: &SessionDrag, _, _, cx| cx.new(|_| RowGhost(d.name.clone())))
             .drag_over::<SessionDrag>(move |s, d, _, _| match () {
-                _ if d.group != group || d.id == tab_id => s,
+                _ if d.id == tab_id => s,
+                _ if d.group != group && takes.as_ref().is_some_and(|p| *p != d.project) => s,
+                _ if d.group != group => s.border_t_2().border_color(accent),
                 _ if d.pos > i => s.border_t_2().border_color(accent),
                 _ => s.border_b_2().border_color(accent),
             })
@@ -2302,6 +2340,38 @@ impl Workspace {
                     )
                     .into_any_element(),
             ),
+            Some(Modal::GroupName { group, project, edit }) => {
+                let (title, hint) = match (group, project) {
+                    (Some(id), _) => {
+                        (format!("Rename {}", self.group_label(&GroupKey::Own(*id)).0), "Shown in the sidebar.")
+                    }
+                    (None, Some(root)) => (
+                        format!("New group for {}", self.project_name(root)),
+                        "Holds this project's sessions only. Drag them here, or open new ones with its +.",
+                    ),
+                    (None, None) => (
+                        "New group".to_string(),
+                        "Holds sessions of any project. Drag them here, or open new ones with its +.",
+                    ),
+                };
+                let enter = if group.is_some() { "Enter to save" } else { "Enter to create" };
+                let line = |s| div().text_size(z(s));
+                Some(
+                    scrim()
+                        .child(
+                            card()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                                .child(line(text_size::SM).text_color(t.text.muted).child(hint))
+                                .child(text_field(edit))
+                                .child(
+                                    line(text_size::XS)
+                                        .text_color(t.text.dim)
+                                        .child(format!("{enter} · Esc to cancel")),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
             Some(Modal::Connect { edit }) => {
                 Some(scrim().child(self.connect_view(card(), edit, cx)).into_any_element())
             }
@@ -2436,9 +2506,9 @@ fn defaults_field(input: gpui::AnyElement, n: u8, cx: &mut Context<Workspace>) -
     }))
 }
 
-/// Collapsed-state key of a group (`""` for "Other").
-pub(super) fn group_id(key: &Option<PathBuf>) -> PathBuf {
-    key.clone().unwrap_or_default()
+/// A row's second line, after its project's name when the group holds several.
+fn of_project(project: Option<&str>, label: String) -> String {
+    project.map_or(label.clone(), |p| format!("{p} · {label}"))
 }
 
 /// A window's used percent; a window past its reset time counts as empty until Claude reports it again.

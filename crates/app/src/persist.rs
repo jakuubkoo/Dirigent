@@ -17,6 +17,9 @@ pub struct State {
     /// Collapsed sidebar groups: repo roots, `""` for "Other".
     #[serde(default)]
     pub collapsed_groups: Vec<PathBuf>,
+    /// The user's own groups in the Sessions list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::projects::OwnGroup>,
     /// Right-side git panel (added after version 1 shipped: missing in older files).
     #[serde(default)]
     pub git_panel: PanelState,
@@ -57,6 +60,7 @@ impl Default for State {
             last_dir: None,
             git_panel: PanelState::default(),
             collapsed_groups: Vec::new(),
+            groups: Vec::new(),
             projects: None,
             pr_hint_shown: false,
             comments: Vec::new(),
@@ -98,6 +102,9 @@ pub struct TabState {
     /// How many extra shells (Ctrl+T) the session had: started again in its directory when it is first shown.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub terms: usize,
+    /// The own group it was put in (`State::groups`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -389,10 +396,18 @@ mod tests {
                 }),
                 wsl: None,
                 terms: 2,
+                group: Some(3),
             }],
             active: 0,
             window: Some(WindowState { mode: WindowMode::Maximized, x: 10., y: 20., w: 1200., h: 750. }),
             last_dir: Some("/home/x".into()),
+            groups: vec![crate::projects::OwnGroup {
+                id: 3,
+                name: "api docs".into(),
+                project: Some("/home/x/api".into()),
+                color: 4,
+                collapsed: true,
+            }],
             git_panel: PanelState { width: 400., open: false, tab: PanelTab::Files, show_ignored: false },
             comments: vec![crate::review::Comment {
                 root: "/home/x/api".into(),
@@ -426,6 +441,7 @@ mod tests {
         .unwrap();
         let old = load(&p);
         assert_eq!(old.tabs[0].claude_session, None);
+        assert_eq!((old.tabs[0].group, old.groups.len()), (None, 0), "before own groups");
         assert_eq!((old.tabs[0].custom, &old.tabs[0].auto), (None, &None), "before automatic names");
         assert_eq!(old.git_panel, PanelState::default(), "files from before the git panel load with its defaults");
         assert!(old.tabs[0].expanded.is_empty());

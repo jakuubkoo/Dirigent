@@ -45,6 +45,8 @@ pub(super) struct Setup {
     pub host: Option<String>,
     /// The project: its directory in shared mode, the repo new worktrees branch from.
     pub project: PathBuf,
+    /// The own group the session opens in.
+    group: Option<u64>,
     /// Branches listed (off-thread): None while loading; Some(empty current + empty list) = not a git repo.
     pub branches: Option<(String, Vec<String>)>,
     pub name: LineEdit,
@@ -92,6 +94,7 @@ impl Setup {
         Setup {
             host: None,
             project,
+            group: None,
             branches: None,
             name: LineEdit::new(""),
             name_edited: false,
@@ -238,6 +241,8 @@ pub(super) struct CloseWt {
     pub branch: Option<String>,
     /// The session being closed (None: from the Worktrees list).
     pub tab: Option<usize>,
+    /// `WtList::group`, for the list that opens again.
+    group: Option<u64>,
     /// What removing would lose (read off-thread; None while reading).
     pub state: Option<Result<WorktreeState, String>>,
     pub understand: bool,
@@ -258,6 +263,8 @@ impl CloseWt {
 
 pub(super) struct WtList {
     pub main: PathBuf,
+    /// The own group a worktree's session opens in.
+    pub group: Option<u64>,
     pub list: Option<Result<Vec<Worktree>, String>>,
     pub sel: usize,
     pub busy: bool,
@@ -265,11 +272,19 @@ pub(super) struct WtList {
 
 impl Workspace {
     /// The setup dialog for a new session in `project` (picker Enter, `▾ New session…`). Lists branches off-thread.
-    pub(super) fn open_setup(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// `group`: the own group it opens in.
+    pub(super) fn open_setup(
+        &mut self,
+        project: PathBuf,
+        group: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
         let p = self.projects.get(&project).cloned().unwrap_or_default();
         let prefix = projects::prefix_index(p.branch_prefix.as_deref());
         let mut setup = Setup::new(project.clone(), p.auto_claude, prefix, self.settings.name_with_claude);
+        setup.group = group;
         setup.derive(p.worktrees_dir.as_deref());
         self.modal = Some(Modal::Setup(Box::new(setup)));
         cx.spawn(async move |this, cx| {
@@ -288,7 +303,13 @@ impl Workspace {
 
     /// The setup dialog for a new session in the host's project `dir`; the host answers with its branches and
     /// defaults (`remote_project`).
-    pub(super) fn open_remote_setup(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_remote_setup(
+        &mut self,
+        dir: String,
+        group: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((client, dest)) = self.remote.as_ref().and_then(|r| Some((r.client.clone()?, r.name.clone()))) else {
             return;
         };
@@ -296,6 +317,7 @@ impl Workspace {
         let naming = self.settings.name_with_claude;
         let mut setup = Setup::new(PathBuf::from(&dir), false, projects::prefix_index(None), naming);
         setup.host = Some(dest);
+        setup.group = group;
         self.modal = Some(Modal::Setup(Box::new(setup)));
         client.send(&crate::remote::Msg::Project(dir));
         window.focus(&self.focus, cx);
@@ -341,7 +363,7 @@ impl Workspace {
 
     /// `DIRIGENT_PERF_SETUP`: the dialog in worktree mode with `prompt` typed into First prompt.
     pub(super) fn perf_setup(&mut self, project: PathBuf, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_setup(project, window, cx);
+        self.open_setup(project, None, window, cx);
         if let Some(Modal::Setup(s)) = &mut self.modal {
             s.worktree = true;
             s.claude = true;
@@ -609,7 +631,7 @@ impl Workspace {
         let Some(Modal::Setup(s)) = &mut self.modal else { return };
         let name = Some(s.name.text.trim().to_string()).filter(|n| !n.is_empty());
         let prompt = Some(s.prompt.text.trim().to_string()).filter(|p| s.claude && !p.is_empty());
-        let project = s.project.clone();
+        let (project, group) = (s.project.clone(), s.group);
         if s.host.is_some() {
             let base = s.bases().get(s.base_sel).cloned();
             if s.worktree && base.is_none() {
@@ -624,7 +646,7 @@ impl Workspace {
             s.busy = true;
             s.error = None;
             let dir = project.to_string_lossy().into_owned();
-            let q = crate::remote::NewReq { dir, name, claude: s.claude, prompt, worktree };
+            let q = crate::remote::NewReq { dir, name, claude: s.claude, prompt, worktree, group };
             client.send(&crate::remote::Msg::Create(q));
             return cx.notify();
         }
@@ -637,6 +659,7 @@ impl Workspace {
                 project: Some(project.clone()),
                 resume: None,
                 args: Vec::new(),
+                group,
             };
             self.modal = None;
             self.new_session_with(project, opts, window, cx);
@@ -671,6 +694,7 @@ impl Workspace {
                         project: Some(project),
                         resume: None,
                         args: Vec::new(),
+                        group,
                     };
                     w.new_session_with(path, opts, window, cx);
                 }
@@ -703,6 +727,7 @@ impl Workspace {
             main,
             branch: branch.clone(),
             tab,
+            group: None,
             state: None,
             understand: false,
             delete_branch: false,
@@ -792,11 +817,13 @@ impl Workspace {
             let _ = this.update_in(cx, |w, window, cx| {
                 match result {
                     Ok(()) => {
-                        let reopen =
-                            matches!(&w.modal, Some(Modal::CloseWorktree(c)) if c.tab.is_none()).then(|| main.clone());
+                        let reopen = match &w.modal {
+                            Some(Modal::CloseWorktree(c)) if c.tab.is_none() => Some(c.group),
+                            _ => None,
+                        };
                         w.close_modal(window, cx);
-                        if let Some(main) = reopen {
-                            w.open_worktrees(main, window, cx);
+                        if let Some(group) = reopen {
+                            w.open_worktrees(main, group, window, cx);
                         }
                     }
                     Err(e) => {
@@ -814,9 +841,16 @@ impl Workspace {
     }
 
     /// The project's worktrees (`git worktree list`, also ones made outside the app).
-    pub(super) fn open_worktrees(&mut self, main: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_worktrees(
+        &mut self,
+        main: PathBuf,
+        group: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
-        self.modal = Some(Modal::Worktrees(Box::new(WtList { main: main.clone(), list: None, sel: 0, busy: false })));
+        let list = WtList { main: main.clone(), group, list: None, sel: 0, busy: false };
+        self.modal = Some(Modal::Worktrees(Box::new(list)));
         self.reload_worktrees(main, cx);
         window.focus(&self.focus, cx);
         cx.notify();
@@ -869,8 +903,9 @@ impl Workspace {
 
     pub(super) fn worktree_open(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((main, w)) = self.worktree_row(i).filter(|(_, w)| !w.prunable) else { return };
+        let group = if let Some(Modal::Worktrees(l)) = &self.modal { l.group } else { None };
         self.modal = None;
-        self.new_session_with(w.path, SessionOpts { project: Some(main), ..Default::default() }, window, cx);
+        self.new_session_with(w.path, SessionOpts { project: Some(main), group, ..Default::default() }, window, cx);
     }
 
     pub(super) fn worktree_remove_ask(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -878,7 +913,11 @@ impl Workspace {
         if self.tabs.iter().any(|t| t.repo == TabRepo::Repo(w.path.clone())) {
             return; // open sessions there: close them first (each asks)
         }
+        let group = if let Some(Modal::Worktrees(l)) = &self.modal { l.group } else { None };
         self.ask_close_worktree(w.path, main, w.branch, None, window, cx);
+        if let Some(Modal::CloseWorktree(c)) = &mut self.modal {
+            c.group = group;
+        }
     }
 
     pub(super) fn worktrees_prune(&mut self, cx: &mut Context<Self>) {

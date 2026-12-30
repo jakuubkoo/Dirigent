@@ -237,8 +237,11 @@ In the app, Ctrl+Shift+T opens the project picker: type to search your projects,
 completion. Enter opens the setup dialog (name, shared directory or a new worktree, start claude with a first
 prompt); Ctrl+Enter opens a session at once. Hover a sidebar group for `+` (new session there) and `⋯` (pin, rename,
 defaults, worktrees). Right click a session (or Shift+F10 / the Menu key) for rename, close, restart, duplicate,
-resume, mark as read, copy path, open folder and forget the agent's files; drag sessions to reorder them within their
-group.
+resume, mark as read, copy path, open folder and forget the agent's files; drag sessions to reorder them.
+
+Each project has its group. To split one project's sessions, `⋯` → Duplicate group… adds another group for it; New
+group… under the list makes one for sessions of any project. Drag a session onto a group, or right click it → Move to
+group…. Removing a group closes nothing: its sessions go back to their projects' groups.
 
 ## Shortcuts
 
