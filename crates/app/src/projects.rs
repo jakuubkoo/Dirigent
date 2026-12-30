@@ -87,6 +87,21 @@ impl Project {
     }
 }
 
+/// A group the user added to the Sessions list, besides the ones its projects have.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OwnGroup {
+    pub id: u64,
+    pub name: String,
+    /// A second group for this project (only its sessions); None: for sessions of any project.
+    #[serde(default)]
+    pub project: Option<PathBuf>,
+    /// Index into the theme's project palette.
+    #[serde(default)]
+    pub color: u8,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Projects(pub Vec<Project>);
 
@@ -104,7 +119,7 @@ impl Projects {
         match self.get_mut(root) {
             Some(p) => p.last_used = p.last_used.max(now),
             None => {
-                let color = Some(self.next_color());
+                let color = Some(self.next_color(&[]));
                 self.0.push(Project { root: root.to_path_buf(), last_used: now, color, ..Default::default() });
                 if self.0.len() > MAX_PROJECTS
                     && let Some(oldest) = self
@@ -121,16 +136,18 @@ impl Projects {
         }
     }
 
-    /// The palette index fewest projects use (the lowest on a tie): two projects share a color only past 8.
-    pub fn next_color(&self) -> u8 {
-        (0..COLORS).min_by_key(|&c| self.0.iter().filter(|p| p.color == Some(c)).count()).unwrap_or(0)
+    /// The palette index fewest projects and `groups` use (the lowest on a tie).
+    pub fn next_color(&self, groups: &[OwnGroup]) -> u8 {
+        let used =
+            |c| self.0.iter().filter(|p| p.color == Some(c)).count() + groups.iter().filter(|g| g.color == c).count();
+        (0..COLORS).min_by_key(|&c| used(c)).unwrap_or(0)
     }
 
     /// Projects from older state files get a color, in list order.
     pub fn fill_colors(&mut self) {
         for i in 0..self.0.len() {
             if self.0[i].color.is_none() {
-                self.0[i].color = Some(self.next_color());
+                self.0[i].color = Some(self.next_color(&[]));
             }
         }
     }
@@ -549,6 +566,8 @@ mod tests {
         ps.0[1].color = Some(0); // picked by hand: 1 is free again
         ps.touch(Path::new("/r/new"), 10);
         assert_eq!(ps.0.last().unwrap().color, Some(1));
+        let group = OwnGroup { id: 1, name: "g".into(), project: None, color: 1, collapsed: false };
+        assert_eq!((ps.next_color(&[]), ps.next_color(&[group])), (1, 2), "own groups count, too");
         let mut old = Projects(vec![p("/a", 0, false), p("/b", 0, false)]);
         old.fill_colors();
         assert_eq!((old.0[0].color, old.0[1].color), (Some(0), Some(1)));

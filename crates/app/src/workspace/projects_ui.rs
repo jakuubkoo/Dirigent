@@ -21,6 +21,8 @@ pub(super) struct Picker {
     /// Path mode: the listed directory and its subdirectory names (read off-thread, once per directory).
     listing: Option<(PathBuf, Vec<String>)>,
     pub error: Option<String>,
+    /// The own group the session opens in.
+    group: Option<u64>,
     /// Picking a project for History (the Command Center with no session open), not a new session.
     for_history: bool,
     /// Windows: the installed WSL distros (listed off-thread when the picker opens), offered as rows.
@@ -84,12 +86,17 @@ pub(super) struct Menu {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum MenuKind {
-    /// ▾: New session / with claude.
-    New,
+    /// ▾: New session / with claude; in this own group.
+    New(Option<u64>),
     /// ⋯: pin, rename, color, defaults, remove.
     Project,
     /// ⋯ → Color…: the theme's project palette.
     ProjectColor,
+    /// An own group's ⋯ (root = its project, empty: for any).
+    Group(u64),
+    GroupColor(u64),
+    /// A session's "Move to group…": the tab id.
+    MoveTo(usize),
     /// Right click / Shift+F10 on a session row: the tab id.
     Session(usize),
     /// A terminal's context menu: its view (the session's own shell or an extra one).
@@ -131,14 +138,27 @@ fn menu_step(sel: Option<usize>, n: usize, down: bool) -> Option<usize> {
 
 const PAGE: usize = 10;
 
+const DUPLICATE_GROUP: Item = (
+    "duplicate",
+    SharedString::new_static("Duplicate group…"),
+    "Another group for this project's sessions, to keep different work apart",
+);
+
 impl Workspace {
     /// Ctrl+Shift+T / the title-bar `+`: the picker, listing projects at once (no IO: all in memory).
     pub(super) fn open_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_picker(false, window, cx);
+        self.open_picker(false, None, window, cx);
     }
 
-    /// The picker; `for_history`: Enter opens the chosen project's History instead of a session.
-    pub(super) fn open_picker(&mut self, for_history: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// The picker; `for_history`: Enter opens the chosen project's History instead of a session. `group`: the own
+    /// group the session opens in.
+    pub(super) fn open_picker(
+        &mut self,
+        for_history: bool,
+        group: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
         let picker = Picker {
             edit: LineEdit::new(""),
@@ -148,6 +168,7 @@ impl Workspace {
             scroll: UniformListScrollHandle::new(),
             listing: None,
             error: None,
+            group,
             for_history,
             distros: Vec::new(),
             history: HashMap::new(),
@@ -376,7 +397,7 @@ impl Workspace {
         let cwd = self.picker_cwd();
         let Some(Modal::Picker(p)) = &mut self.modal else { return };
         let claude = (p.claude || shift).then_some(true);
-        let for_history = p.for_history;
+        let (for_history, group) = (p.for_history, p.group);
         let dir = match p.rows.get(ix.unwrap_or(p.sel)) {
             Some(PickRow::Project { root, .. }) => root.clone(),
             Some(PickRow::Dir { path, .. }) => path.clone(),
@@ -384,7 +405,7 @@ impl Workspace {
                 let (root, entry) = (root.clone(), entry.clone());
                 let (running, busy) =
                     p.history.get(&root).map_or_else(Default::default, |r| (r.running.clone(), r.busy));
-                self.resume_entry(root, entry, &running, busy, window, cx);
+                self.resume_entry(root, group, entry, &running, busy, window, cx);
                 return;
             }
             Some(PickRow::Distro(d)) => {
@@ -405,12 +426,12 @@ impl Workspace {
                     let ok = ok.await;
                     let _ = this.update_in(cx, |w, window, cx| {
                         if ok && for_history {
-                            w.open_history(typed, window, cx);
+                            w.open_history(typed, None, window, cx);
                         } else if ok && !direct {
-                            w.open_setup(typed, window, cx);
+                            w.open_setup(typed, group, window, cx);
                         } else if ok {
                             w.modal = None;
-                            w.new_session(typed, claude, window, cx);
+                            w.new_session_with(typed, SessionOpts { claude, group, ..Default::default() }, window, cx);
                         } else if let Some(Modal::Picker(p)) = &mut w.modal {
                             p.error = Some(format!("Not a directory: {}", typed.display()));
                             cx.notify();
@@ -423,13 +444,13 @@ impl Workspace {
             None => return,
         };
         if for_history {
-            return self.open_history(dir, window, cx);
+            return self.open_history(dir, None, window, cx);
         }
         if !direct {
-            return self.open_setup(dir, window, cx);
+            return self.open_setup(dir, group, window, cx);
         }
         self.modal = None;
-        self.new_session(dir, claude, window, cx);
+        self.new_session_with(dir, SessionOpts { claude, group, ..Default::default() }, window, cx);
         cx.notify();
     }
 
@@ -480,7 +501,7 @@ impl Workspace {
     /// The open menu's items (the same list is drawn and walked by the keyboard).
     fn menu_items(&self, menu: &Menu, cx: &gpui::App) -> Vec<Item> {
         match menu.kind {
-            MenuKind::New => vec![
+            MenuKind::New(_) => vec![
                 ("setup", "New session…".into(), "Name it, or give it its own git worktree"),
                 ("new", "New session".into(), ""),
                 ("claude", "New session with claude".into(), ""),
@@ -495,6 +516,7 @@ impl Workspace {
                     },
                     ("rename", "Rename…".into(), "The name shown in the sidebar and the picker"),
                     ("color", "Color…".into(), "The dot by its name and its sessions' branch icons"),
+                    DUPLICATE_GROUP,
                     ("defaults", "Defaults…".into(), "Start claude, its flags, worktree setup command and location"),
                     ("worktrees", "Worktrees…".into(), "List, open or clean up this repo's git worktrees"),
                     ("history", "History…".into(), "Past Claude sessions started here: search, resume"),
@@ -508,8 +530,37 @@ impl Workspace {
                 }
                 v
             }
-            MenuKind::ProjectColor => {
-                let cur = self.projects.get(&menu.root).and_then(|p| p.color);
+            MenuKind::Group(_) => {
+                let mut v: Vec<Item> = vec![
+                    ("rename", "Rename…".into(), "The name shown in the sidebar"),
+                    ("color", "Color…".into(), "The dot by its name"),
+                ];
+                if menu.root != Path::new("") {
+                    v.extend([
+                        DUPLICATE_GROUP,
+                        ("defaults", "Project defaults…".into(), "Shared by all groups of this project"),
+                        ("worktrees", "Worktrees…".into(), "List, open or clean up this repo's git worktrees"),
+                        ("history", "History…".into(), "Past Claude sessions started here: search, resume"),
+                    ]);
+                }
+                v.push((
+                    "remove",
+                    "Remove group".into(),
+                    "Its sessions stay open and go back to their projects' groups",
+                ));
+                v
+            }
+            MenuKind::MoveTo(id) => {
+                let Some(i) = self.tab_idx(id) else { return Vec::new() };
+                let cur = self.group_key(i);
+                let hint = |k: &GroupKey| if *k == cur { "current" } else { "" };
+                self.move_targets(i).iter().map(|k| ("move_to", self.group_label(k).0.into(), hint(k))).collect()
+            }
+            MenuKind::ProjectColor | MenuKind::GroupColor(_) => {
+                let cur = match menu.kind {
+                    MenuKind::GroupColor(id) => self.own_group(id).map(|g| g.color),
+                    _ => self.projects.get(&menu.root).and_then(|p| p.color),
+                };
                 COLORS
                     .iter()
                     .enumerate()
@@ -553,6 +604,9 @@ impl Workspace {
                         ("auto-name", "Reset to automatic name".into(), "Use Claude's title or the first prompt"),
                     );
                 }
+                if self.move_targets(i).len() > 1 {
+                    v.push(("move", "Move to group…".into(), ""));
+                }
                 if resumable {
                     v.push(("resume", "Resume Claude session".into(), ""));
                 }
@@ -587,9 +641,9 @@ impl Workspace {
                 }
             }
             "enter" => {
-                let action = menu.sel.and_then(|s| self.menu_items(menu, cx).get(s).map(|i| i.0));
-                if let Some(action) = action {
-                    return self.menu_action(action, window, cx);
+                let picked = menu.sel.and_then(|s| Some((s, self.menu_items(menu, cx).get(s)?.0)));
+                if let Some((n, action)) = picked {
+                    return self.menu_action(n, action, window, cx);
                 }
             }
             _ => return,
@@ -597,7 +651,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn menu_action(&mut self, action: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    /// `n`: the item's place in the menu.
+    fn menu_action(&mut self, n: usize, action: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.menu.take() else { return };
         let root = menu.root;
         if let MenuKind::Terminal(id) = menu.kind {
@@ -621,6 +676,22 @@ impl Workspace {
             }
             return cx.notify();
         }
+        if let MenuKind::GroupColor(id) = menu.kind {
+            let ix = COLORS.iter().position(|(a, _)| *a == action);
+            if let (Some(ix), Some(g)) = (ix, self.own_groups.iter_mut().find(|g| g.id == id)) {
+                g.color = ix as u8;
+                self.mark_dirty(cx);
+            }
+            return cx.notify();
+        }
+        if let MenuKind::MoveTo(id) = menu.kind {
+            if let Some(i) = self.tab_idx(id)
+                && let Some(to) = self.move_targets(i).get(n)
+            {
+                self.move_session(i, to, None, cx);
+            }
+            return cx.notify();
+        }
         if let MenuKind::ProjectColor = menu.kind {
             if let Some(ix) = COLORS.iter().position(|(a, _)| *a == action) {
                 if self.projects.get(&root).is_none() {
@@ -634,25 +705,33 @@ impl Workspace {
             return cx.notify();
         }
         if let MenuKind::Session(id) = menu.kind {
-            if let Some(i) = self.tab_idx(id) {
+            if action == "move" {
+                // The groups open where the menu was; opened by keyboard, it stays there.
+                let (kind, sel) = (MenuKind::MoveTo(id), menu.sel.map(|_| 0));
+                self.menu = Some(Menu { root, kind, at: menu.at, target: menu.target, sel });
+            } else if let Some(i) = self.tab_idx(id) {
                 self.session_action(i, action, root, window, cx);
             }
             return cx.notify();
         }
+        let group = match menu.kind {
+            MenuKind::Group(id) => Some(id),
+            MenuKind::New(group) => group,
+            _ => None,
+        };
         match action {
             // The palette opens where the menu was.
             "color" => {
-                self.menu =
-                    Some(Menu { root, kind: MenuKind::ProjectColor, at: menu.at, target: menu.target, sel: None })
+                let kind = group.map_or(MenuKind::ProjectColor, MenuKind::GroupColor);
+                self.menu = Some(Menu { root, kind, at: menu.at, target: menu.target, sel: None })
             }
-            "setup" => self.open_setup(root, window, cx),
-            "worktrees" => self.open_worktrees(root, window, cx),
-            "history" => self.open_history(root, window, cx),
-            "new" => {
-                self.new_session(root, Some(false), window, cx);
-            }
-            "claude" => {
-                self.new_session(root, Some(true), window, cx);
+            "duplicate" => self.ask_new_group(Some(root), window, cx),
+            "setup" => self.open_setup(root, group, window, cx),
+            "worktrees" => self.open_worktrees(root, group, window, cx),
+            "history" => self.open_history(root, group, window, cx),
+            "new" | "claude" => {
+                let opts = SessionOpts { claude: Some(action == "claude"), group, ..Default::default() };
+                self.new_session_with(root, opts, window, cx);
             }
             "pin" => {
                 if self.projects.get(&root).is_none() {
@@ -665,11 +744,16 @@ impl Workspace {
             }
             "rename" => {
                 // Prefilled with what is shown now (fix a typo, or clear it for the folder name).
-                let name =
-                    self.projects.get(&root).map(|p| p.display()).unwrap_or_else(|| {
-                        root.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-                    });
-                self.modal = Some(Modal::ProjectRename { root, edit: LineEdit::new(name) });
+                self.modal = Some(match group {
+                    Some(id) => {
+                        let edit = LineEdit::new(self.group_label(&GroupKey::Own(id)).0);
+                        Modal::GroupName { group, project: None, edit }
+                    }
+                    None => {
+                        let edit = LineEdit::new(self.project_name(&root));
+                        Modal::ProjectRename { root, edit }
+                    }
+                });
                 window.focus(&self.focus, cx);
             }
             "defaults" => {
@@ -685,6 +769,7 @@ impl Workspace {
                 })));
                 window.focus(&self.focus, cx);
             }
+            "remove" if group.is_some() => self.remove_group(group.unwrap_or_default(), cx),
             "remove" => {
                 self.projects.remove(&root);
                 self.mark_dirty(cx);
@@ -714,13 +799,15 @@ impl Workspace {
     }
 
     /// The group header's `+`: the setup dialog (Shift: a session right away per the project's default), or a
-    /// session per the setting (Shift: the other claude choice).
-    pub(super) fn group_plus(&mut self, root: PathBuf, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// session per the setting (Shift: the other claude choice). A group for any project asks for the project first.
+    pub(super) fn group_plus(&mut self, key: &GroupKey, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let group = key.own();
+        let Some(root) = self.group_root(key) else { return self.open_picker(false, group, window, cx) };
         let project_default = self.projects.get(&root).is_some_and(|p| p.auto_claude);
         let Some(claude) = self.settings.plus_opens.claude(project_default, shift) else {
-            return self.open_setup(root, window, cx);
+            return self.open_setup(root, group, window, cx);
         };
-        self.new_session(root, Some(claude), window, cx);
+        self.new_session_with(root, SessionOpts { claude: Some(claude), group, ..Default::default() }, window, cx);
     }
 
     /// The dropdown (deferred: drawn above everything) and, below it, a full-window layer that closes it on any
@@ -730,7 +817,8 @@ impl Workspace {
         let t = theme::get();
         let (items, sel) = (self.menu_items(menu, cx), menu.sel);
         let swatch = |action: &str| {
-            let ix = COLORS.iter().position(|(a, _)| *a == action).filter(|_| menu.kind == MenuKind::ProjectColor)?;
+            let ix = COLORS.iter().position(|(a, _)| *a == action);
+            let ix = ix.filter(|_| matches!(menu.kind, MenuKind::ProjectColor | MenuKind::GroupColor(_)))?;
             Some(div().flex_none().size(z(10.)).rounded_full().bg(theme::project_color(ix)))
         };
         let card = div()
@@ -751,7 +839,7 @@ impl Workspace {
                 let shortcut = hint.starts_with("Ctrl");
                 let disabled = action.is_empty();
                 div()
-                    .id(if disabled { "menu-note" } else { action })
+                    .id(("menu-item", n))
                     .mx(z(space::XS))
                     .px(z(space::SM))
                     .h(z(26.))
@@ -766,7 +854,7 @@ impl Workspace {
                             .text_color(if action == "remove" { t.state.error } else { t.text.primary })
                             .hover(|s| s.bg(t.bg.hover))
                             .on_click(
-                                cx.listener(move |w, _: &ClickEvent, window, cx| w.menu_action(action, window, cx)),
+                                cx.listener(move |w, _: &ClickEvent, window, cx| w.menu_action(n, action, window, cx)),
                             )
                     })
                     .children(swatch(action))

@@ -24,6 +24,8 @@ const RECENT_SECS: i64 = 120;
 
 pub(super) struct History {
     root: PathBuf,
+    /// The own group a resumed session opens in.
+    group: Option<u64>,
     pub edit: LineEdit,
     /// Where its worktrees go (sessions there count as the project's).
     worktrees: PathBuf,
@@ -91,12 +93,19 @@ pub(super) fn list_history(
 impl Workspace {
     /// The project menu's History… / the Command Center's "Claude: Session history…": lists at once with a note, the
     /// transcripts are read off the UI thread (cached per file version for the app's lifetime).
-    pub(super) fn open_history(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_history(
+        &mut self,
+        root: PathBuf,
+        group: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
         let wt_dir = self.projects.get(&root).and_then(|p| p.worktrees_dir.clone());
         let worktrees = projects::worktrees_base(&root, wt_dir.as_deref());
         self.modal = Some(Modal::History(Box::new(History {
             root: root.clone(),
+            group,
             worktrees: worktrees.clone(),
             edit: LineEdit::new(""),
             all: None,
@@ -127,12 +136,12 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The Command Center's "Claude: Session history…": the active session's project (its sidebar group); with no
+    /// The Command Center's "Claude: Session history…": the active session's project; with no
     /// session open, the project picker first.
     pub(super) fn history_of_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.tabs.get(self.active) else { return self.open_picker(true, window, cx) };
-        let root = self.tab_group(self.active).unwrap_or_else(|| t.cwd.clone());
-        self.open_history(root, window, cx);
+        let Some(t) = self.tabs.get(self.active) else { return self.open_picker(true, None, window, cx) };
+        let root = self.tab_project(self.active).unwrap_or_else(|| t.cwd.clone());
+        self.open_history(root, self.group_key(self.active).own(), window, cx);
     }
 
     /// Rows for the query: newest first when empty, else by match score (title over prompt), ties newest first.
@@ -191,16 +200,18 @@ impl Workspace {
         let Some(e) = h.rows.get(ix.unwrap_or(h.sel)).and_then(|r| h.all.as_ref().map(|a| a[r.ix].clone())) else {
             return;
         };
-        let (root, running) = (h.root.clone(), h.running.clone());
+        let (root, group, running) = (h.root.clone(), h.group, h.running.clone());
         let in_project = running.in_project(&h.root, &h.worktrees);
-        self.resume_entry(root, e, &running, in_project, window, cx);
+        self.resume_entry(root, group, e, &running, in_project, window, cx);
     }
 
     /// Resumes a past session (History, the project picker): switches to the tab that has it, asks first when a
     /// claude elsewhere may run it, else a new tab in the directory it was started in.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resume_entry(
         &mut self,
         root: PathBuf,
+        group: Option<u64>,
         e: Entry,
         running: &crate::history::Running,
         in_project: bool,
@@ -231,11 +242,11 @@ impl Workspace {
                 files: Vec::new(),
                 ok: "Resume anyway",
                 danger: true,
-                then: Then::Resume { dir, id: e.id, project: root },
+                then: Then::Resume { dir, id: e.id, project: root, group },
             });
             window.focus(&self.focus, cx);
         } else {
-            self.resume_new(dir, e.id, root, window, cx);
+            self.resume_new(dir, e.id, root, group, window, cx);
         }
         cx.notify();
     }
@@ -246,10 +257,11 @@ impl Workspace {
         dir: PathBuf,
         id: String,
         project: PathBuf,
+        group: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let opts = SessionOpts { resume: Some(id), project: Some(project), ..Default::default() };
+        let opts = SessionOpts { resume: Some(id), project: Some(project), group, ..Default::default() };
         self.new_session_with(dir, opts, window, cx);
     }
 
