@@ -92,13 +92,11 @@ pub fn window_controls(window: &Window) -> impl IntoElement {
             d.child(button("maximize", glyph, t.bg.hover).on_click(|_, window, _| toggle_maximize(window)))
         })
         .child(button("close", icon::CLOSE, t.danger_hover).on_click(|_, window, cx| {
-            // `remove_window` skips the should-close hook: ask about unsaved editor edits here.
-            if let Some(Some(ws)) = window.root::<crate::workspace::Workspace>()
-                && ws.update(cx, |w, cx| w.ask_before_quit(window, cx))
-            {
-                return;
+            // `remove_window` skips the should-close hook: ask what it asks here.
+            let ws = window.root::<crate::workspace::Workspace>().flatten();
+            if ws.is_none_or(|ws| ws.update(cx, |w, cx| w.close_window(window, cx))) {
+                window.remove_window();
             }
-            window.remove_window();
         }))
 }
 

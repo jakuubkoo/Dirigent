@@ -221,12 +221,18 @@ impl Workspace {
         let (exact, recent) = (running.sessions.contains(&e.id), now_secs() - e.modified < RECENT_SECS);
         self.modal = None;
         let dir = if e.cwd_exists { e.cwd.clone() } else { root.clone() };
-        if let Some(i) = self.held_by(&e.id) {
-            if self.agent_running(i, cx) {
-                self.activate(i, window, cx);
-            } else {
-                self.resume_one(i, window, cx);
-            }
+        let id = e.id.clone();
+        if self.show_held(&e.id, window, cx) {
+        } else if crate::windows::ask_other(
+            self.window_id(),
+            |w, _| w.held_by(&e.id).is_some(),
+            move |w, window, cx| {
+                w.show_held(&id, window, cx);
+                window.activate_window();
+            },
+            cx,
+        ) {
+            // open in another window: shown there
         } else if exact || recent {
             let why = if exact {
                 "A claude outside Dirigent runs this session (its command line names it)."
@@ -263,6 +269,17 @@ impl Workspace {
     ) {
         let opts = SessionOpts { resume: Some(id), project: Some(project), group, ..Default::default() };
         self.new_session_with(dir, opts, window, cx);
+    }
+
+    /// Shows the session here that has claude session `id`, resumed if its claude ended; false: none has it.
+    fn show_held(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.held_by(id) else { return false };
+        if self.agent_running(i, cx) {
+            self.activate(i, window, cx);
+        } else {
+            self.resume_one(i, window, cx);
+        }
+        true
     }
 
     /// The tab whose claude session this is.
@@ -377,7 +394,8 @@ impl Workspace {
         let t = theme::get();
         let row = &h.rows[i];
         let Some(e) = h.all.as_ref().map(|a| &a[row.ix]) else { return div().into_any_element() };
-        let open = self.held_by(&e.id).is_some();
+        let open = self.held_by(&e.id).is_some()
+            || crate::windows::any_other(self.window_id(), cx, |w| w.held_by(&e.id).is_some());
         let elsewhere = !open && (h.running.sessions.contains(&e.id) || now - e.modified < RECENT_SECS);
         let styled = |text: &str, hl: &[usize]| {
             let ranges: Vec<_> = hl

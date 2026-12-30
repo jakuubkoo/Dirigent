@@ -38,6 +38,9 @@ pub struct State {
     /// The other hosts connected at the same time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_more: Vec<String>,
+    /// The other windows that were open; the fields above are the one used last (older builds open only that one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WindowTabs>,
     /// Hosts connected to before, the latest first (Remote: Connect… offers them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_hosts: Vec<String>,
@@ -66,10 +69,42 @@ impl Default for State {
             comments: Vec::new(),
             remote: None,
             remote_more: Vec::new(),
+            windows: Vec::new(),
             remote_hosts: Vec::new(),
             remote_names: Default::default(),
             remote_projects: Default::default(),
         }
+    }
+}
+
+/// What of `State` each window has for itself.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct WindowTabs {
+    pub tabs: Vec<TabState>,
+    #[serde(default)]
+    pub active: usize,
+    pub sidebar: SidebarState,
+    #[serde(default)]
+    pub git_panel: PanelState,
+    #[serde(default)]
+    pub window: Option<WindowState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_more: Vec<String>,
+}
+
+impl State {
+    pub fn into_window(self) -> WindowTabs {
+        let State { tabs, active, sidebar, git_panel, window, remote, remote_more, .. } = self;
+        WindowTabs { tabs, active, sidebar, git_panel, window, remote, remote_more }
+    }
+
+    /// This state with `w`'s sessions and layout.
+    pub fn with_window(&self, w: WindowTabs) -> State {
+        let WindowTabs { tabs, active, sidebar, git_panel, window, remote, remote_more } = w;
+        let windows = Vec::new();
+        State { tabs, active, sidebar, git_panel, window, remote, remote_more, windows, ..self.clone() }
     }
 }
 
@@ -465,6 +500,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load(&p).git_panel, PanelState { width: 280., open: false, ..PanelState::default() });
+    }
+
+    #[test]
+    fn other_windows_are_saved_beside_the_last_used_one() {
+        let (main, mut second) = (sample(), sample());
+        second.tabs[0].name = "second".into();
+        second.sidebar.open = !main.sidebar.open;
+        let saved = State { windows: vec![second.clone().into_window()], ..main.clone() };
+        let p = std::env::temp_dir().join(format!("dirigent-windows-{}.json", std::process::id()));
+        save(&p, &saved).unwrap();
+        let mut back = load(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(back, saved);
+        let w = back.windows.remove(0);
+        assert_eq!(back, main, "an older build sees the window used last");
+        assert_eq!(back.with_window(w), second, "projects, groups and the like are the app's");
     }
 
     #[test]

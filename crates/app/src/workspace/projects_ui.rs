@@ -296,7 +296,9 @@ impl Workspace {
             if !q.is_empty() {
                 scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s)); // stable: pinned / recent order breaks ties
             }
-            let held: Vec<String> = self.tabs.iter().filter_map(|t| t.claude_session.clone()).collect();
+            let ids = |w: &Self| w.tabs.iter().filter_map(|t| t.claude_session.clone()).collect::<Vec<_>>();
+            let mut held = ids(self);
+            held.extend(crate::windows::in_others(self.window_id(), cx, ids));
             let Some(Modal::Picker(p)) = &mut self.modal else { return };
             p.rows.clear();
             for (_, row) in scored {
@@ -607,6 +609,13 @@ impl Workspace {
                 if self.move_targets(i).len() > 1 {
                     v.push(("move", "Move to group…".into(), ""));
                 }
+                // A window's only session would leave an empty one behind.
+                if self.tabs.len() > 1 {
+                    v.push(("new-window", "Move to new window".into(), "or drag it out of this one"));
+                }
+                if crate::windows::others(self.window_id(), cx) {
+                    v.push(("other-window", "Move to other window".into(), "the one used last"));
+                }
                 if resumable {
                     v.push(("resume", "Resume Claude session".into(), ""));
                 }
@@ -788,6 +797,8 @@ impl Workspace {
             "duplicate" => self.duplicate(i, window, cx),
             "resume" => self.resume_one(i, window, cx),
             "read" => self.mark_read(i, cx),
+            "new-window" => self.move_to_window(i, crate::windows::To::New(None), cx),
+            "other-window" => self.move_to_window(i, crate::windows::To::Other, cx),
             "copy" => cx.write_to_clipboard(gpui::ClipboardItem::new_string(dir.display().to_string())),
             "open" => open_folder(dir),
             "forget" => {

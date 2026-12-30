@@ -958,6 +958,18 @@ pub enum HostReq {
     Resize(u64, u16, u16),
 }
 
+impl HostReq {
+    /// The session it is about.
+    pub fn session(&self) -> Option<u64> {
+        use HostReq::*;
+        match self {
+            Changes(id, _) | Close(id) | Rename(id, _) | PasteFile(id, _) | Banner(id, _) => Some(*id),
+            Root(id, _) | Viewer(id, _) | Resize(id, ..) => Some(*id),
+            List(_) | Limits(_) | New(..) | Defaults(..) | Create(..) => None,
+        }
+    }
+}
+
 /// Whether other machines may attach (Settings → Remote).
 pub struct Gate {
     open: AtomicBool,

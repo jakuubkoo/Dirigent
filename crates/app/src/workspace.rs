@@ -80,7 +80,6 @@ actions!(
 const DIVIDER: f32 = 4.;
 const COLLAPSED: f32 = 14.;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
-const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// The second option of claude's folder trust dialog (2.1.318), answered when we start claude in a new session.
 const TRUST_PROMPT: &str = "Yes, I trust this folder";
 
@@ -265,6 +264,10 @@ enum Modal {
     Branches(Box<branches_ui::Branches>),
     /// A project's past Claude sessions.
     History(Box<history_ui::History>),
+    /// Closing a window with sessions while another one is open: move or close them; `remember`: "Don't ask again".
+    CloseWindow {
+        remember: bool,
+    },
     /// "Discard …?" / "Commit … files of this agent?" before a git write; `ok` is the action button's label.
     Confirm {
         title: String,
@@ -274,18 +277,6 @@ enum Modal {
         danger: bool,
         then: Then,
     },
-}
-
-/// Closing the window (title-bar x, the compositor) drops the workspace before `on_app_quit` runs, and with it the
-/// throttled save task: a change from the last 500 ms would be lost. Save it here.
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        if self.save_pending
-            && let Err(e) = persist::save(&self.state_path, &self.snapshot())
-        {
-            eprintln!("dirigent: saving state failed: {e}");
-        }
-    }
 }
 
 /// A project's file list and whether it hit the index cap.
@@ -360,6 +351,10 @@ enum Leave {
     /// What drops the connected host's open file (another one opened there, a disconnect).
     Host(Box<HostThen>),
     Quit,
+    /// Close this window only; `keep`: its sessions (with their files) move to another one.
+    Window {
+        keep: bool,
+    },
     /// An update that waited for the unsaved edits (`Phase::Ready`).
     Update(crate::update::Version, Option<PathBuf>),
 }
@@ -565,7 +560,7 @@ pub struct Workspace {
     pub(crate) window: gpui::AnyWindowHandle,
     tabs: Vec<Tab>,
     active: usize,
-    next_id: usize,
+    next_id: std::rc::Rc<std::cell::Cell<usize>>,
     metrics: Metrics,
     focus: FocusHandle,
     /// Left and right dock (`Dock::ix`). Widths at 100 % zoom (drawn ×zoom, so docks scale with everything else).
@@ -587,9 +582,8 @@ pub struct Workspace {
     /// Left button went down on the title bar; the first move with it held starts a compositor move.
     title_pressed: bool,
     window_title: String,
-    /// Claude Code hooks/statusLine receiver; None if the runtime dir/socket couldn't be set up.
-    agents: Option<Hub>,
-    _agent_task: Option<Task<()>>,
+    /// `windows::Shared`'s, from here on where nothing else is said.
+    agents: Option<std::rc::Rc<Hub>>,
     /// Re-renders the limits countdown at the next minute boundary; only while limits are known and the window is
     /// visible.
     _minute: Option<Task<()>>,
@@ -598,12 +592,9 @@ pub struct Workspace {
     headless: bool,
     /// The window has keyboard focus (desktop notifications skip what you're looking at).
     window_active: bool,
-    notifier: Box<dyn notify::Notifier>,
-    /// Files each tab's agent changed (sidebar summary, Changes filter, tree marks).
+    notifier: std::rc::Rc<dyn notify::Notifier>,
     tracker: Arc<crate::changes::Tracker>,
-    /// Transcripts read for History (per file version, for the app's lifetime).
     history: Arc<crate::history::Cache>,
-    _changes_task: Option<Task<()>>,
     /// Git writes per repo (lock, running/failed) and the commit boxes (drafts per repo).
     git_ops: HashMap<PathBuf, crate::git_ops::RepoOps>,
     commit_boxes: HashMap<PathBuf, Entity<crate::commit_box::CommitBox>>,
@@ -615,7 +606,6 @@ pub struct Workspace {
     pub(crate) remote_hosts: Vec<String>,
     /// Names the user gave to some of them.
     remote_names: std::collections::BTreeMap<String, String>,
-    /// Settings → Remote: whether other machines may attach (the attach endpoint reads it).
     remote_gate: Arc<crate::remote::Gate>,
     /// The machines let in here by pairing; None: not read yet (Settings → Remote reads them), or being read.
     pub(crate) paired: Option<Result<Vec<crate::pair::Machine>, String>>,
@@ -660,17 +650,14 @@ pub struct Workspace {
     /// The UI zoom just changed: the status bar shows it until this timer ends.
     /// A short status-bar message ("Zoom 120%", "Not a file: …") and the timer that clears it.
     pub(crate) flash: Option<(String, Task<()>)>,
-    _click_task: Option<Task<()>>,
-    /// `dirigent <path>` requests from other processes.
-    _cli_task: Option<Task<()>>,
-    /// Answers other machines' Dirigents attached to this one (`crate::remote`).
-    _attach_task: Option<Task<()>>,
     /// Connected to another machine's Dirigent (remote mode).
     remote: Option<remote_ui::Remote>,
     /// Connected hosts besides `remote`, the one the main area and the panels show; empty while that is None.
     parked: Vec<remote_ui::Remote>,
-    /// Counts them, for `Remote::no`.
-    hosts_made: u32,
+    /// Counts those of all windows, for `Remote::no`.
+    hosts_made: std::rc::Rc<std::cell::Cell<u32>>,
+    /// The session row being dragged: dropped outside the window it goes to another one.
+    row_drag: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     /// Remembered projects (picker, sidebar groups, per-project defaults).
     pub(crate) projects: crate::projects::Projects,
     /// `State::remote_projects`.
@@ -684,9 +671,6 @@ pub struct Workspace {
     /// A file `dirigent <file>` asked for in a new tab: shown once that tab's repo is resolved (tab id, file).
     pending_open: Option<(usize, PathBuf)>,
     _subscriptions: Vec<gpui::Subscription>,
-    state_path: PathBuf,
-    _save_task: Option<Task<()>>,
-    save_pending: bool,
     window_state: Option<WindowState>,
     repos: Repos,
     _repos_task: Task<()>,
@@ -751,30 +735,46 @@ pub struct Workspace {
     copied_plan: Option<Arc<str>>,
     /// A newer release than this build (the check every 3 hours, `update.rs`), and whether it is being downloaded.
     update: Option<(crate::update::Version, crate::update::Phase)>,
-    _update_task: Option<Task<()>>,
     /// Every 30 s: terminals with history on disk give back alacritty's spare rows (`Session::compact`).
     _compact_task: Option<Task<()>>,
     _spin: Option<Task<()>>,
 }
 
+/// How a window begins (`Workspace::start`).
+pub struct Start {
+    /// What the app was started with (its first window).
+    pub req: Option<crate::cli::Request>,
+    /// Opens the sessions of its state; else it stays empty for those about to move in.
+    pub restore: bool,
+}
+
 impl Workspace {
     pub fn new(
-        saved: Saved,
-        state_path: PathBuf,
+        saved: &Saved,
         (settings_path, loaded): (PathBuf, settings::Loaded),
-        auto_blur: bool,
-        launch: crate::cli::Launch,
+        shared: crate::windows::Shared,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let crate::windows::Shared {
+            agents,
+            notifier,
+            tracker,
+            remote_gate,
+            history,
+            watched,
+            next_tab,
+            hosts_made,
+            auto_blur,
+            headless,
+        } = shared;
         crate::theme::set_zoom(loaded.parsed.settings.ui_zoom as f32 / 100.);
         let backdrop = crate::blur::appearance(loaded.parsed.settings.backdrop, auto_blur);
         window.set_rem_size(gpui::px(16. * crate::theme::zoom())); // unscaled: this is the scaling
         let metrics = Metrics::new(window, loaded.parsed.settings.font_size, loaded.parsed.settings.line_height);
         let last_dir =
             saved.last_dir.clone().filter(|d| d.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_else(home);
-        let (tracker, tracker_wake) = crate::changes::Tracker::new();
-        let (repos, repo_pings) = Repos::new(tracker.clone());
+        let (repos, repo_pings) = Repos::new(tracker.clone(), watched);
         let repos_task = cx.spawn(async move |this, cx| {
             while repo_pings.recv().await.is_ok() {
                 if this.update(cx, |w, cx| w.repos_changed(cx)).is_err() {
@@ -801,12 +801,11 @@ impl Workspace {
         let dir_watcher = git::DirWatcher::start(repos.reporter())
             .map_err(|e| eprintln!("dirigent: no directory watcher for file trees: {e}"))
             .ok();
-        let (notifier, clicks) = notify::start(agent::runtime_dir().join("icon.svg"), cx);
         let mut this = Self {
             window: window.window_handle(),
             tabs: Vec::new(),
             active: 0,
-            next_id: 1,
+            next_id: next_tab,
             focus: cx.focus_handle(),
             docks: {
                 let l = loaded.parsed.settings.layout;
@@ -828,16 +827,14 @@ impl Workspace {
             _cycle: None,
             title_pressed: false,
             window_title: String::new(),
-            agents: None,
-            _agent_task: None,
+            agents,
             _minute: None,
             window_visible: true,
-            headless: false,
+            headless,
             window_active: window.is_window_active(),
             notifier,
             tracker,
-            history: Default::default(),
-            _changes_task: None,
+            history,
             git_ops: HashMap::new(),
             commit_boxes: HashMap::new(),
             prs: HashMap::new(),
@@ -845,7 +842,7 @@ impl Workspace {
             remote_hosts: saved.remote_hosts.clone(),
             remote_names: saved.remote_names.clone(),
             remote_projects: saved.remote_projects.clone(),
-            remote_gate: crate::remote::Gate::new(loaded.parsed.settings.remote_accept),
+            remote_gate,
             paired: None,
             paired_reading: false,
             host_status: HashMap::new(),
@@ -871,12 +868,10 @@ impl Workspace {
             _settings_task: None,
             metrics_stale: false,
             flash: None,
-            _click_task: None,
-            _cli_task: None,
-            _attach_task: None,
             remote: None,
             parked: Vec::new(),
-            hosts_made: 0,
+            hosts_made,
+            row_drag: Default::default(),
             projects: {
                 let mut p = crate::projects::Projects(saved.projects.clone().unwrap_or_default());
                 p.fill_colors();
@@ -887,9 +882,6 @@ impl Workspace {
             usage_open: false,
             pending_open: None,
             _subscriptions: Vec::new(),
-            state_path,
-            _save_task: None,
-            save_pending: false,
             window_state: window_state(window),
             metrics,
             repos,
@@ -932,7 +924,6 @@ impl Workspace {
             active_row: Default::default(),
             copied_plan: None,
             update: None,
-            _update_task: None,
             _compact_task: None,
             _spin: None,
         };
@@ -948,120 +939,19 @@ impl Workspace {
                 };
             }
         }));
-        this._update_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let Ok(on) = this.update(cx, |w, _| w.settings.check_updates) else { return };
-                if on {
-                    let latest = cx.background_executor().spawn(async { crate::update::latest() }).await;
-                    if let Some(v) = latest.filter(|v| *v > crate::update::current()) {
-                        use crate::update::Phase;
-                        let _ = this.update(cx, |w, cx| {
-                            if w.update
-                                .as_ref()
-                                .is_none_or(|(had, p)| *had != v && matches!(p, Phase::Available | Phase::Failed(_)))
-                            {
-                                w.update = Some((v, Phase::Available));
-                                cx.notify();
-                            }
-                        });
-                    }
-                }
-                cx.background_executor().timer(Duration::from_secs(3 * 3600)).await;
-            }
-        }));
-        this._changes_task = Some(cx.spawn(async move |this, cx| {
-            while tracker_wake.recv().await.is_ok() {
-                crate::perf::event("agent changes");
-                if this.update(cx, |w, cx| w.changes_changed(cx)).is_err() {
-                    return;
-                }
-            }
-        }));
-        match Hub::start(this.tracker.clone()) {
-            Ok(hub) => {
-                let rx = hub.changes.clone();
-                this._agent_task = Some(cx.spawn(async move |this, cx| {
-                    while rx.recv().await.is_ok() {
-                        crate::perf::event("agent state change");
-                        if this.update(cx, |w, cx| w.agents_changed(cx)).is_err() {
-                            return;
-                        }
-                    }
-                }));
-                let dir = hub.dir.clone();
-                this._subscriptions.push(cx.on_app_quit(move |_, _| {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    async {}
-                }));
-                this.agents = Some(hub);
-            }
-            Err(e) => eprintln!("dirigent: Claude Code integration disabled: {e}"),
-        }
         this._subscriptions.push(cx.observe_window_activation(window, |w, window, cx| {
             w.window_active = window.is_window_active();
+            if w.window_active {
+                crate::windows::used(w.window_id(), cx);
+                #[cfg(windows)]
+                crate::ui_owner(window);
+            }
             crate::perf::event_with(|| format!("window active: {}", w.window_active));
             // Looking at the session now: its notification is done.
             if let (true, Some(tab)) = (w.window_active, w.tabs.get(w.active)) {
                 w.notifier.close(tab.id as u32, cx);
             }
         }));
-        this._click_task = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Ok(click) = clicks.recv().await {
-                if this.update_in(cx, |w, window, cx| w.open_from_notification(click, window, cx)).is_err() {
-                    return;
-                }
-            }
-        }));
-        let crate::cli::Launch { req: launch_req, listener, sock, headless } = launch;
-        this.headless = headless;
-        let start_remote = match this.settings.remote_start.as_str() {
-            _ if headless => None, // nobody to show it to
-            "last" => saved.remote.clone(),
-            "never" => None,
-            host => Some(host.to_string()),
-        };
-        let more = if this.settings.remote_start == "last" && !headless { saved.remote_more } else { Vec::new() };
-        if let Some(listener) = listener {
-            let requests = crate::cli::serve(listener);
-            this._cli_task = Some(cx.spawn_in(window, async move |this, cx| {
-                while let Ok(inc) = requests.recv().await {
-                    let req = inc.req.clone();
-                    match this.update_in(cx, |w, window, cx| w.open_request(req, window, cx)) {
-                        Ok(r) => inc.reply(r),
-                        Err(_) => return,
-                    }
-                }
-            }));
-            // Only the instance holding the single-instance socket serves attaches (another one would be a test run).
-            let gate = this.remote_gate.clone();
-            let attach = hook::attach::bind(&sock).and_then(|l| {
-                let file = l.path().map(Path::to_path_buf);
-                Ok((crate::remote::serve(l, gate)?, file))
-            });
-            let attach_file = match attach {
-                Ok((reqs, file)) => {
-                    this._attach_task = Some(cx.spawn(async move |this, cx| {
-                        while let Ok(req) = reqs.recv().await {
-                            if this.update_in(cx, |w, window, cx| w.attach_request(req, window, cx)).is_err() {
-                                return;
-                            }
-                        }
-                    }));
-                    file
-                }
-                Err(e) => {
-                    eprintln!("dirigent: no attach endpoint (remote mode): {e}");
-                    None
-                }
-            };
-            this._subscriptions.push(cx.on_app_quit(move |_, _| {
-                let _ = std::fs::remove_file(&sock);
-                if let Some(f) = &attach_file {
-                    let _ = std::fs::remove_file(f);
-                }
-                async {}
-            }));
-        }
         this._subscriptions.push(cx.observe_window_visibility(window, |w, visibility, _, cx| {
             w.window_visible = visibility == gpui::WindowVisibility::Visible;
             if !w.window_visible {
@@ -1077,26 +967,37 @@ impl Workspace {
                 w.mark_dirty(cx);
             }
         }));
-        this._subscriptions.push(cx.on_app_quit(|w, _| {
-            // Final save, synchronous: the process is about to exit.
-            w._save_task = None;
-            w.save_pending = false;
-            if let Err(e) = persist::save(&w.state_path, &w.snapshot()) {
-                eprintln!("dirigent: saving state failed: {e}");
-            }
-            async {}
-        }));
-        // Closing the window with unsaved edits in the editor asks first.
+        // Unsaved edits in the editor, or sessions while another window is open: asks first.
         let ws = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            ws.update(cx, |w, cx| !w.unsaved(Leave::Quit, window, cx)).unwrap_or(true)
+            ws.update(cx, |w, cx| w.close_window(window, cx)).unwrap_or(true)
         });
         this.applied = this.grid_size(window);
         this.watch_settings(window, cx);
         this.restart_fetch_timer(cx);
         git::remote::set_host_rules(this.settings.hosts.clone());
+        this
+    }
 
-        if let Ok(script) = std::env::var("DIRIGENT_RUN") {
+    /// Opens the sessions `saved` has for this window and connects the hosts it had.
+    pub fn start(&mut self, saved: Saved, start: Start, window: &mut Window, cx: &mut Context<Self>) {
+        if !start.restore {
+            return;
+        }
+        let this = self;
+        let first = start.req.is_some();
+        let launch_req = start.req.unwrap_or_default();
+        let start_remote = match this.settings.remote_start.as_str() {
+            _ if this.headless => None, // nobody to show it to
+            "last" => saved.remote.clone(),
+            "never" => None,
+            host => first.then(|| host.to_string()),
+        };
+        let more = if this.settings.remote_start == "last" && !this.headless { saved.remote_more } else { Vec::new() };
+
+        if !first {
+            this.restore(saved.tabs, saved.active, window, cx);
+        } else if let Ok(script) = std::env::var("DIRIGENT_RUN") {
             // Perf harness: one (eagerly spawned) session per line, the line typed into it; saved tabs are ignored.
             for line in script.split('\n') {
                 let dir = this.last_dir.clone();
@@ -1116,32 +1017,7 @@ impl Workspace {
             }
             let _ = this.open_request(launch_req, window, cx);
         } else {
-            // Restore: rows for every tab, a shell only for the active one (the rest spawn on first view).
-            for t in saved.tabs {
-                let custom = match t.custom {
-                    Some(c) => c.then_some(t.name),
-                    None => (!is_default_name(&t.name)).then_some(t.name), // a file from before automatic names
-                };
-                let i = this.add_tab(custom, t.cwd, t.claude_session, t.claude_args, t.expanded);
-                this.tabs[i].auto = t.auto;
-                this.tabs[i].pending_terms = t.terms;
-                this.tabs[i].group = t.group;
-                if let Some(d) = &t.wsl {
-                    this.tabs[i]._wsl_server = Some(git::wsl::Hold::new(d));
-                    this.tabs[i].wsl = t.wsl;
-                    this.tabs[i].dir_missing = false;
-                }
-                if let Some(c) = t.changes {
-                    this.tracker.restore(this.tabs[i].id as u32, c);
-                }
-            }
-            let active = saved.active.min(this.tabs.len() - 1);
-            // Showing a session reveals its group; at start the groups stay as they were left.
-            let (collapsed, own_groups) = (this.collapsed.clone(), this.own_groups.clone());
-            this.activate(active, window, cx);
-            (this.collapsed, this.own_groups) = (collapsed, own_groups);
-            this.check_resumable(cx);
-            this.hint_groups(cx);
+            this.restore(saved.tabs, saved.active, window, cx);
             let _ = this.open_request(launch_req, window, cx);
         }
 
@@ -1656,7 +1532,38 @@ impl Workspace {
                 }
             }));
         }
-        this
+    }
+
+    fn restore(&mut self, tabs: Vec<TabState>, active: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if tabs.is_empty() {
+            return;
+        }
+        // Restore: rows for every tab, a shell only for the active one (the rest spawn on first view).
+        for t in tabs {
+            let custom = match t.custom {
+                Some(c) => c.then_some(t.name),
+                None => (!is_default_name(&t.name)).then_some(t.name), // a file from before automatic names
+            };
+            let i = self.add_tab(custom, t.cwd, t.claude_session, t.claude_args, t.expanded);
+            self.tabs[i].auto = t.auto;
+            self.tabs[i].pending_terms = t.terms;
+            self.tabs[i].group = t.group;
+            if let Some(d) = &t.wsl {
+                self.tabs[i]._wsl_server = Some(git::wsl::Hold::new(d));
+                self.tabs[i].wsl = t.wsl;
+                self.tabs[i].dir_missing = false;
+            }
+            if let Some(c) = t.changes {
+                self.tracker.restore(self.tabs[i].id as u32, c);
+            }
+        }
+        let active = active.min(self.tabs.len() - 1);
+        // Showing a session reveals its group; at start the groups stay as they were left.
+        let (collapsed, own_groups) = (self.collapsed.clone(), self.own_groups.clone());
+        self.activate(active, window, cx);
+        (self.collapsed, self.own_groups) = (collapsed, own_groups);
+        self.check_resumable(cx);
+        self.hint_groups(cx);
     }
 
     /// The width between the docks: the main card and the browser's.
@@ -1756,8 +1663,8 @@ impl Workspace {
         claude_args: Vec<String>,
         expanded: Vec<PathBuf>,
     ) -> usize {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
         // Inside WSL: never probed here (a stopped distro takes seconds to start; the UI must not wait).
         let wsl = git::wsl::of(&cwd).map(|(d, _)| d);
         let dir_missing = wsl.is_none() && !cwd.is_dir();
@@ -2263,7 +2170,7 @@ impl Workspace {
         let t = &self.tabs[i];
         // The last session in a linked worktree: ask whether to keep or remove the worktree.
         if let (Some(main), TabRepo::Repo(root)) = (t.main_root.clone(), t.repo.clone())
-            && !self.tabs.iter().any(|o| o.id != t.id && o.repo == t.repo)
+            && self.sessions_in(&root, cx) < 2
         {
             let branch = self.repos.status(&root).map(|s| s.branch.clone()).filter(|b| !b.starts_with('('));
             self.ask_close_worktree(root, main, branch, Some(t.id), window, cx);
@@ -2280,14 +2187,26 @@ impl Workspace {
             return;
         }
         let was_active = idx == self.active;
+        self.remove_panes_of(idx, cx);
+        // Dropping the view drops the Session, which kills + reaps the shell on its own thread.
+        let tab = self.tabs.remove(idx);
+        self.forget_tab(&tab, cx);
+        self.drop_overlay();
+        self.tab_gone(idx, was_active, window, cx);
+    }
+
+    /// Its session's own shell and its extra ones leave the split.
+    fn remove_panes_of(&mut self, idx: usize, cx: &mut Context<Self>) {
         let gone: Vec<Pane> = std::iter::once(Pane::Session(self.tabs[idx].id))
             .chain(self.tabs[idx].terms.iter().map(|v| Pane::Term(v.entity_id())))
             .collect();
         for p in gone {
             self.remove_pane(p, cx);
         }
-        // Dropping the view drops the Session, which kills + reaps the shell on its own thread.
-        let tab = self.tabs.remove(idx);
+    }
+
+    /// What is kept about a session elsewhere goes with it.
+    fn forget_tab(&mut self, tab: &Tab, cx: &mut Context<Self>) {
         if let Some(hub) = &self.agents {
             hub.remove_tab(tab.id as u32);
         }
@@ -2296,7 +2215,10 @@ impl Workspace {
         if let TabRepo::Repo(root) = &tab.repo {
             self.repos.release(root);
         }
-        self.drop_overlay();
+    }
+
+    /// Tab `idx` was taken out: the next one is shown if it was the active one.
+    fn tab_gone(&mut self, idx: usize, was_active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_rows = None;
         self.mark_dirty(cx);
         if self.tabs.is_empty() {
@@ -2497,6 +2419,16 @@ impl Workspace {
             | Modal::Connect { edit }
             | Modal::HostRename { edit, .. }
             | Modal::RemoteCommit { edit, .. } => edit,
+            Modal::CloseWindow { remember } => {
+                match ks.key.as_str() {
+                    "space" => *remember = !*remember,
+                    "enter" => self.close_window_as(true, window, cx),
+                    "escape" => self.close_modal(window, cx),
+                    _ => {}
+                }
+                cx.stop_propagation();
+                return cx.notify();
+            }
             Modal::Confirm { .. } => {
                 match ks.key.as_str() {
                     "enter" => self.confirm_ok(window, cx),
@@ -2586,7 +2518,7 @@ impl Workspace {
     }
 
     /// Agent states/limits changed (listener thread). The tab being looked at is never "unseen".
-    fn agents_changed(&mut self, cx: &mut Context<Self>) {
+    pub fn agents_changed(&mut self, cx: &mut Context<Self>) {
         let Some(hub) = &self.agents else { return };
         let mut dirty = false;
         let mut moves = Vec::new();
@@ -2725,7 +2657,7 @@ impl Workspace {
     }
 
     /// An agent's changed files (or how they look in git) changed: sidebar, panel, tree.
-    fn changes_changed(&mut self, cx: &mut Context<Self>) {
+    pub fn changes_changed(&mut self, cx: &mut Context<Self>) {
         if self.tracker.take_sets_dirty() {
             self.mark_dirty(cx);
         }
@@ -2733,10 +2665,25 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A notification was clicked: show its session and bring the window up.
+    /// The session here a request from outside lands in (`cli::pick`).
+    pub fn picked(&self, req: &crate::cli::Request) -> Option<usize> {
+        let rows: Vec<(&Path, bool)> = {
+            let board = self.agents.as_ref().map(|h| h.board.lock().unwrap());
+            self.tabs
+                .iter()
+                .map(|t| {
+                    let agent =
+                        board.as_ref().is_some_and(|b| b.get(t.id as u32).state != crate::agent::State::NoAgent);
+                    (t.cwd.as_path(), agent && t.view.is_some())
+                })
+                .collect()
+        };
+        crate::cli::pick(req, &rows, self.active, &self.visual_order())
+    }
+
     /// `dirigent [--new] [--claude] [PATH]` (from another process, or the one that started us): focus the session
     /// in that directory or make one, start claude, show the file, bring the window up. `--connect HOST`: remote mode.
-    fn open_request(
+    pub fn open_request(
         &mut self,
         req: crate::cli::Request,
         window: &mut Window,
@@ -2761,19 +2708,7 @@ impl Workspace {
             if self.modal.is_some() {
                 self.close_modal(window, cx);
             }
-            let rows: Vec<(&Path, bool)> = {
-                let board = self.agents.as_ref().map(|h| h.board.lock().unwrap());
-                self.tabs
-                    .iter()
-                    .map(|t| {
-                        let agent =
-                            board.as_ref().is_some_and(|b| b.get(t.id as u32).state != crate::agent::State::NoAgent);
-                        (t.cwd.as_path(), agent && t.view.is_some())
-                    })
-                    .collect()
-            };
-            let picked = crate::cli::pick(&req, &rows, self.active, &self.visual_order());
-            let i = match picked {
+            let i = match self.picked(&req) {
                 Some(i) => {
                     self.activate(i, window, cx);
                     i
@@ -2814,7 +2749,14 @@ impl Workspace {
         }
     }
 
-    fn open_from_notification(&mut self, click: notify::Click, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether the notification of tab `tab` is about a session here.
+    pub fn has_notice(&self, tab: u32) -> bool {
+        self.tabs.iter().any(|t| t.id as u32 == tab)
+            || self.hosts().into_iter().any(|r| r.sessions.iter().any(|s| r.notice(s.id) == tab))
+    }
+
+    /// A notification was clicked: show its session and bring the window up.
+    pub fn open_from_notification(&mut self, click: notify::Click, window: &mut Window, cx: &mut Context<Self>) {
         crate::perf::event_with(|| format!("notification click: tab {} (token: {})", click.tab, click.token.is_some()));
         if click.tab & remote_ui::REMOTE_NOTICE != 0 {
             // A session on a connected host.
@@ -2958,7 +2900,7 @@ impl Workspace {
     }
 
     /// A request from another machine's Dirigent attached to this one (`crate::remote`).
-    fn attach_request(&mut self, req: crate::remote::HostReq, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn attach_request(&mut self, req: crate::remote::HostReq, window: &mut Window, cx: &mut Context<Self>) {
         use crate::remote::HostReq;
         let view = |w: &Self, id: u64| w.tabs.iter().find(|t| t.id as u64 == id).and_then(|t| t.view.clone());
         match req {
@@ -3230,28 +3172,14 @@ impl Workspace {
 
     /// Saves at most 500 ms after the first unsaved change (not re-armed by later ones, so a steady stream of
     /// changes can't postpone it forever); the snapshot is taken when it fires and written off the UI thread.
+    /// Something the state file holds changed: saved soon, and handed to the other windows if they have it too.
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
-        if self.save_pending {
-            return;
-        }
-        self.save_pending = true;
-        self._save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DEBOUNCE).await;
-            let Ok((path, snapshot)) = this.update(cx, |w, _| {
-                w.save_pending = false;
-                (w.state_path.clone(), w.snapshot())
-            }) else {
-                return;
-            };
-            let result = cx.background_executor().spawn(async move { persist::save(&path, &snapshot) }).await;
-            match result {
-                Ok(()) => crate::perf::event("state saved"),
-                Err(e) => eprintln!("dirigent: saving state failed: {e}"),
-            }
-        }));
+        crate::windows::share(self.window_id(), cx);
+        crate::windows::save_soon(cx);
     }
 
-    fn snapshot(&self) -> Saved {
+    /// The state as this window has it.
+    pub fn snapshot(&self) -> Saved {
         Saved {
             tabs: self
                 .tabs
@@ -3537,6 +3465,7 @@ pub(crate) use projects_ui::open_folder;
 pub(crate) use remote_ui::host_status;
 mod setup;
 mod view;
+mod windows_ui;
 
 use groups::GroupKey;
 use projects_ui::Menu;
@@ -3967,8 +3896,9 @@ impl Workspace {
         let mut new = self.settings.clone();
         f(&mut new);
         if new != self.settings {
-            self.apply_settings(new, cx);
+            self.apply_settings(new.clone(), cx);
             self.save_settings(cx);
+            crate::windows::share_settings(self.window_id(), new, cx);
         }
     }
 
@@ -4007,10 +3937,13 @@ impl Workspace {
     /// Downloads and checks `v`'s installer off the UI thread, then installs it.
     pub(super) fn install_update(&mut self, v: crate::update::Version, cx: &mut Context<Self>) {
         self.update = Some((v, crate::update::Phase::Downloading));
+        let from = self.window_id();
+        crate::windows::share(from, cx);
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |_, cx| {
             let ran = cx.background_executor().spawn(async move { crate::update::download(v) }).await;
-            let _ = this.update(cx, |w, cx| w.update_step(v, ran.map(Some), cx));
+            // In another window if this one closed meanwhile.
+            cx.update(|cx| crate::windows::deliver(from, |_| true, cx, |w, cx| w.update_step(v, ran.map(Some), cx)));
         })
         .detach();
     }
@@ -4025,13 +3958,16 @@ impl Workspace {
     ) {
         use crate::update::Phase;
         match ran {
-            Ok(file) if self.unsaved_files(&Leave::Quit, cx).is_empty() => return self.finish_update(v, file, cx),
+            Ok(file) if self.unsaved_files(&Leave::Quit, cx).is_empty() && !self.unsaved_elsewhere(cx) => {
+                return self.finish_update(v, file, cx);
+            }
             Ok(file) => self.update = Some((v, Phase::Ready(file))),
             Err(e) => {
                 eprintln!("dirigent: update: {e}");
                 self.update = Some((v, Phase::Failed(e)));
             }
         }
+        crate::windows::share(self.window_id(), cx);
         cx.notify();
     }
 
@@ -4046,10 +3982,13 @@ impl Workspace {
             };
         }
         self.update = Some((v, crate::update::Phase::Downloading));
+        let from = self.window_id();
+        crate::windows::share(from, cx);
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |_, cx| {
             let ran = cx.background_executor().spawn(async move { crate::update::install(&file) }).await;
-            let _ = this.update(cx, |w, cx| w.update_step(v, ran.map(|()| None), cx));
+            let done = ran.map(|()| None);
+            cx.update(|cx| crate::windows::deliver(from, |_| true, cx, |w, cx| w.update_step(v, done, cx)));
         })
         .detach();
     }
@@ -4381,6 +4320,7 @@ impl Workspace {
         self.plugins = plugins;
         self.sync_plugins();
         self.apply_settings(self.settings.clone(), cx); // the theme may come from a plugin
+        crate::windows::share_settings(self.window_id(), self.settings.clone(), cx);
         self.repaint_all(cx);
         self.sync_settings_view(cx);
     }
@@ -4418,6 +4358,17 @@ impl Workspace {
                 });
             }
         }));
+    }
+
+    /// Closing the window: what `save_settings` still waits with.
+    fn flush_settings(&mut self) {
+        if std::mem::take(&mut self.settings_save_pending) {
+            self._settings_save = None;
+            let (path, broken) = (&self.settings_path, std::mem::take(&mut self.settings_broken));
+            if let Err(e) = settings::save(path, &self.settings.to_json(), broken) {
+                eprintln!("dirigent: saving settings failed: {e}");
+            }
+        }
     }
 
     /// Hand edits of settings.json apply live: the watcher pings, the file is read off the UI thread.
@@ -4465,7 +4416,7 @@ impl Workspace {
                     w.settings_notes = parsed.notes;
                     w.settings_notes.extend(crate::theme::notes(&w.user_themes, &parsed.settings.theme));
                     w.settings_broken = parsed.broken;
-                    w.apply_settings(parsed.settings, cx);
+                    w.take_settings(parsed.settings, None, cx);
                 });
                 if applied.is_err() {
                     return;
@@ -4570,6 +4521,10 @@ impl Workspace {
 
     /// Ctrl+Shift+L and the globe: the built-in browser beside the main area (again: hides it, the page stays).
     pub fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Its profile takes one browser at a time.
+        if self.browser.is_none() && crate::windows::any_other(self.window_id(), cx, |w| w.browser.is_some()) {
+            return self.flash("The browser is open in another window: close it there first".into(), cx);
+        }
         let ws = cx.entity().downgrade();
         let view = self.browser.get_or_insert_with(|| cx.new(|cx| crate::browser::BrowserView::new(ws, cx))).clone();
         let open = !self.browser_open;
@@ -4604,10 +4559,21 @@ impl Workspace {
         self.browser.is_some()
     }
 
+    /// Another window runs, downloads or removes the browser's program (one on disk for all): says so, unless `quiet`.
+    fn browser_busy_elsewhere(&mut self, quiet: bool, cx: &mut Context<Self>) -> bool {
+        let busy = |w: &Self| w.browser_running() || w.own_browser.running.is_some() || w.own_browser.removing;
+        let busy = crate::windows::any_other(self.window_id(), cx, busy);
+        if busy && !quiet {
+            self.own_browser.said = Some(("Another window uses the browser now.".into(), true));
+            self.own_browser_changed(cx);
+        }
+        busy
+    }
+
     /// Downloads the browser's own program, or a newer one. `quiet`: nobody asked, so a failure isn't shown.
     pub fn download_browser(&mut self, quiet: bool, cx: &mut Context<Self>) {
         use crate::browser_own as own;
-        if self.own_browser.running.is_some() || self.own_browser.removing {
+        if self.own_browser.running.is_some() || self.own_browser.removing || self.browser_busy_elsewhere(quiet, cx) {
             return;
         }
         let progress = Arc::<own::Progress>::default();
@@ -4629,9 +4595,10 @@ impl Workspace {
             }
         })
         .detach();
-        cx.spawn(async move |this, cx| {
+        let from = self.window_id();
+        cx.spawn(async move |_, cx| {
             let (result, installed) = done.await;
-            let _ = this.update(cx, |w, cx| {
+            let told = |w: &mut Self, cx: &mut Context<Self>| {
                 w.own_browser.running = None;
                 w.own_browser.installed = installed.map(|(v, _)| v);
                 w.own_browser.said = match result {
@@ -4648,11 +4615,13 @@ impl Workspace {
                     }
                     Ok(_) => None,
                 };
+                crate::windows::share(w.window_id(), cx);
                 if let Some(view) = &w.browser {
                     view.update(cx, |v, cx| v.downloaded(cx));
                 }
                 w.own_browser_changed(cx);
-            });
+            };
+            cx.update(|cx| crate::windows::deliver(from, |_| true, cx, told));
         })
         .detach();
     }
@@ -4665,21 +4634,28 @@ impl Workspace {
 
     pub fn remove_browser(&mut self, cx: &mut Context<Self>) {
         use crate::browser_own as own;
-        if self.browser_running() || self.own_browser.running.is_some() || self.own_browser.removing {
+        if self.browser_running()
+            || self.own_browser.running.is_some()
+            || self.own_browser.removing
+            || self.browser_busy_elsewhere(false, cx)
+        {
             return;
         }
         self.own_browser.said = None;
         self.own_browser.removing = true;
         self.own_browser_changed(cx);
         let done = cx.background_executor().spawn(async { (own::remove(&own::base()), own::installed(&own::base())) });
-        cx.spawn(async move |this, cx| {
+        let from = self.window_id();
+        cx.spawn(async move |_, cx| {
             let (result, installed) = done.await;
-            let _ = this.update(cx, |w, cx| {
+            let told = |w: &mut Self, cx: &mut Context<Self>| {
                 w.own_browser.installed = installed.map(|(v, _)| v);
                 w.own_browser.said = result.err().map(|e| (e, true));
                 w.own_browser.removing = false;
+                crate::windows::share(w.window_id(), cx);
                 w.own_browser_changed(cx);
-            });
+            };
+            cx.update(|cx| crate::windows::deliver(from, |_| true, cx, told));
         })
         .detach();
     }
@@ -5005,14 +4981,14 @@ impl Workspace {
     fn unsaved_files(&self, leave: &Leave, cx: &gpui::App) -> Vec<Entity<FileView>> {
         let here = match &self.overlay {
             Some(Overlay::File(f)) => match leave {
-                Leave::Host(_) => None,
+                Leave::Host(_) | Leave::Window { keep: true } => None,
                 Leave::CloseFile(id) if *id != f.entity_id() => None,
                 _ => Some(f),
             },
             _ => None,
         };
         let (front, parked) = match leave {
-            Leave::Quit | Leave::Update(..) => (self.remote.as_ref(), &self.parked[..]),
+            Leave::Quit | Leave::Update(..) | Leave::Window { .. } => (self.remote.as_ref(), &self.parked[..]),
             Leave::Host(_) => (self.remote.as_ref(), &[][..]),
             _ => (None, &[][..]),
         };
@@ -5021,7 +4997,7 @@ impl Workspace {
         let hidden = self.tabs.iter().flat_map(|t| t.files.iter().map(move |f| (t.id, f))).filter(|(tab, f)| {
             Some(*f) != here
                 && match leave {
-                    Leave::Quit | Leave::Update(..) => true,
+                    Leave::Quit | Leave::Update(..) | Leave::Window { keep: false } => true,
                     Leave::CloseTab(id) => id == tab,
                     Leave::CloseFile(id) => *id == f.entity_id(),
                     _ => false,
@@ -5031,11 +5007,29 @@ impl Workspace {
         all.filter(|f| f.read(cx).dirty()).cloned().collect()
     }
 
+    fn unsaved_elsewhere(&self, cx: &gpui::App) -> bool {
+        crate::windows::any_other(self.window_id(), cx, |w| !w.unsaved_files(&Leave::Quit, cx).is_empty())
+    }
+
     /// The open editor has unsaved edits: asks whether to discard them (then does `leave`) and returns true.
     fn unsaved(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let files = self.unsaved_files(&leave, cx);
         if files.is_empty() {
-            return false;
+            // Quitting ends the other windows too: the one with unsaved edits asks.
+            let there = match &leave {
+                Leave::Quit => Leave::Quit,
+                Leave::Update(v, file) => Leave::Update(*v, file.clone()),
+                _ => return false,
+            };
+            let dirty = |w: &Workspace, cx: &gpui::App| !w.unsaved_files(&Leave::Quit, cx).is_empty();
+            return crate::windows::ask_other(
+                self.window_id(),
+                dirty,
+                move |w, window, cx| {
+                    w.unsaved(there, window, cx);
+                },
+                cx,
+            );
         }
         let name = |f: &Entity<FileView>| {
             f.read(cx).path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
@@ -5062,10 +5056,10 @@ impl Workspace {
             f.update(cx, |f, _| f.forget_edits());
         }
         // Their buffers hold the discarded text.
-        if let (Leave::Host(_) | Leave::Update(..), Some(r)) = (&leave, &mut self.remote) {
+        if let (Leave::Host(_) | Leave::Update(..) | Leave::Quit, Some(r)) = (&leave, &mut self.remote) {
             r.close_file();
         }
-        if let Leave::Update(..) = leave {
+        if let Leave::Update(..) | Leave::Quit = leave {
             self.parked.iter_mut().for_each(|r| r.close_file());
         }
         match leave {
@@ -5085,11 +5079,20 @@ impl Workspace {
             Leave::CloseFile(id) => self.close_file(id, window, cx),
             Leave::FindInTerminal(q) => self.find_in_terminal(q, window, cx),
             Leave::Host(then) => then(self, window, cx),
-            Leave::Quit => cx.quit(),
+            Leave::Quit => {
+                if !self.unsaved(Leave::Quit, window, cx) {
+                    return cx.quit(); // no other window has any
+                }
+                self.close_overlay(window, cx); // still here if that window says Cancel
+            }
+            Leave::Window { keep } => self.finish_close(keep, window, cx),
             Leave::Update(v, file) => {
-                self.close_overlay(window, cx); // still here if installing fails
-                self.focus_main(window, cx);
-                self.finish_update(v, file, cx);
+                let asks = self.unsaved(Leave::Update(v, file.clone()), window, cx);
+                self.close_overlay(window, cx); // still here if installing fails, or that window says Cancel
+                if !asks {
+                    self.focus_main(window, cx);
+                    self.finish_update(v, file, cx);
+                }
             }
         }
         // Its buffer still holds the discarded text: a tab still open gets a fresh view, read again when shown.

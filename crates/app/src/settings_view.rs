@@ -17,8 +17,8 @@ use crate::layout::{self, Dock, Layout, Panel};
 use crate::line_edit::{Edit, LineEdit};
 use crate::projects::{Project, Typed};
 use crate::settings::{
-    Backdrop, CommentStyle, Cursor, Density, DiffEngine, DiffMode, FETCH_MINUTES, FONT_SIZE, LINE_HEIGHT, PlusOpens,
-    SCROLLBACK, Settings, SplitStyle, UI_ZOOM,
+    Backdrop, ClosingWindow, CommentStyle, Cursor, Density, DiffEngine, DiffMode, FETCH_MINUTES, FONT_SIZE,
+    LINE_HEIGHT, PlusOpens, SCROLLBACK, Settings, SplitStyle, UI_ZOOM,
 };
 use crate::theme::{self, height, radius, space, text_size, z};
 use crate::ui::{self, icon, tip};
@@ -65,6 +65,7 @@ enum Key {
     LimitsRemaining,
     Zoom,
     Plus,
+    ClosingWindow,
     FontSize,
     Scrollback,
     #[cfg(windows)]
@@ -152,6 +153,13 @@ const ITEMS: &[Item] = &[
         label: "Plain + opens",
         desc: "What a click on a sidebar group's + does. Setup dialog: name, worktree, prompt (Shift+click: a session right away). Otherwise Shift+click starts the other claude choice.",
         ctl: Ctl::Choice(&["Setup dialog", "Project default", "Shell", "Claude"]),
+    },
+    Item {
+        key: Key::ClosingWindow,
+        cat: Cat::General,
+        label: "Closing a window",
+        desc: "Its sessions, while another Dirigent window is open: ask, move them to the window used last, or close them. Closing the last window quits and keeps them.",
+        ctl: Ctl::Choice(&["Ask", "Move sessions", "Close sessions"]),
     },
     Item {
         key: Key::Zoom,
@@ -447,6 +455,7 @@ fn get(s: &Settings, k: Key) -> Val {
             PlusOpens::Shell => 2,
             PlusOpens::Claude => 3,
         }),
+        Key::ClosingWindow => Val::Choice(s.closing_window as usize),
         Key::Zoom => Val::Num(s.ui_zoom as f64),
         Key::FontSize => Val::Num(s.font_size as f64),
         Key::Scrollback => Val::Num(s.scrollback as f64),
@@ -493,6 +502,9 @@ fn set(s: &mut Settings, k: Key, v: Val) {
         (Key::LimitsRemaining, Val::Choice(i)) => s.limits_remaining = i == 1,
         (Key::Plus, Val::Choice(i)) => {
             s.plus_opens = [PlusOpens::Dialog, PlusOpens::Project, PlusOpens::Shell, PlusOpens::Claude][i.min(3)]
+        }
+        (Key::ClosingWindow, Val::Choice(i)) => {
+            s.closing_window = [ClosingWindow::Ask, ClosingWindow::Move, ClosingWindow::Close][i.min(2)]
         }
         (Key::Zoom, Val::Num(n)) => s.ui_zoom = n as u32,
         (Key::FontSize, Val::Num(n)) => s.font_size = n as f32,

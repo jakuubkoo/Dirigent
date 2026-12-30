@@ -778,9 +778,17 @@ impl Workspace {
     /// Remove: close the session, then (off-thread) re-check, `git worktree remove [--force]`, optionally delete the
     /// branch. Errors stay in the dialog; the worktree is then still there (Worktrees… can retry).
     pub(super) fn close_wt_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::CloseWorktree(c)) = &self.modal else { return };
+        // Another window's session may have come there since this opened.
+        let own = self.tabs.iter().any(|t| Some(t.id) == c.tab && t.repo == TabRepo::Repo(c.path.clone()));
+        let in_use = self.sessions_in(&c.path, cx) > usize::from(own);
         let Some(Modal::CloseWorktree(c)) = &mut self.modal else { return };
         if !c.can_remove() {
             return;
+        }
+        if in_use {
+            c.error = Some("Another session is open in it now: close that one first. Nothing removed.".into());
+            return cx.notify();
         }
         c.busy = true;
         c.error = None;
@@ -910,7 +918,7 @@ impl Workspace {
 
     pub(super) fn worktree_remove_ask(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((main, w)) = self.worktree_row(i).filter(|(_, w)| !w.main && !w.prunable) else { return };
-        if self.tabs.iter().any(|t| t.repo == TabRepo::Repo(w.path.clone())) {
+        if self.sessions_in(&w.path, cx) > 0 {
             return; // open sessions there: close them first (each asks)
         }
         let group = if let Some(Modal::Worktrees(l)) = &self.modal { l.group } else { None };
@@ -1460,7 +1468,7 @@ impl Workspace {
                 .iter()
                 .enumerate()
                 .map(|(i, w)| {
-                    let sessions = self.tabs.iter().filter(|t| t.repo == TabRepo::Repo(w.path.clone())).count();
+                    let sessions = self.sessions_in(&w.path, cx);
                     let small = |id: &'static str, label: &'static str| {
                         div()
                             .id((id, i))

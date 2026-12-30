@@ -42,7 +42,21 @@ pub struct Props {
     pub busy: bool,
 }
 
+/// `text` without `message`, its first or last paragraphs; None: it isn't there.
+fn without<'a>(text: &'a str, message: &str) -> Option<&'a str> {
+    if text == message {
+        return Some("");
+    }
+    let first = text.strip_prefix(message).and_then(|t| t.strip_prefix("\n\n"));
+    first.or_else(|| text.strip_suffix(message).and_then(|t| t.strip_suffix("\n\n")))
+}
+
 impl CommitBox {
+    /// Its message goes on in another window.
+    pub fn set_workspace(&mut self, workspace: WeakEntity<Workspace>) {
+        self.workspace = workspace;
+    }
+
     pub fn new(root: PathBuf, workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         Self {
             root,
@@ -69,11 +83,20 @@ impl CommitBox {
         (!m.is_empty()).then(|| m.to_string())
     }
 
-    /// After a successful commit.
-    pub fn committed(&mut self, cx: &mut Context<Self>) {
+    /// `message` is committed: leaves only another window's text joined with it (`take_commit_boxes`).
+    pub fn committed(&mut self, message: &str, cx: &mut Context<Self>) {
+        let rest = without(self.area.text.trim(), message).unwrap_or_default().to_string();
         self.area = TextArea::default();
+        if !rest.is_empty() {
+            self.area.set_text(&rest);
+        }
         self.amend = false;
         cx.notify();
+    }
+
+    /// Whether `message` is all or a joined part of the text.
+    pub fn holds(&self, message: &str) -> bool {
+        without(self.area.text.trim(), message).is_some()
     }
 
     pub fn set_message(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -94,8 +117,8 @@ impl CommitBox {
         if ctrl && ks.key == "enter" {
             if self.can_commit() {
                 let (root, ws) = (self.root.clone(), self.workspace.clone());
-                // Not now: the workspace reads this box back while committing.
-                cx.defer_in(window, move |_, window, cx| {
+                // Later, and not `cx.defer_in` (it holds this box): the workspace reads the box back while committing.
+                window.defer(cx, move |window, cx| {
                     let _ = ws.update(cx, |w, cx| w.commit_main(root, Vec::new(), window, cx));
                 });
             }
@@ -287,4 +310,17 @@ impl Render for CommitBox {
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without;
+
+    #[test]
+    fn a_commit_leaves_the_text_joined_from_another_window() {
+        assert_eq!(without("Fix a\n\nWhy", "Fix a\n\nWhy"), Some(""));
+        assert_eq!(without("Mine\n\nFix a", "Fix a"), Some("Mine"));
+        assert_eq!(without("Fix a\n\nTheirs", "Fix a"), Some("Theirs"));
+        assert_eq!(without("Fix ab", "Fix a"), None);
+    }
 }

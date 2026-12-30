@@ -110,6 +110,17 @@ impl PlusOpens {
     }
 }
 
+/// What closing a window does with its sessions while another window is open.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClosingWindow {
+    #[default]
+    Ask,
+    /// They go to the window used last.
+    Move,
+    Close,
+}
+
 /// Windows: the shell new sessions run (Linux always runs your login shell, `$SHELL`).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Shell {
@@ -152,6 +163,7 @@ pub struct Settings {
     /// explicit branch and first words only.
     pub name_with_claude: bool,
     pub plus_opens: PlusOpens,
+    pub closing_window: ClosingWindow,
     /// `general.check_updates`: at start and every 3 hours, ask github.com for the newest release; a newer one shows in the status
     /// bar (`update.rs`). It also lets a downloaded browser look for a newer one (`browser_own.rs`).
     /// Dirigent's only requests of its own to the internet (besides a database the Database panel
@@ -264,6 +276,7 @@ impl Default for Settings {
             trust_auto_accept: true,
             name_with_claude: true,
             plus_opens: PlusOpens::Dialog,
+            closing_window: ClosingWindow::Ask,
             check_updates: true,
             limits_remaining: false,
             ui_zoom: 100,
@@ -309,7 +322,15 @@ const KEYS: &[(&str, &[&str])] = &[
     ("plugins", &["disabled", "trusted"]),
     (
         "general",
-        &["trust_auto_accept", "name_with_claude", "plus_opens", "ui_zoom", "check_updates", "limits_remaining"],
+        &[
+            "trust_auto_accept",
+            "name_with_claude",
+            "plus_opens",
+            "closing_window",
+            "ui_zoom",
+            "check_updates",
+            "limits_remaining",
+        ],
     ),
     (
         "terminal",
@@ -360,6 +381,7 @@ impl Settings {
                     "trust_auto_accept": s.trust_auto_accept,
                     "name_with_claude": s.name_with_claude,
                     "plus_opens": s.plus_opens,
+                    "closing_window": s.closing_window,
                     "ui_zoom": s.ui_zoom,
                     "check_updates": s.check_updates,
                     "limits_remaining": s.limits_remaining,
@@ -478,6 +500,8 @@ pub fn parse(text: &str, fallback: &Settings) -> Parsed {
             "\"dialog\", \"project\", \"shell\" or \"claude\"",
             |_| true,
         ),
+        closing_window: g
+            .get("general", "closing_window", d.closing_window, "\"ask\", \"move\" or \"close\"", |_| true),
         ui_zoom: g.get("general", "ui_zoom", d.ui_zoom, "a whole number 50–200 (percent)", |n: &u32| {
             (UI_ZOOM.0..=UI_ZOOM.1).contains(n)
         }),
@@ -873,6 +897,7 @@ mod tests {
             trust_auto_accept: false,
             name_with_claude: false,
             plus_opens: PlusOpens::Claude,
+            closing_window: ClosingWindow::Move,
             check_updates: false,
             limits_remaining: true,
             ui_zoom: 130,
