@@ -868,6 +868,8 @@ pub struct FileView {
     failed: bool,
     scroll: UniformListScrollHandle,
     drag: scrollbar::Drag,
+    /// The rendered Markdown's scroll (a plain scrolling element, not a list), for its scrollbar.
+    md_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
     workspace: WeakEntity<Workspace>,
     line_height: Pixels,
@@ -949,6 +951,7 @@ impl FileView {
             failed: false,
             scroll: UniformListScrollHandle::new(),
             drag: Default::default(),
+            md_scroll: gpui::ScrollHandle::new(),
             focus: cx.focus_handle(),
             workspace,
             line_height: m.line_height,
@@ -2380,17 +2383,12 @@ impl FileView {
     }
 
     /// Markdown, rendered: a readable column, scrolled as a whole.
-    fn markdown_body(&self, blocks: Arc<Vec<crate::markdown::Block>>) -> gpui::AnyElement {
+    fn markdown_body(&self, blocks: Arc<Vec<crate::markdown::Block>>, view: gpui::EntityId) -> gpui::AnyElement {
         let t = theme::get();
         let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut draw = crate::markdown::Draw::new(dir, self.workspace.clone(), self.font_size);
-        div()
-            .id("markdown")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .bg(t.bg.base)
-            .child(
+        let body =
+            div().id("markdown").size_full().overflow_y_scroll().track_scroll(&self.md_scroll).bg(t.bg.base).child(
                 div()
                     .max_w(z(860.))
                     .mx_auto()
@@ -2403,7 +2401,13 @@ impl FileView {
                     .line_height(gpui::relative(1.6))
                     .text_color(t.text.muted)
                     .children(draw.blocks(&blocks)),
-            )
+            );
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .child(scrollbar::scrollbar_for(self.md_scroll.clone(), self.drag.clone(), view))
             .into_any_element()
     }
 
@@ -2562,7 +2566,7 @@ impl FileView {
                 Some(image) => self.image_body(image.clone(), Some((*page, *pages, data.len())), window, cx),
                 None => ui::note(format!("Couldn't render page {} of this PDF", page + 1)).into_any_element(),
             },
-            (Some(Content::Markdown(blocks)), _) => self.markdown_body(blocks.clone()),
+            (Some(Content::Markdown(blocks)), _) => self.markdown_body(blocks.clone(), cx.entity_id()),
             (Some(Content::Table { rows, .. }), _) if rows.is_empty() => ui::note("Empty file").into_any_element(),
             (Some(Content::Table { rows, widths, truncated }), _) => {
                 self.table_body(rows.clone(), widths.clone(), *truncated, cx)

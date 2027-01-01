@@ -1,4 +1,5 @@
-//! A vertical scrollbar for a `uniform_list` (VS Code's width): an absolutely positioned canvas over the list's right edge.
+//! A vertical scrollbar (VS Code's width) for a `uniform_list` or any scrolling element: an absolutely positioned
+//! canvas over its right edge.
 //! The thumb is computed and painted in the paint phase from the list's scroll handle, so it's always in sync
 //! with the frame being drawn and costs nothing while idle (no state, no timers, no extra renders). Dragging the
 //! thumb or clicking the track moves the list and notifies the owning view only.
@@ -9,7 +10,7 @@ use std::rc::Rc;
 
 use gpui::{
     Bounds, CursorStyle, EntityId, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Styled, UniformListScrollHandle, canvas, point,
+    MouseUpEvent, Pixels, ScrollHandle, Styled, UniformListScrollHandle, canvas, point,
 };
 
 /// The track's width; the thumb fills it but for `INSET` on each side.
@@ -21,8 +22,7 @@ const MIN_THUMB: f32 = 24.;
 pub type Drag = Rc<Cell<Option<Pixels>>>;
 
 /// (thumb bounds, max scroll offset) for a track, or None when the content fits.
-fn thumb(track: Bounds<Pixels>, handle: &UniformListScrollHandle) -> Option<(Bounds<Pixels>, Pixels)> {
-    let base = &handle.0.borrow().base_handle;
+fn thumb(track: Bounds<Pixels>, base: &ScrollHandle) -> Option<(Bounds<Pixels>, Pixels)> {
     let max = base.max_offset().y;
     if max <= z(0.) {
         return None;
@@ -44,14 +44,21 @@ fn scrolled_for(view: Pixels, max: Pixels, h: Pixels, top: Pixels) -> Pixels {
 }
 
 /// Scrolls so the thumb's top sits at `y` (window coordinates).
-fn scroll_thumb_to(track: Bounds<Pixels>, handle: &UniformListScrollHandle, y: Pixels) {
+fn scroll_thumb_to(track: Bounds<Pixels>, handle: &ScrollHandle, y: Pixels) {
     let Some((t, max)) = thumb(track, handle) else { return };
     let scrolled = scrolled_for(track.size.height, max, t.size.height, y - track.origin.y);
-    handle.0.borrow().base_handle.set_offset(point(Pixels::ZERO, -scrolled));
+    handle.set_offset(point(handle.offset().x, -scrolled));
 }
 
 /// Place inside a `relative()` parent that also holds the list.
 pub fn scrollbar(handle: UniformListScrollHandle, drag: Drag, view: EntityId) -> impl IntoElement {
+    let base = handle.0.borrow().base_handle.clone();
+    scrollbar_for(base, drag, view)
+}
+
+/// `scrollbar` for any element scrolled with `track_scroll(&handle)` (Markdown, ...); place it inside a `relative()`
+/// parent that also holds the element.
+pub fn scrollbar_for(handle: ScrollHandle, drag: Drag, view: EntityId) -> impl IntoElement {
     canvas(
         // The hitbox must come from prepaint: a cached view's replay keeps prepaint hitboxes but not paint ones,
         // so one inserted in paint vanished on the next root redraw and every click missed the scrollbar.
@@ -85,12 +92,16 @@ pub fn scrollbar(handle: UniformListScrollHandle, drag: Drag, view: EntityId) ->
                 cx.stop_propagation();
             });
             let (h, d) = (handle.clone(), drag.clone());
-            window.on_mouse_event(move |e: &MouseMoveEvent, _, _, cx| {
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                 if let Some(grab) = d.get() {
                     if e.pressed_button != Some(MouseButton::Left) {
                         d.set(None);
                     } else {
                         scroll_thumb_to(track, &h, e.position.y - grab);
+                        // The drag is the scrollbar's: the text under the pointer mustn't select meanwhile.
+                        if phase.bubble() {
+                            cx.stop_propagation();
+                        }
                     }
                     cx.notify(view);
                 }
