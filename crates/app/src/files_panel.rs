@@ -111,6 +111,8 @@ impl FilesPanel {
         let color = match kind {
             _ if row.ignored => t.text.faint,
             Some(k) => theme::git_kind(k),
+            // A folder holding changes: its name in the modified color too, like VS Code.
+            None if e.is_dir && d.marks.dirs.contains(&e.path) => t.git.modified,
             None => t.text.primary,
         };
         // Like VS Code: the icon keeps its file type's color, the name carries the git status.
@@ -144,7 +146,7 @@ impl FilesPanel {
             .overflow_hidden()
             .h(z(height::list_row()))
             .pl(z(space::MD + INDENT * row.depth as f32))
-            .pr(z(14.)) // room for the scrollbar
+            .pr(z(scrollbar::WIDTH + 2.)) // room for the scrollbar
             .flex()
             .items_center()
             .gap(z(space::XS))
@@ -165,12 +167,35 @@ impl FilesPanel {
             })
             .child(ui::file_glyph(if e.is_dir { "" } else { &e.name }, 14., ui::icon(file_icon, 14., icon_color)))
             .child(div().min_w_0().truncate().text_color(color).child(e.name.clone()))
-            .when(e.is_dir && d.marks.dirs.contains(&e.path), |d| {
-                d.child(div().flex_none().size(z(5.)).rounded_full().bg(t.git.modified))
-            })
             // Touched by this session's agent: a small accent ring (git kinds keep the color).
             .when(!e.is_dir && d.agent.touched.contains(&e.path), |el| {
                 el.child(div().flex_none().size(z(6.)).rounded_full().border_1().border_color(t.accent))
+            })
+            // Like VS Code: the status letter at the right edge (U untracked, M, A, D, R, ...); a folder holding
+            // changes gets a dot there.
+            .when(!row.ignored, |el| match kind {
+                Some(k) => el.child(
+                    div()
+                        .flex_none()
+                        .ml_auto()
+                        .w(z(12.))
+                        .flex()
+                        .justify_center()
+                        .text_size(z(text_size::XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(color)
+                        .child(status_letter(k)),
+                ),
+                None if e.is_dir && d.marks.dirs.contains(&e.path) => el.child(
+                    div()
+                        .flex_none()
+                        .ml_auto()
+                        .w(z(12.))
+                        .flex()
+                        .justify_center()
+                        .child(div().size(z(5.)).rounded_full().bg(t.git.modified)),
+                ),
+                None => el,
             })
             .into_any_element()
     }
@@ -326,6 +351,79 @@ pub enum Content {
         lines: Arc<Vec<SharedString>>,
         truncated: bool,
     },
+}
+
+/// The gutter's change marks as runs for the scrollbar: each run of added or modified lines, and each place
+/// lines were deleted, as (start, end) fractions of the file's lines and its mark.
+fn ticks(marks: &[u8]) -> Vec<(f32, f32, u8)> {
+    use git::text::{MARK_ADDED, MARK_DELETED_ABOVE, MARK_DELETED_BELOW, MARK_MODIFIED};
+    let n = marks.len().max(1) as f32;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < marks.len() {
+        let kind = marks[i] & (MARK_ADDED | MARK_MODIFIED);
+        if marks[i] & MARK_DELETED_ABOVE != 0 {
+            out.push((i as f32 / n, i as f32 / n, MARK_DELETED_ABOVE));
+        }
+        if marks[i] & MARK_DELETED_BELOW != 0 {
+            out.push(((i + 1) as f32 / n, (i + 1) as f32 / n, MARK_DELETED_ABOVE));
+        }
+        let mut j = i + 1;
+        if kind != 0 {
+            while j < marks.len() && marks[j] & (MARK_ADDED | MARK_MODIFIED) == kind {
+                j += 1;
+            }
+            out.push((i as f32 / n, j as f32 / n, kind));
+        }
+        i = j;
+    }
+    out
+}
+
+/// A file's git status letter in the tree, as VS Code shows it (`?` untracked is U).
+fn status_letter(kind: char) -> &'static str {
+    match kind {
+        '?' => "U",
+        'A' => "A",
+        'D' => "D",
+        'R' => "R",
+        'C' => "C",
+        'U' => "!",
+        _ => "M",
+    }
+}
+
+/// A line's change marks at the gutter's right edge, like VS Code's: a bar for an added (green) or modified line,
+/// a red mark on its top or bottom edge where lines were deleted.
+fn change_marks(mark: u8, line_height: Pixels) -> Vec<gpui::Div> {
+    use git::text::{MARK_ADDED, MARK_DELETED_ABOVE, MARK_DELETED_BELOW, MARK_MODIFIED};
+    let t = theme::get();
+    let bar = |color| div().absolute().top_0().bottom_0().right(z(4.)).w(z(3.)).bg(color);
+    let wedge = |top: bool| {
+        let h = (line_height * 0.3).max(z(3.));
+        // Inside the row: a row paints over the one above it.
+        div()
+            .absolute()
+            .right(z(1.))
+            .w(z(7.))
+            .h(h)
+            .bg(t.git.deleted)
+            .rounded(z(1.))
+            .map(|d| if top { d.top_0() } else { d.bottom_0() })
+    };
+    let mut v = Vec::new();
+    if mark & MARK_ADDED != 0 {
+        v.push(bar(t.git.added));
+    } else if mark & MARK_MODIFIED != 0 {
+        v.push(bar(t.git.modified));
+    }
+    if mark & MARK_DELETED_ABOVE != 0 {
+        v.push(wedge(true));
+    }
+    if mark & MARK_DELETED_BELOW != 0 {
+        v.push(wedge(false));
+    }
+    v
 }
 
 /// Syntax spans per shown line (display byte ranges, `syntax::Class` ids).
@@ -813,8 +911,19 @@ struct Editor {
     banner: Option<Banner>,
     /// "Show diff": the file on disk vs my text, shown instead of the text.
     compare: Option<Arc<Vec<(char, SharedString)>>>,
-    /// Horizontal scroll of the text (the gutter stays).
+    /// Horizontal scroll of the text (the gutter stays); never past the widest line.
     hscroll: Pixels,
+    /// The widest line in display columns, for the buffer version it was counted for.
+    widest: Cell<(u64, usize)>,
+    /// The horizontal scrollbar's drag.
+    hdrag: scrollbar::Drag,
+    /// Change marks per line against the file at HEAD (`git::text::MARK_*`), like VS Code's gutter; empty when
+    /// the file has no git changes. Recomputed off the UI thread after edits.
+    git_marks: Arc<Vec<u8>>,
+    /// A mark run is going (at most one; the newest text runs after it).
+    marking: bool,
+    /// The same marks as runs along the scrollbar: (start, end) as fractions of the lines, and the mark.
+    git_ticks: Arc<Vec<(f32, f32, u8)>>,
     /// The buffer version being saved, and the id of a save on the host.
     saving: Option<(u64, u64)>,
     notice_gen: u64,
@@ -859,6 +968,9 @@ pub struct FileView {
     /// The tree root the header shows the path relative to.
     base: Option<PathBuf>,
     change: Option<git::FileChange>,
+    /// The file's text at HEAD (empty for a new file) for the gutter's change marks, and the status entry it was
+    /// read for (read again when that changes: an edit saved, a commit).
+    git_base: Option<(git::FileChange, Arc<str>)>,
     /// Read-only files.
     content: Option<Content>,
     read_only: Option<ReadOnly>,
@@ -868,6 +980,8 @@ pub struct FileView {
     failed: bool,
     scroll: UniformListScrollHandle,
     drag: scrollbar::Drag,
+    /// The rendered Markdown's scroll (a plain scrolling element, not a list), for its scrollbar.
+    md_scroll: gpui::ScrollHandle,
     focus: FocusHandle,
     workspace: WeakEntity<Workspace>,
     line_height: Pixels,
@@ -942,6 +1056,7 @@ impl FileView {
             repo,
             base,
             change: None,
+            git_base: None,
             content: None,
             read_only: None,
             editor: None,
@@ -949,6 +1064,7 @@ impl FileView {
             failed: false,
             scroll: UniformListScrollHandle::new(),
             drag: Default::default(),
+            md_scroll: gpui::ScrollHandle::new(),
             focus: cx.focus_handle(),
             workspace,
             line_height: m.line_height,
@@ -1164,8 +1280,88 @@ impl FileView {
     pub fn set_change(&mut self, change: Option<git::FileChange>, cx: &mut Context<Self>) {
         if change != self.change {
             self.change = change;
+            self.load_git_base(cx);
             cx.notify();
         }
+    }
+
+    /// Reads the file's text at HEAD off the UI thread for the gutter's change marks (the editor only, local files
+    /// in a repo); no git changes: no marks.
+    fn load_git_base(&mut self, cx: &mut Context<Self>) {
+        if self.editor.is_none() || self.host.is_some() {
+            return;
+        }
+        let (Some(root), Some(change)) = (self.repo.clone(), self.change.clone()) else {
+            self.git_base = None;
+            if let Some(e) = &mut self.editor
+                && !e.git_marks.is_empty()
+            {
+                e.git_marks = Arc::default();
+                e.git_ticks = Arc::default();
+                cx.notify();
+            }
+            return;
+        };
+        if self.git_base.as_ref().is_some_and(|(c, _)| *c == change) {
+            return self.mark_changes(cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let c = change.clone();
+            let base = cx
+                .background_executor()
+                .spawn(async move {
+                    match c.kind {
+                        // Not in HEAD: every line is new.
+                        '?' | 'A' => Some(String::new()),
+                        _ => git::head_text_in(&root, c.orig.as_deref().unwrap_or(&c.path), syntax::MAX_BYTES),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.change.as_ref() != Some(&change) {
+                    return; // a newer status is loading its own
+                }
+                v.git_base = base.map(|b| (change, b.into()));
+                v.mark_changes(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Recomputes the gutter's change marks off the UI thread: one run at a time, the newest text after it.
+    fn mark_changes(&mut self, cx: &mut Context<Self>) {
+        let base = self.git_base.as_ref().map(|(_, b)| b.clone());
+        let Some(e) = &mut self.editor else { return };
+        let Some(base) = base else {
+            if !e.git_marks.is_empty() {
+                e.git_marks = Arc::default();
+                e.git_ticks = Arc::default();
+                cx.notify();
+            }
+            return;
+        };
+        if e.marking {
+            return; // the running one sees the version changed and runs again
+        }
+        e.marking = true;
+        let (rope, version) = (e.buf.rope.clone(), e.buf.version());
+        cx.spawn(async move |this, cx| {
+            let marks =
+                cx.background_executor().spawn(async move { git::text::line_marks(&base, &rope.to_string()) }).await;
+            let _ = this.update(cx, |v, cx| {
+                let Some(e) = &mut v.editor else { return };
+                e.marking = false;
+                if e.buf.version() != version {
+                    return v.mark_changes(cx);
+                }
+                if *e.git_marks != marks {
+                    e.git_ticks = Arc::new(ticks(&marks));
+                    e.git_marks = Arc::new(marks);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Read-only content (binary, too large, …), or None: the read failed.
@@ -1245,6 +1441,11 @@ impl FileView {
             banner: None,
             compare: None,
             hscroll: Pixels::ZERO,
+            widest: Cell::new((u64::MAX, 0)),
+            hdrag: Default::default(),
+            git_marks: Arc::default(),
+            marking: false,
+            git_ticks: Arc::default(),
             saving: None,
             notice_gen: 0,
             _notice: Task::ready(()),
@@ -1258,6 +1459,7 @@ impl FileView {
             self.go_to_line(line, cx);
         }
         self.recolor(cx);
+        self.load_git_base(cx);
         cx.notify();
     }
 
@@ -1336,6 +1538,7 @@ impl FileView {
                     crate::perf::event("editor reloaded from disk");
                     self.notice("Reloaded: file changed on disk", cx);
                     self.recolor(cx);
+                    self.mark_changes(cx);
                     cx.notify();
                 }
                 Err(why) => {
@@ -1389,6 +1592,7 @@ impl FileView {
         (e.format, e.base, e.compare) = (format, hash, None);
         e.buf.take_edits();
         self.recolor(cx);
+        self.mark_changes(cx);
         cx.notify();
     }
 
@@ -1491,12 +1695,36 @@ impl FileView {
         self.cell_width * lines.to_string().len().max(3) as f32 + z(space::XL)
     }
 
+    /// The editor's text area width: the list's, less the gutter and the vertical scrollbar's room.
+    fn text_width(&self) -> Pixels {
+        let lines = self.editor.as_ref().map_or(0, |e| e.buf.len_lines());
+        let list = self.scroll.0.borrow().last_item_size.map_or(Pixels::ZERO, |s| s.item.width);
+        list - self.gutter_width(lines) - z(scrollbar::WIDTH)
+    }
+
+    /// How far the text scrolls horizontally: the widest line past the text area (and a little room after it), 0
+    /// when every line fits.
+    fn hscroll_max(&self) -> Pixels {
+        let Some(e) = &self.editor else { return Pixels::ZERO };
+        let (version, cached) = e.widest.get();
+        let widest = if version == e.buf.version() {
+            cached
+        } else {
+            let w = e.buf.widest_display();
+            e.widest.set((e.buf.version(), w));
+            w
+        };
+        let width = self.text_width();
+        if width <= Pixels::ZERO {
+            return Pixels::ZERO;
+        }
+        (self.char_width() * (widest + 2) as f32 - width).max(Pixels::ZERO)
+    }
+
     /// Scrolls so the cursor is visible (vertically next frame via the list, horizontally now).
     fn reveal_cursor(&mut self) {
-        let lines = self.editor.as_ref().map_or(0, |e| e.buf.len_lines());
-        let gutter = self.gutter_width(lines);
         let cw = self.char_width();
-        let width = self.scroll.0.borrow().last_item_size.map_or(Pixels::ZERO, |s| s.item.width) - gutter - z(14.);
+        let width = self.text_width();
         let Some(e) = &mut self.editor else { return };
         let line = e.buf.line_col(e.buf.cursor()).0;
         self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
@@ -1679,6 +1907,7 @@ impl FileView {
                 editor::shift_spans(&mut e.colors, &edit);
             }
             self.recolor(cx);
+            self.mark_changes(cx);
         }
         self.reveal_cursor();
         cx.notify();
@@ -1794,13 +2023,15 @@ impl FileView {
             .overflow_hidden()
             .child(
                 div()
+                    .relative()
                     .flex_none()
                     .w(gutter)
                     .pr(z(space::LG))
                     .flex()
                     .justify_end()
                     .text_color(if caret.is_some() { t.text.muted } else { t.diff.gutter })
-                    .child((ix + 1).to_string()),
+                    .child((ix + 1).to_string())
+                    .children(change_marks(e.git_marks.get(ix).copied().unwrap_or(0), lh)),
             )
             .child(
                 div()
@@ -2122,12 +2353,20 @@ impl Render for FileView {
             .children(self.source_toggle(cx))
             .children(show_diff)
             .child(ui::hint(hint));
+        // Lines got shorter (or the pane wider): the text is never scrolled past its widest line.
+        let hmax = self.hscroll_max();
+        if let Some(e) = &mut self.editor
+            && e.hscroll > hmax
+        {
+            e.hscroll = hmax;
+        }
         let body = if let Some(e) = &self.editor {
             if let Some(rows) = e.compare.clone() {
                 div().relative().flex_1().min_h_0().child(self.compare_list(rows)).into_any_element()
             } else {
                 let lh = self.line_height;
                 let gutter = self.gutter_width(e.buf.len_lines());
+                let hscroll = e.hscroll;
                 let focused = self.focus.is_focused(window);
                 let list = uniform_list(
                     "file-lines",
@@ -2145,19 +2384,47 @@ impl Render for FileView {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    // Horizontal wheel (or Shift+wheel) scrolls the text; the gutter stays.
+                    // Horizontal wheel (or Shift+wheel) scrolls the text, only as far as the widest line; the
+                    // gutter stays.
                     .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| {
                         let d = ev.delta.pixel_delta(lh);
                         let dx = if d.x == Pixels::ZERO && ev.modifiers.shift { d.y } else { d.x };
+                        let max = v.hscroll_max();
                         if dx != Pixels::ZERO
                             && let Some(e) = &mut v.editor
                         {
-                            e.hscroll = (e.hscroll - dx).max(Pixels::ZERO);
-                            cx.notify();
+                            let to = (e.hscroll - dx).clamp(Pixels::ZERO, max);
+                            if to != e.hscroll {
+                                e.hscroll = to;
+                                cx.notify();
+                            }
                         }
                     }))
                     .child(list.size_full())
-                    .child(scrollbar(self.scroll.clone(), self.drag.clone(), cx.entity_id()))
+                    .child(scrollbar::scrollbar_marked(self.scroll.clone(), self.drag.clone(), cx.entity_id(), {
+                        // Git changes along the scrollbar, in the gutter marks' colors.
+                        let g = &t.git;
+                        let color = |m: u8| match m {
+                            git::text::MARK_ADDED => g.added,
+                            git::text::MARK_MODIFIED => g.modified,
+                            _ => g.deleted,
+                        };
+                        Arc::new(e.git_ticks.iter().map(|&(a, b, m)| (a, b, color(m))).collect())
+                    }))
+                    .children((hmax > Pixels::ZERO).then(|| {
+                        let me = cx.entity().downgrade();
+                        let set = std::rc::Rc::new(move |x: Pixels, cx: &mut gpui::App| {
+                            let _ = me.update(cx, |v, cx| {
+                                if let Some(e) = &mut v.editor
+                                    && e.hscroll != x
+                                {
+                                    e.hscroll = x;
+                                    cx.notify();
+                                }
+                            });
+                        });
+                        scrollbar::hscrollbar(hscroll, hmax, gutter, e.hdrag.clone(), set)
+                    }))
                     .children(self.completion_popup(gutter, focused, cx))
                     .into_any_element()
             }
@@ -2380,17 +2647,12 @@ impl FileView {
     }
 
     /// Markdown, rendered: a readable column, scrolled as a whole.
-    fn markdown_body(&self, blocks: Arc<Vec<crate::markdown::Block>>) -> gpui::AnyElement {
+    fn markdown_body(&self, blocks: Arc<Vec<crate::markdown::Block>>, view: gpui::EntityId) -> gpui::AnyElement {
         let t = theme::get();
         let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut draw = crate::markdown::Draw::new(dir, self.workspace.clone(), self.font_size);
-        div()
-            .id("markdown")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .bg(t.bg.base)
-            .child(
+        let body =
+            div().id("markdown").size_full().overflow_y_scroll().track_scroll(&self.md_scroll).bg(t.bg.base).child(
                 div()
                     .max_w(z(860.))
                     .mx_auto()
@@ -2403,7 +2665,13 @@ impl FileView {
                     .line_height(gpui::relative(1.6))
                     .text_color(t.text.muted)
                     .children(draw.blocks(&blocks)),
-            )
+            );
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .child(scrollbar::scrollbar_for(self.md_scroll.clone(), self.drag.clone(), view))
             .into_any_element()
     }
 
@@ -2562,7 +2830,7 @@ impl FileView {
                 Some(image) => self.image_body(image.clone(), Some((*page, *pages, data.len())), window, cx),
                 None => ui::note(format!("Couldn't render page {} of this PDF", page + 1)).into_any_element(),
             },
-            (Some(Content::Markdown(blocks)), _) => self.markdown_body(blocks.clone()),
+            (Some(Content::Markdown(blocks)), _) => self.markdown_body(blocks.clone(), cx.entity_id()),
             (Some(Content::Table { rows, .. }), _) if rows.is_empty() => ui::note("Empty file").into_any_element(),
             (Some(Content::Table { rows, widths, truncated }), _) => {
                 self.table_body(rows.clone(), widths.clone(), *truncated, cx)
@@ -2653,6 +2921,16 @@ impl FileView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_ticks_are_runs_along_the_file() {
+        use git::text::{MARK_ADDED as A, MARK_DELETED_ABOVE as D, MARK_DELETED_BELOW as B, MARK_MODIFIED as M};
+        assert_eq!(super::ticks(&[0, 0, 0, 0]), vec![]);
+        assert_eq!(
+            super::ticks(&[A, A, 0, M, D, 0, 0, B]),
+            vec![(0., 0.25, A), (0.375, 0.5, M), (0.5, 0.5, D), (1., 1., D)]
+        );
+    }
+
     use super::*;
 
     #[test]

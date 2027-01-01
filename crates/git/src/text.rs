@@ -107,6 +107,40 @@ pub fn display_spans<C: Copy>(line: &str, spans: &[(Range<u32>, C)]) -> Vec<(Ran
         .collect()
 }
 
+/// `line_marks`: the line is new.
+pub const MARK_ADDED: u8 = 1;
+/// `line_marks`: the line replaced others.
+pub const MARK_MODIFIED: u8 = 2;
+/// `line_marks`: lines were deleted right above this one.
+pub const MARK_DELETED_ABOVE: u8 = 4;
+/// `line_marks`: lines were deleted right below this one (the file's end).
+pub const MARK_DELETED_BELOW: u8 = 8;
+
+/// The editor gutter's change marks, like VS Code's: one bit set per line of `new` (`MARK_*`, 0 = unchanged) for
+/// its changes against `old` (the file at HEAD).
+pub fn line_marks(old: &str, new: &str) -> Vec<u8> {
+    use imara_diff::{Algorithm, InternedInput};
+    let input = InternedInput::new(old, new);
+    let diff = imara_diff::Diff::compute(Algorithm::Histogram, &input);
+    let n = input.after.len();
+    let mut marks = vec![0u8; n];
+    for h in diff.hunks() {
+        let (after, kind) = (h.after.start as usize..h.after.end as usize, h.before.is_empty());
+        if after.is_empty() {
+            match marks.get_mut(after.start) {
+                Some(m) => *m |= MARK_DELETED_ABOVE,
+                None if n > 0 => marks[n - 1] |= MARK_DELETED_BELOW,
+                None => {}
+            }
+        } else {
+            for m in &mut marks[after] {
+                *m |= if kind { MARK_ADDED } else { MARK_MODIFIED };
+            }
+        }
+    }
+    marks
+}
+
 /// A unified line diff of two texts with 3 lines of context: (`' '` / `'-'` / `'+'`, line), hunks separated by a
 /// `('⋯', "")` row. For comparing an editor's unsaved text with the file on disk (no git involved).
 pub fn line_diff(old: &str, new: &str) -> Vec<(char, String)> {
@@ -135,6 +169,24 @@ pub fn line_diff(old: &str, new: &str) -> Vec<(char, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_marks_like_vs_code() {
+        let old = "a\nb\nc\nd\ne\n";
+        assert_eq!(line_marks(old, old), vec![0; 5]);
+        // b and e changed.
+        assert_eq!(
+            line_marks(old, "a\nB\nc\nd\nnew\n"),
+            vec![0, MARK_MODIFIED, 0, 0, MARK_MODIFIED],
+            "e replaced by new"
+        );
+        assert_eq!(line_marks(old, "a\nb\nx\nc\nd\ne\n"), vec![0, 0, MARK_ADDED, 0, 0, 0]);
+        assert_eq!(line_marks(old, "a\nd\ne\n"), vec![0, MARK_DELETED_ABOVE, 0]);
+        assert_eq!(line_marks(old, "a\nb\nc\n"), vec![0, 0, MARK_DELETED_BELOW]);
+        // A new file: every line added; emptied: nothing to mark.
+        assert_eq!(line_marks("", "x\ny\n"), vec![MARK_ADDED; 2]);
+        assert_eq!(line_marks(old, ""), Vec::<u8>::new());
+    }
 
     #[test]
     fn tabs_and_long_lines() {

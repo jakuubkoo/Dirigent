@@ -281,7 +281,12 @@ pub fn status(repo: &Repo) -> std::io::Result<Status> {
 /// A file's text at HEAD, for syntax highlighting the old side of a diff. None: unborn HEAD, not in HEAD, binary
 /// (NUL in the first 8 KB) or over `max` bytes. Blocking: run off the UI thread.
 pub fn head_text(repo: &Repo, path: &str, max: usize) -> Option<String> {
-    let mut c = git(&repo.root);
+    head_text_in(&repo.root, path, max)
+}
+
+/// `head_text` in the repo whose working tree is `root`.
+pub fn head_text_in(root: &Path, path: &str, max: usize) -> Option<String> {
+    let mut c = git(root);
     c.args(["cat-file", "blob"]).arg(format!("HEAD:{path}"));
     let out = output(c).ok()?;
     if out.len() > max || out[..out.len().min(8192)].contains(&0) {

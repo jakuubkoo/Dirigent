@@ -472,7 +472,7 @@ impl GitPanel {
             .w_full() // a uniform_list row is laid out as a root: without this it takes its min-content width
             .h(z(height::list_row()))
             .pl(z(space::XS))
-            .pr(z(10.)) // room for the scrollbar
+            .pr(z(crate::scrollbar::WIDTH + 2.)) // room for the scrollbar
             .cursor_pointer()
             .text_size(z(text_size::MD))
             // Not `cx.listener`: the workspace updates this panel in response, which must not happen while the
