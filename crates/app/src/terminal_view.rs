@@ -55,6 +55,8 @@ pub struct TerminalView {
     /// rubout of readline, zsh, fish, vim and Claude Code (^H deletes one character there). A Windows shell keeps
     /// ^H, which ConPTY hands on as Ctrl+Backspace (PSReadLine deletes a word).
     pub(crate) unix: bool,
+    /// The history scrollbar's drag.
+    sdrag: crate::scrollbar::Drag,
     /// Shows a session on another machine: an image in the clipboard here is sent there.
     pub(crate) host: bool,
     /// The program in the terminal's foreground (`Session::foreground_name`), looked at on each wakeup: the name an
@@ -217,6 +219,7 @@ impl TerminalView {
             _autoscroll: None,
             drag_at: Point::default(),
             find: None,
+            sdrag: Default::default(),
             proc_name,
             _name_check: None,
             _wakeups: wakeups,
@@ -1267,8 +1270,30 @@ impl Render for TerminalView {
                         cursor_off,
                     ))
             }))
+            .children(self.history_scrollbar(cx))
             .children(exited)
             .children(self.find.as_ref().map(|f| self.find_bar(f, window, cx)))
+    }
+}
+
+impl TerminalView {
+    /// The scrollback's scrollbar on the right edge (the workspace keeps its room beside the grid): where the view
+    /// is in the history, dragged to scroll through it. None without history (a fresh shell, a full-screen app).
+    fn history_scrollbar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (history, offset) = self.session.scroll_pos();
+        if history == 0 {
+            return None;
+        }
+        let lh = self.metrics.line_height;
+        let (session, me) = (self.session.clone(), cx.entity().downgrade());
+        let set: crate::scrollbar::SetOffset = Rc::new(move |px: Pixels, cx: &mut gpui::App| {
+            // The thumb's top as rows from the history's top; history may have grown since the paint.
+            let (history, _) = session.scroll_pos();
+            let top = ((px / lh).round().max(0.) as usize).min(history);
+            session.scroll_to(history - top);
+            let _ = me.update(cx, |_, cx| cx.notify());
+        });
+        Some(crate::scrollbar::vscrollbar(lh * (history - offset) as f32, lh * history as f32, self.sdrag.clone(), set))
     }
 }
 

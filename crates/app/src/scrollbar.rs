@@ -128,10 +128,28 @@ pub fn scrollbar_for(handle: ScrollHandle, drag: Drag, view: EntityId) -> impl I
 /// moves it. Place inside a `relative()` parent: it sits on the bottom edge, from `left` to the vertical
 /// scrollbar's room on the right.
 pub fn hscrollbar(offset: Pixels, max: Pixels, left: Pixels, drag: Drag, set: SetOffset) -> impl IntoElement {
-    // (thumb bounds) in a track for the offset painted now; drags map the pointer back through `scrolled_for`.
+    by_hand(offset, max, drag, set, false).absolute().left(left).right(z(WIDTH)).bottom_0().h(z(WIDTH))
+}
+
+/// The vertical `hscrollbar`, over the right edge of a `relative()` parent (the terminal's history).
+pub fn vscrollbar(offset: Pixels, max: Pixels, drag: Drag, set: SetOffset) -> impl IntoElement {
+    by_hand(offset, max, drag, set, true).absolute().top_0().right_0().bottom_0().w(z(WIDTH))
+}
+
+/// A scrollbar for an offset the view keeps itself, along x or (`vertical`) y.
+fn by_hand(offset: Pixels, max: Pixels, drag: Drag, set: SetOffset, vertical: bool) -> gpui::Canvas<gpui::Hitbox> {
+    // The axis as (along, across): the thumb's span maps to bounds and the pointer back to an offset.
+    let along = move |p: gpui::Point<Pixels>| if vertical { p.y } else { p.x };
+    let length = move |b: Bounds<Pixels>| if vertical { b.size.height } else { b.size.width };
     let bar = move |track: Bounds<Pixels>, offset: Pixels| {
-        let (x, w) = thumb_span(track.size.width, max, offset, z(MIN_THUMB));
-        Bounds { origin: point(track.origin.x + x, track.origin.y), size: gpui::size(w, track.size.height) }
+        let (at, len) = thumb_span(length(track), max, offset, z(MIN_THUMB));
+        let inset = z(INSET);
+        let across = z(WIDTH - 2. * INSET);
+        if vertical {
+            Bounds { origin: point(track.origin.x + inset, track.origin.y + at), size: gpui::size(across, len) }
+        } else {
+            Bounds { origin: point(track.origin.x + at, track.origin.y + inset), size: gpui::size(len, across) }
+        }
     };
     canvas(
         |track, window, _| window.insert_hitbox(track, HitboxBehavior::Normal),
@@ -140,36 +158,33 @@ pub fn hscrollbar(offset: Pixels, max: Pixels, left: Pixels, drag: Drag, set: Se
             window.set_cursor_style(CursorStyle::Arrow, &hitbox);
             let s = &crate::theme::get().scrollbar;
             let color = if drag.get().is_some() { s.active } else { s.thumb };
-            let inset = Bounds {
-                origin: point(t.origin.x, t.origin.y + z(INSET)),
-                size: gpui::size(t.size.width, z(WIDTH - 2. * INSET)),
-            };
-            window.paint_quad(gpui::fill(inset, color).corner_radii(z(3.)));
+            window.paint_quad(gpui::fill(t, color).corner_radii(z(3.)));
 
-            let to = move |x: Pixels, w: Pixels| scrolled_for(track.size.width, max, w, x - track.origin.x);
+            let len = length(t);
+            let to = move |at: Pixels| scrolled_for(length(track), max, len, at - along(track.origin));
             let (d, set2) = (drag.clone(), set.clone());
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                 if !phase.bubble() || e.button != MouseButton::Left || !hitbox.is_hovered(window) {
                     return;
                 }
                 if t.contains(&e.position) {
-                    d.set(Some(e.position.x - t.origin.x));
+                    d.set(Some(along(e.position) - along(t.origin)));
                 } else {
                     // Track click: the thumb centers on the click, then keeps dragging from there.
-                    let grab = t.size.width / 2.;
-                    set2(to(e.position.x - grab, t.size.width), cx);
+                    let grab = len / 2.;
+                    set2(to(along(e.position) - grab), cx);
                     d.set(Some(grab));
                 }
                 cx.stop_propagation();
             });
-            let (d, set2, w) = (drag.clone(), set.clone(), t.size.width);
+            let (d, set2) = (drag.clone(), set.clone());
             window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                 let Some(grab) = d.get() else { return };
                 if e.pressed_button != Some(MouseButton::Left) {
                     d.set(None);
                     return;
                 }
-                set2(to(e.position.x - grab, w), cx);
+                set2(to(along(e.position) - grab), cx);
                 if phase.bubble() {
                     cx.stop_propagation(); // the drag is the scrollbar's: no text selection meanwhile
                 }
@@ -180,11 +195,6 @@ pub fn hscrollbar(offset: Pixels, max: Pixels, left: Pixels, drag: Drag, set: Se
             });
         },
     )
-    .absolute()
-    .left(left)
-    .right(z(WIDTH))
-    .bottom_0()
-    .h(z(WIDTH))
 }
 
 #[cfg(test)]
