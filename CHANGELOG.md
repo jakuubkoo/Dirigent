@@ -6,6 +6,19 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Wider scrollbars, like VS Code's: 14 px instead of 8, with a 10 px thumb that's easier to grab (lists, the
+  Files and Changes panels, the file preview and diffs). Rendered Markdown has one too now, and the editor a
+  horizontal one under its text when a line is wider than the pane.
+- The terminal has a scrollbar for its history (drag it to scroll back); the grid keeps its room on the right,
+  so it never covers the last column.
+
+### Fixed
+
+- Dragging a scrollbar's thumb no longer selects the text under the pointer.
+- The editor no longer scrolls sideways when every line fits, nor past its widest line.
+
 ## [0.8.3] - 2026-12-30
 
 ### Added

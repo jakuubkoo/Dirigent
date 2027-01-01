@@ -415,6 +415,8 @@ struct PaneGeo {
     line: f32,
     pad: f32,
     bar: f32,
+    /// Room kept on each pane's right for its scrollbar.
+    right: f32,
 }
 
 impl Panes {
@@ -465,7 +467,7 @@ impl Panes {
             Panes::Leaf(p) => out.push((
                 *p,
                 Size {
-                    cols: (((w - g.pad) / g.cell.max(1.)).floor().max(2.)) as u16,
+                    cols: (((w - g.pad - g.right) / g.cell.max(1.)).floor().max(2.)) as u16,
                     rows: (((h - g.pad) / g.line.max(1.)).floor().max(1.)) as u16,
                     ..size
                 },
@@ -1591,7 +1593,13 @@ impl Workspace {
         let chrome = Chrome::of(window);
         // The main card: a 1 px border all round, a gap below it and its bottom padding (see `view.rs`).
         let (card_w, card_h) = if crate::theme::modern() { (2., 2. + space::XS + radius::LG) } else { (0., 0.) };
-        let w = vp.width - side - right - z(PADDING + card_w) - chrome.horizontal() - self.browser_taken(window);
+        // The terminal's scrollbar keeps its room on the right.
+        let w = vp.width
+            - side
+            - right
+            - z(PADDING + card_w + crate::scrollbar::WIDTH)
+            - chrome.horizontal()
+            - self.browser_taken(window);
         // Session header above the terminal and the status bar below everything.
         let bars = z(crate::theme::height::session_header() + card_h + crate::theme::height::STATUS_BAR);
         // Server-side decorations: the Command Center's slim bar sits above the main area.
@@ -1619,9 +1627,11 @@ impl Workspace {
                 line: f32::from(self.metrics.line_height),
                 pad: f32::from(z(PADDING)),
                 bar: f32::from(z(SPLIT_BAR)),
+                right: f32::from(z(crate::scrollbar::WIDTH)),
             };
             let mut out = Vec::new();
-            tree.sizes(size.cols as f32 * g.cell + g.pad, size.rows as f32 * g.line + g.pad, g, size, &mut out);
+            let w = size.cols as f32 * g.cell + g.pad + g.right;
+            tree.sizes(w, size.rows as f32 * g.line + g.pad, g, size, &mut out);
             panes.extend(out.into_iter().filter_map(|(p, sz)| Some((self.pane_view(p)?.entity_id(), sz))));
         }
         for view in self.terminals() {
@@ -6040,7 +6050,7 @@ mod tests {
         assert!(!t.insert(Pane::Session(9), c, Zone::Left), "no such pane");
         assert_eq!(t.leaves(), [a, b, c]);
         let size = Size { cols: 100, rows: 40, cell_width: 8, cell_height: 16 };
-        let g = PaneGeo { cell: 8., line: 16., pad: 12., bar: 4. };
+        let g = PaneGeo { cell: 8., line: 16., pad: 12., bar: 4., right: 0. };
         let mut out = Vec::new();
         // 812 × 652 px: a and b/c share the width (404 px each), b and c the height (324 px each).
         t.sizes(812., 652., g, size, &mut out);

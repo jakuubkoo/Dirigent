@@ -1,4 +1,5 @@
-//! A thin vertical scrollbar for a `uniform_list`: an absolutely positioned canvas over the list's right edge.
+//! A vertical scrollbar (VS Code's width) for a `uniform_list` or any scrolling element: an absolutely positioned
+//! canvas over its right edge.
 //! The thumb is computed and painted in the paint phase from the list's scroll handle, so it's always in sync
 //! with the frame being drawn and costs nothing while idle (no state, no timers, no extra renders). Dragging the
 //! thumb or clicking the track moves the list and notifies the owning view only.
@@ -9,18 +10,22 @@ use std::rc::Rc;
 
 use gpui::{
     Bounds, CursorStyle, EntityId, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Styled, UniformListScrollHandle, canvas, point,
+    MouseUpEvent, Pixels, ScrollHandle, Styled, UniformListScrollHandle, canvas, point,
 };
 
-const WIDTH: f32 = 8.;
+/// The track's width; the thumb fills it but for `INSET` on each side.
+pub const WIDTH: f32 = 14.;
+const INSET: f32 = 2.;
 const MIN_THUMB: f32 = 24.;
 
 /// Per-list drag state, kept by the owning view: the grab point's distance from the thumb's top.
 pub type Drag = Rc<Cell<Option<Pixels>>>;
 
+/// Moves a hand-scrolled view to an offset (`hscrollbar`).
+pub type SetOffset = Rc<dyn Fn(Pixels, &mut gpui::App)>;
+
 /// (thumb bounds, max scroll offset) for a track, or None when the content fits.
-fn thumb(track: Bounds<Pixels>, handle: &UniformListScrollHandle) -> Option<(Bounds<Pixels>, Pixels)> {
-    let base = &handle.0.borrow().base_handle;
+fn thumb(track: Bounds<Pixels>, base: &ScrollHandle) -> Option<(Bounds<Pixels>, Pixels)> {
     let max = base.max_offset().y;
     if max <= z(0.) {
         return None;
@@ -42,14 +47,21 @@ fn scrolled_for(view: Pixels, max: Pixels, h: Pixels, top: Pixels) -> Pixels {
 }
 
 /// Scrolls so the thumb's top sits at `y` (window coordinates).
-fn scroll_thumb_to(track: Bounds<Pixels>, handle: &UniformListScrollHandle, y: Pixels) {
+fn scroll_thumb_to(track: Bounds<Pixels>, handle: &ScrollHandle, y: Pixels) {
     let Some((t, max)) = thumb(track, handle) else { return };
     let scrolled = scrolled_for(track.size.height, max, t.size.height, y - track.origin.y);
-    handle.0.borrow().base_handle.set_offset(point(Pixels::ZERO, -scrolled));
+    handle.set_offset(point(handle.offset().x, -scrolled));
 }
 
 /// Place inside a `relative()` parent that also holds the list.
 pub fn scrollbar(handle: UniformListScrollHandle, drag: Drag, view: EntityId) -> impl IntoElement {
+    let base = handle.0.borrow().base_handle.clone();
+    scrollbar_for(base, drag, view)
+}
+
+/// `scrollbar` for any element scrolled with `track_scroll(&handle)` (Markdown, ...); place it inside a `relative()`
+/// parent that also holds the element.
+pub fn scrollbar_for(handle: ScrollHandle, drag: Drag, view: EntityId) -> impl IntoElement {
     canvas(
         // The hitbox must come from prepaint: a cached view's replay keeps prepaint hitboxes but not paint ones,
         // so one inserted in paint vanished on the next root redraw and every click missed the scrollbar.
@@ -60,8 +72,8 @@ pub fn scrollbar(handle: UniformListScrollHandle, drag: Drag, view: EntityId) ->
             let s = &crate::theme::get().scrollbar;
             let color = if drag.get().is_some() { s.active } else { s.thumb };
             let inset = Bounds {
-                origin: point(t.origin.x + z(2.), t.origin.y),
-                size: gpui::size(z(WIDTH - 3.), t.size.height),
+                origin: point(t.origin.x + z(INSET), t.origin.y),
+                size: gpui::size(z(WIDTH - 2. * INSET), t.size.height),
             };
             window.paint_quad(gpui::fill(inset, color).corner_radii(z(3.)));
 
@@ -83,12 +95,16 @@ pub fn scrollbar(handle: UniformListScrollHandle, drag: Drag, view: EntityId) ->
                 cx.stop_propagation();
             });
             let (h, d) = (handle.clone(), drag.clone());
-            window.on_mouse_event(move |e: &MouseMoveEvent, _, _, cx| {
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                 if let Some(grab) = d.get() {
                     if e.pressed_button != Some(MouseButton::Left) {
                         d.set(None);
                     } else {
                         scroll_thumb_to(track, &h, e.position.y - grab);
+                        // The drag is the scrollbar's: the text under the pointer mustn't select meanwhile.
+                        if phase.bubble() {
+                            cx.stop_propagation();
+                        }
                     }
                     cx.notify(view);
                 }
@@ -106,6 +122,79 @@ pub fn scrollbar(handle: UniformListScrollHandle, drag: Drag, view: EntityId) ->
     .right_0()
     .bottom_0()
     .w(z(WIDTH))
+}
+
+/// A horizontal scrollbar for text scrolled by hand (the view keeps the offset): `offset` of `max` (> 0), `set`
+/// moves it. Place inside a `relative()` parent: it sits on the bottom edge, from `left` to the vertical
+/// scrollbar's room on the right.
+pub fn hscrollbar(offset: Pixels, max: Pixels, left: Pixels, drag: Drag, set: SetOffset) -> impl IntoElement {
+    by_hand(offset, max, drag, set, false).absolute().left(left).right(z(WIDTH)).bottom_0().h(z(WIDTH))
+}
+
+/// The vertical `hscrollbar`, over the right edge of a `relative()` parent (the terminal's history).
+pub fn vscrollbar(offset: Pixels, max: Pixels, drag: Drag, set: SetOffset) -> impl IntoElement {
+    by_hand(offset, max, drag, set, true).absolute().top_0().right_0().bottom_0().w(z(WIDTH))
+}
+
+/// A scrollbar for an offset the view keeps itself, along x or (`vertical`) y.
+fn by_hand(offset: Pixels, max: Pixels, drag: Drag, set: SetOffset, vertical: bool) -> gpui::Canvas<gpui::Hitbox> {
+    // The axis as (along, across): the thumb's span maps to bounds and the pointer back to an offset.
+    let along = move |p: gpui::Point<Pixels>| if vertical { p.y } else { p.x };
+    let length = move |b: Bounds<Pixels>| if vertical { b.size.height } else { b.size.width };
+    let bar = move |track: Bounds<Pixels>, offset: Pixels| {
+        let (at, len) = thumb_span(length(track), max, offset, z(MIN_THUMB));
+        let inset = z(INSET);
+        let across = z(WIDTH - 2. * INSET);
+        if vertical {
+            Bounds { origin: point(track.origin.x + inset, track.origin.y + at), size: gpui::size(across, len) }
+        } else {
+            Bounds { origin: point(track.origin.x + at, track.origin.y + inset), size: gpui::size(len, across) }
+        }
+    };
+    canvas(
+        |track, window, _| window.insert_hitbox(track, HitboxBehavior::Normal),
+        move |track, hitbox, window, _| {
+            let t = bar(track, offset);
+            window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+            let s = &crate::theme::get().scrollbar;
+            let color = if drag.get().is_some() { s.active } else { s.thumb };
+            window.paint_quad(gpui::fill(t, color).corner_radii(z(3.)));
+
+            let len = length(t);
+            let to = move |at: Pixels| scrolled_for(length(track), max, len, at - along(track.origin));
+            let (d, set2) = (drag.clone(), set.clone());
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                if !phase.bubble() || e.button != MouseButton::Left || !hitbox.is_hovered(window) {
+                    return;
+                }
+                if t.contains(&e.position) {
+                    d.set(Some(along(e.position) - along(t.origin)));
+                } else {
+                    // Track click: the thumb centers on the click, then keeps dragging from there.
+                    let grab = len / 2.;
+                    set2(to(along(e.position) - grab), cx);
+                    d.set(Some(grab));
+                }
+                cx.stop_propagation();
+            });
+            let (d, set2) = (drag.clone(), set.clone());
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                let Some(grab) = d.get() else { return };
+                if e.pressed_button != Some(MouseButton::Left) {
+                    d.set(None);
+                    return;
+                }
+                set2(to(along(e.position) - grab), cx);
+                if phase.bubble() {
+                    cx.stop_propagation(); // the drag is the scrollbar's: no text selection meanwhile
+                }
+            });
+            let d = drag.clone();
+            window.on_mouse_event(move |_: &MouseUpEvent, _, _, _| {
+                d.set(None);
+            });
+        },
+    )
 }
 
 #[cfg(test)]

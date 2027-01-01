@@ -713,6 +713,23 @@ impl Session {
         }
     }
 
+    /// (rows of history above the screen, how many of them the view is scrolled up) in the terminal shown: for a
+    /// scrollbar.
+    pub fn scroll_pos(&self) -> (usize, usize) {
+        let shown = self.shown();
+        let t = shown.lock();
+        (t.grid().history_size(), t.grid().display_offset())
+    }
+
+    /// Scrolls so the view is `offset` rows up into the history (a scrollbar's drag).
+    pub fn scroll_to(&self, offset: usize) {
+        let (_, now) = self.scroll_pos();
+        let delta = offset as i64 - now as i64;
+        if delta != 0 {
+            self.scroll(delta.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        }
+    }
+
     pub fn scroll_to_bottom(&self) {
         *self.view.lock().unwrap() = None;
         self.term.lock().scroll_display(Scroll::Bottom);

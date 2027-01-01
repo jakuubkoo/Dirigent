@@ -381,6 +381,33 @@ impl Buffer {
         self.rope.len_lines()
     }
 
+    /// The widest line's display width in columns (tabs expanded; at most `MAX_LINE_CHARS` + 1, where the view
+    /// cuts lines): how far the text scrolls horizontally. Walks every line: cache it per `version`.
+    pub fn widest_display(&self) -> usize {
+        const TAB: usize = 4;
+        let cap = git::text::MAX_LINE_CHARS + 1;
+        let mut best = 0;
+        for line in self.rope.lines() {
+            // A line can't be wider than 4 columns per char: most lines are skipped without counting.
+            if line.len_chars() * TAB <= best {
+                continue;
+            }
+            let mut col = 0;
+            for ch in line.chars() {
+                match ch {
+                    '\n' | '\r' => break,
+                    '\t' => col += TAB - col % TAB,
+                    _ => col += 1,
+                }
+                if col >= cap {
+                    return cap;
+                }
+            }
+            best = best.max(col);
+        }
+        best
+    }
+
     /// Line `i` without its newline.
     pub fn line(&self, i: usize) -> String {
         let mut s = self.rope.line(i).to_string();
@@ -817,6 +844,15 @@ mod tests {
 
     fn buf(s: &str) -> Buffer {
         Buffer::new(Rope::from_str(s))
+    }
+
+    #[test]
+    fn widest_line_counts_tabs_and_is_capped() {
+        assert_eq!(buf("").widest_display(), 0);
+        assert_eq!(buf("ab\nabcdef\r\nx\n").widest_display(), 6);
+        assert_eq!(buf("a\tb\n").widest_display(), 5, "the tab fills to column 4");
+        let long = "x".repeat(5000);
+        assert_eq!(buf(&long).widest_display(), git::text::MAX_LINE_CHARS + 1);
     }
 
     fn typed(b: &mut Buffer, s: &str) {
