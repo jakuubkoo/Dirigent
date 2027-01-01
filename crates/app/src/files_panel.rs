@@ -813,8 +813,12 @@ struct Editor {
     banner: Option<Banner>,
     /// "Show diff": the file on disk vs my text, shown instead of the text.
     compare: Option<Arc<Vec<(char, SharedString)>>>,
-    /// Horizontal scroll of the text (the gutter stays).
+    /// Horizontal scroll of the text (the gutter stays); never past the widest line.
     hscroll: Pixels,
+    /// The widest line in display columns, for the buffer version it was counted for.
+    widest: Cell<(u64, usize)>,
+    /// The horizontal scrollbar's drag.
+    hdrag: scrollbar::Drag,
     /// The buffer version being saved, and the id of a save on the host.
     saving: Option<(u64, u64)>,
     notice_gen: u64,
@@ -1248,6 +1252,8 @@ impl FileView {
             banner: None,
             compare: None,
             hscroll: Pixels::ZERO,
+            widest: Cell::new((u64::MAX, 0)),
+            hdrag: Default::default(),
             saving: None,
             notice_gen: 0,
             _notice: Task::ready(()),
@@ -1494,12 +1500,36 @@ impl FileView {
         self.cell_width * lines.to_string().len().max(3) as f32 + z(space::XL)
     }
 
+    /// The editor's text area width: the list's, less the gutter and the vertical scrollbar's room.
+    fn text_width(&self) -> Pixels {
+        let lines = self.editor.as_ref().map_or(0, |e| e.buf.len_lines());
+        let list = self.scroll.0.borrow().last_item_size.map_or(Pixels::ZERO, |s| s.item.width);
+        list - self.gutter_width(lines) - z(scrollbar::WIDTH)
+    }
+
+    /// How far the text scrolls horizontally: the widest line past the text area (and a little room after it), 0
+    /// when every line fits.
+    fn hscroll_max(&self) -> Pixels {
+        let Some(e) = &self.editor else { return Pixels::ZERO };
+        let (version, cached) = e.widest.get();
+        let widest = if version == e.buf.version() {
+            cached
+        } else {
+            let w = e.buf.widest_display();
+            e.widest.set((e.buf.version(), w));
+            w
+        };
+        let width = self.text_width();
+        if width <= Pixels::ZERO {
+            return Pixels::ZERO;
+        }
+        (self.char_width() * (widest + 2) as f32 - width).max(Pixels::ZERO)
+    }
+
     /// Scrolls so the cursor is visible (vertically next frame via the list, horizontally now).
     fn reveal_cursor(&mut self) {
-        let lines = self.editor.as_ref().map_or(0, |e| e.buf.len_lines());
-        let gutter = self.gutter_width(lines);
         let cw = self.char_width();
-        let width = self.scroll.0.borrow().last_item_size.map_or(Pixels::ZERO, |s| s.item.width) - gutter - z(14.);
+        let width = self.text_width();
         let Some(e) = &mut self.editor else { return };
         let line = e.buf.line_col(e.buf.cursor()).0;
         self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
@@ -2125,12 +2155,20 @@ impl Render for FileView {
             .children(self.source_toggle(cx))
             .children(show_diff)
             .child(ui::hint(hint));
+        // Lines got shorter (or the pane wider): the text is never scrolled past its widest line.
+        let hmax = self.hscroll_max();
+        if let Some(e) = &mut self.editor
+            && e.hscroll > hmax
+        {
+            e.hscroll = hmax;
+        }
         let body = if let Some(e) = &self.editor {
             if let Some(rows) = e.compare.clone() {
                 div().relative().flex_1().min_h_0().child(self.compare_list(rows)).into_any_element()
             } else {
                 let lh = self.line_height;
                 let gutter = self.gutter_width(e.buf.len_lines());
+                let hscroll = e.hscroll;
                 let focused = self.focus.is_focused(window);
                 let list = uniform_list(
                     "file-lines",
@@ -2148,19 +2186,38 @@ impl Render for FileView {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    // Horizontal wheel (or Shift+wheel) scrolls the text; the gutter stays.
+                    // Horizontal wheel (or Shift+wheel) scrolls the text, only as far as the widest line; the
+                    // gutter stays.
                     .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| {
                         let d = ev.delta.pixel_delta(lh);
                         let dx = if d.x == Pixels::ZERO && ev.modifiers.shift { d.y } else { d.x };
+                        let max = v.hscroll_max();
                         if dx != Pixels::ZERO
                             && let Some(e) = &mut v.editor
                         {
-                            e.hscroll = (e.hscroll - dx).max(Pixels::ZERO);
-                            cx.notify();
+                            let to = (e.hscroll - dx).clamp(Pixels::ZERO, max);
+                            if to != e.hscroll {
+                                e.hscroll = to;
+                                cx.notify();
+                            }
                         }
                     }))
                     .child(list.size_full())
                     .child(scrollbar(self.scroll.clone(), self.drag.clone(), cx.entity_id()))
+                    .children((hmax > Pixels::ZERO).then(|| {
+                        let me = cx.entity().downgrade();
+                        let set = std::rc::Rc::new(move |x: Pixels, cx: &mut gpui::App| {
+                            let _ = me.update(cx, |v, cx| {
+                                if let Some(e) = &mut v.editor
+                                    && e.hscroll != x
+                                {
+                                    e.hscroll = x;
+                                    cx.notify();
+                                }
+                            });
+                        });
+                        scrollbar::hscrollbar(hscroll, hmax, gutter, e.hdrag.clone(), set)
+                    }))
                     .children(self.completion_popup(gutter, focused, cx))
                     .into_any_element()
             }

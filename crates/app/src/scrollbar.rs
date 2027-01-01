@@ -21,6 +21,9 @@ const MIN_THUMB: f32 = 24.;
 /// Per-list drag state, kept by the owning view: the grab point's distance from the thumb's top.
 pub type Drag = Rc<Cell<Option<Pixels>>>;
 
+/// Moves a hand-scrolled view to an offset (`hscrollbar`).
+pub type SetOffset = Rc<dyn Fn(Pixels, &mut gpui::App)>;
+
 /// (thumb bounds, max scroll offset) for a track, or None when the content fits.
 fn thumb(track: Bounds<Pixels>, base: &ScrollHandle) -> Option<(Bounds<Pixels>, Pixels)> {
     let max = base.max_offset().y;
@@ -119,6 +122,69 @@ pub fn scrollbar_for(handle: ScrollHandle, drag: Drag, view: EntityId) -> impl I
     .right_0()
     .bottom_0()
     .w(z(WIDTH))
+}
+
+/// A horizontal scrollbar for text scrolled by hand (the view keeps the offset): `offset` of `max` (> 0), `set`
+/// moves it. Place inside a `relative()` parent: it sits on the bottom edge, from `left` to the vertical
+/// scrollbar's room on the right.
+pub fn hscrollbar(offset: Pixels, max: Pixels, left: Pixels, drag: Drag, set: SetOffset) -> impl IntoElement {
+    // (thumb bounds) in a track for the offset painted now; drags map the pointer back through `scrolled_for`.
+    let bar = move |track: Bounds<Pixels>, offset: Pixels| {
+        let (x, w) = thumb_span(track.size.width, max, offset, z(MIN_THUMB));
+        Bounds { origin: point(track.origin.x + x, track.origin.y), size: gpui::size(w, track.size.height) }
+    };
+    canvas(
+        |track, window, _| window.insert_hitbox(track, HitboxBehavior::Normal),
+        move |track, hitbox, window, _| {
+            let t = bar(track, offset);
+            window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+            let s = &crate::theme::get().scrollbar;
+            let color = if drag.get().is_some() { s.active } else { s.thumb };
+            let inset = Bounds {
+                origin: point(t.origin.x, t.origin.y + z(INSET)),
+                size: gpui::size(t.size.width, z(WIDTH - 2. * INSET)),
+            };
+            window.paint_quad(gpui::fill(inset, color).corner_radii(z(3.)));
+
+            let to = move |x: Pixels, w: Pixels| scrolled_for(track.size.width, max, w, x - track.origin.x);
+            let (d, set2) = (drag.clone(), set.clone());
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                if !phase.bubble() || e.button != MouseButton::Left || !hitbox.is_hovered(window) {
+                    return;
+                }
+                if t.contains(&e.position) {
+                    d.set(Some(e.position.x - t.origin.x));
+                } else {
+                    // Track click: the thumb centers on the click, then keeps dragging from there.
+                    let grab = t.size.width / 2.;
+                    set2(to(e.position.x - grab, t.size.width), cx);
+                    d.set(Some(grab));
+                }
+                cx.stop_propagation();
+            });
+            let (d, set2, w) = (drag.clone(), set.clone(), t.size.width);
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                let Some(grab) = d.get() else { return };
+                if e.pressed_button != Some(MouseButton::Left) {
+                    d.set(None);
+                    return;
+                }
+                set2(to(e.position.x - grab, w), cx);
+                if phase.bubble() {
+                    cx.stop_propagation(); // the drag is the scrollbar's: no text selection meanwhile
+                }
+            });
+            let d = drag.clone();
+            window.on_mouse_event(move |_: &MouseUpEvent, _, _, _| {
+                d.set(None);
+            });
+        },
+    )
+    .absolute()
+    .left(left)
+    .right(z(WIDTH))
+    .bottom_0()
+    .h(z(WIDTH))
 }
 
 #[cfg(test)]
