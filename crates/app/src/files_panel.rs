@@ -144,7 +144,7 @@ impl FilesPanel {
             .overflow_hidden()
             .h(z(height::list_row()))
             .pl(z(space::MD + INDENT * row.depth as f32))
-            .pr(z(14.)) // room for the scrollbar
+            .pr(z(scrollbar::WIDTH + 2.)) // room for the scrollbar
             .flex()
             .items_center()
             .gap(z(space::XS))

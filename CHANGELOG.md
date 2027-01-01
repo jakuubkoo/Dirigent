@@ -6,6 +6,11 @@ All notable changes to Dirigent are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Wider scrollbars, like VS Code's: 14 px instead of 8, with a 10 px thumb that's easier to grab (lists, the
+  Files and Changes panels, the file preview and diffs).
+
 ## [0.8.3] - 2026-12-30
 
 ### Added

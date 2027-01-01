@@ -1,4 +1,4 @@
-//! A thin vertical scrollbar for a `uniform_list`: an absolutely positioned canvas over the list's right edge.
+//! A vertical scrollbar for a `uniform_list` (VS Code's width): an absolutely positioned canvas over the list's right edge.
 //! The thumb is computed and painted in the paint phase from the list's scroll handle, so it's always in sync
 //! with the frame being drawn and costs nothing while idle (no state, no timers, no extra renders). Dragging the
 //! thumb or clicking the track moves the list and notifies the owning view only.
@@ -12,7 +12,9 @@ use gpui::{
     MouseUpEvent, Pixels, Styled, UniformListScrollHandle, canvas, point,
 };
 
-const WIDTH: f32 = 8.;
+/// The track's width; the thumb fills it but for `INSET` on each side.
+pub const WIDTH: f32 = 14.;
+const INSET: f32 = 2.;
 const MIN_THUMB: f32 = 24.;
 
 /// Per-list drag state, kept by the owning view: the grab point's distance from the thumb's top.
@@ -60,8 +62,8 @@ pub fn scrollbar(handle: UniformListScrollHandle, drag: Drag, view: EntityId) ->
             let s = &crate::theme::get().scrollbar;
             let color = if drag.get().is_some() { s.active } else { s.thumb };
             let inset = Bounds {
-                origin: point(t.origin.x + z(2.), t.origin.y),
-                size: gpui::size(z(WIDTH - 3.), t.size.height),
+                origin: point(t.origin.x + z(INSET), t.origin.y),
+                size: gpui::size(z(WIDTH - 2. * INSET), t.size.height),
             };
             window.paint_quad(gpui::fill(inset, color).corner_radii(z(3.)));
 
