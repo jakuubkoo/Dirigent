@@ -62,6 +62,20 @@ pub fn scrollbar(handle: UniformListScrollHandle, drag: Drag, view: EntityId) ->
 /// `scrollbar` for any element scrolled with `track_scroll(&handle)` (Markdown, ...); place it inside a `relative()`
 /// parent that also holds the element.
 pub fn scrollbar_for(handle: ScrollHandle, drag: Drag, view: EntityId) -> impl IntoElement {
+    marked(handle, drag, view, Ticks::default())
+}
+
+/// Marks along a scrollbar, like VS Code's overview ruler: (start, end) as fractions of the content's height, and
+/// a color.
+pub type Ticks = std::sync::Arc<Vec<(f32, f32, gpui::Rgba)>>;
+
+/// `scrollbar` with `ticks` drawn in a lane at its left edge, over the thumb (git changes in the editor).
+pub fn scrollbar_marked(handle: UniformListScrollHandle, drag: Drag, view: EntityId, ticks: Ticks) -> impl IntoElement {
+    let base = handle.0.borrow().base_handle.clone();
+    marked(base, drag, view, ticks)
+}
+
+fn marked(handle: ScrollHandle, drag: Drag, view: EntityId, ticks: Ticks) -> impl IntoElement {
     canvas(
         // The hitbox must come from prepaint: a cached view's replay keeps prepaint hitboxes but not paint ones,
         // so one inserted in paint vanished on the next root redraw and every click missed the scrollbar.
@@ -76,6 +90,12 @@ pub fn scrollbar_for(handle: ScrollHandle, drag: Drag, view: EntityId) -> impl I
                 size: gpui::size(z(WIDTH - 2. * INSET), t.size.height),
             };
             window.paint_quad(gpui::fill(inset, color).corner_radii(z(3.)));
+            for &(start, end, color) in ticks.iter() {
+                let top = track.origin.y + track.size.height * start.clamp(0., 1.);
+                let h = (track.size.height * (end - start).max(0.)).max(z(2.));
+                let b = Bounds { origin: point(track.origin.x + z(1.), top), size: gpui::size(z(3.), h) };
+                window.paint_quad(gpui::fill(b, color));
+            }
 
             let (h, d) = (handle.clone(), drag.clone());
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {

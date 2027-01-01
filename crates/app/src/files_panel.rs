@@ -353,6 +353,33 @@ pub enum Content {
     },
 }
 
+/// The gutter's change marks as runs for the scrollbar: each run of added or modified lines, and each place
+/// lines were deleted, as (start, end) fractions of the file's lines and its mark.
+fn ticks(marks: &[u8]) -> Vec<(f32, f32, u8)> {
+    use git::text::{MARK_ADDED, MARK_DELETED_ABOVE, MARK_DELETED_BELOW, MARK_MODIFIED};
+    let n = marks.len().max(1) as f32;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < marks.len() {
+        let kind = marks[i] & (MARK_ADDED | MARK_MODIFIED);
+        if marks[i] & MARK_DELETED_ABOVE != 0 {
+            out.push((i as f32 / n, i as f32 / n, MARK_DELETED_ABOVE));
+        }
+        if marks[i] & MARK_DELETED_BELOW != 0 {
+            out.push(((i + 1) as f32 / n, (i + 1) as f32 / n, MARK_DELETED_ABOVE));
+        }
+        let mut j = i + 1;
+        if kind != 0 {
+            while j < marks.len() && marks[j] & (MARK_ADDED | MARK_MODIFIED) == kind {
+                j += 1;
+            }
+            out.push((i as f32 / n, j as f32 / n, kind));
+        }
+        i = j;
+    }
+    out
+}
+
 /// A file's git status letter in the tree, as VS Code shows it (`?` untracked is U).
 fn status_letter(kind: char) -> &'static str {
     match kind {
@@ -895,6 +922,8 @@ struct Editor {
     git_marks: Arc<Vec<u8>>,
     /// A mark run is going (at most one; the newest text runs after it).
     marking: bool,
+    /// The same marks as runs along the scrollbar: (start, end) as fractions of the lines, and the mark.
+    git_ticks: Arc<Vec<(f32, f32, u8)>>,
     /// The buffer version being saved, and the id of a save on the host.
     saving: Option<(u64, u64)>,
     notice_gen: u64,
@@ -1268,6 +1297,7 @@ impl FileView {
                 && !e.git_marks.is_empty()
             {
                 e.git_marks = Arc::default();
+                e.git_ticks = Arc::default();
                 cx.notify();
             }
             return;
@@ -1305,6 +1335,7 @@ impl FileView {
         let Some(base) = base else {
             if !e.git_marks.is_empty() {
                 e.git_marks = Arc::default();
+                e.git_ticks = Arc::default();
                 cx.notify();
             }
             return;
@@ -1324,6 +1355,7 @@ impl FileView {
                     return v.mark_changes(cx);
                 }
                 if *e.git_marks != marks {
+                    e.git_ticks = Arc::new(ticks(&marks));
                     e.git_marks = Arc::new(marks);
                     cx.notify();
                 }
@@ -1413,6 +1445,7 @@ impl FileView {
             hdrag: Default::default(),
             git_marks: Arc::default(),
             marking: false,
+            git_ticks: Arc::default(),
             saving: None,
             notice_gen: 0,
             _notice: Task::ready(()),
@@ -2368,7 +2401,16 @@ impl Render for FileView {
                         }
                     }))
                     .child(list.size_full())
-                    .child(scrollbar(self.scroll.clone(), self.drag.clone(), cx.entity_id()))
+                    .child(scrollbar::scrollbar_marked(self.scroll.clone(), self.drag.clone(), cx.entity_id(), {
+                        // Git changes along the scrollbar, in the gutter marks' colors.
+                        let g = &t.git;
+                        let color = |m: u8| match m {
+                            git::text::MARK_ADDED => g.added,
+                            git::text::MARK_MODIFIED => g.modified,
+                            _ => g.deleted,
+                        };
+                        Arc::new(e.git_ticks.iter().map(|&(a, b, m)| (a, b, color(m))).collect())
+                    }))
                     .children((hmax > Pixels::ZERO).then(|| {
                         let me = cx.entity().downgrade();
                         let set = std::rc::Rc::new(move |x: Pixels, cx: &mut gpui::App| {
@@ -2879,6 +2921,16 @@ impl FileView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_ticks_are_runs_along_the_file() {
+        use git::text::{MARK_ADDED as A, MARK_DELETED_ABOVE as D, MARK_DELETED_BELOW as B, MARK_MODIFIED as M};
+        assert_eq!(super::ticks(&[0, 0, 0, 0]), vec![]);
+        assert_eq!(
+            super::ticks(&[A, A, 0, M, D, 0, 0, B]),
+            vec![(0., 0.25, A), (0.375, 0.5, M), (0.5, 0.5, D), (1., 1., D)]
+        );
+    }
+
     use super::*;
 
     #[test]

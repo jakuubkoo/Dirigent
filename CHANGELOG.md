@@ -10,13 +10,12 @@ All notable changes to Dirigent are recorded here. The format follows
 
 - Change marks in the editor's gutter, like VS Code's: a green bar by added lines, a bar in the modified color by
   changed ones and a red mark where lines were deleted, against the file at HEAD. They follow your edits as you
-  type.
+  type, and show along the scrollbar too, so you see where in the file the changes are.
 
 ### Changed
 
 - The Files tree shows each changed file's git status letter at the right edge (U, M, A, D, R), like VS Code; a
   folder holding changes has its name in the modified color and a dot there.
-
 - Wider scrollbars, like VS Code's: 14 px instead of 8, with a 10 px thumb that's easier to grab (lists, the
   Files and Changes panels, the file preview and diffs). Rendered Markdown has one too now, and the editor a
   horizontal one under its text when a line is wider than the pane.
