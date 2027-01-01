@@ -111,6 +111,8 @@ impl FilesPanel {
         let color = match kind {
             _ if row.ignored => t.text.faint,
             Some(k) => theme::git_kind(k),
+            // A folder holding changes: its name in the modified color too, like VS Code.
+            None if e.is_dir && d.marks.dirs.contains(&e.path) => t.git.modified,
             None => t.text.primary,
         };
         // Like VS Code: the icon keeps its file type's color, the name carries the git status.
@@ -165,12 +167,35 @@ impl FilesPanel {
             })
             .child(ui::file_glyph(if e.is_dir { "" } else { &e.name }, 14., ui::icon(file_icon, 14., icon_color)))
             .child(div().min_w_0().truncate().text_color(color).child(e.name.clone()))
-            .when(e.is_dir && d.marks.dirs.contains(&e.path), |d| {
-                d.child(div().flex_none().size(z(5.)).rounded_full().bg(t.git.modified))
-            })
             // Touched by this session's agent: a small accent ring (git kinds keep the color).
             .when(!e.is_dir && d.agent.touched.contains(&e.path), |el| {
                 el.child(div().flex_none().size(z(6.)).rounded_full().border_1().border_color(t.accent))
+            })
+            // Like VS Code: the status letter at the right edge (U untracked, M, A, D, R, ...); a folder holding
+            // changes gets a dot there.
+            .when(!row.ignored, |el| match kind {
+                Some(k) => el.child(
+                    div()
+                        .flex_none()
+                        .ml_auto()
+                        .w(z(12.))
+                        .flex()
+                        .justify_center()
+                        .text_size(z(text_size::XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(color)
+                        .child(status_letter(k)),
+                ),
+                None if e.is_dir && d.marks.dirs.contains(&e.path) => el.child(
+                    div()
+                        .flex_none()
+                        .ml_auto()
+                        .w(z(12.))
+                        .flex()
+                        .justify_center()
+                        .child(div().size(z(5.)).rounded_full().bg(t.git.modified)),
+                ),
+                None => el,
             })
             .into_any_element()
     }
@@ -326,6 +351,52 @@ pub enum Content {
         lines: Arc<Vec<SharedString>>,
         truncated: bool,
     },
+}
+
+/// A file's git status letter in the tree, as VS Code shows it (`?` untracked is U).
+fn status_letter(kind: char) -> &'static str {
+    match kind {
+        '?' => "U",
+        'A' => "A",
+        'D' => "D",
+        'R' => "R",
+        'C' => "C",
+        'U' => "!",
+        _ => "M",
+    }
+}
+
+/// A line's change marks at the gutter's right edge, like VS Code's: a bar for an added (green) or modified line,
+/// a red mark on its top or bottom edge where lines were deleted.
+fn change_marks(mark: u8, line_height: Pixels) -> Vec<gpui::Div> {
+    use git::text::{MARK_ADDED, MARK_DELETED_ABOVE, MARK_DELETED_BELOW, MARK_MODIFIED};
+    let t = theme::get();
+    let bar = |color| div().absolute().top_0().bottom_0().right(z(4.)).w(z(3.)).bg(color);
+    let wedge = |top: bool| {
+        let h = (line_height * 0.3).max(z(3.));
+        // Inside the row: a row paints over the one above it.
+        div()
+            .absolute()
+            .right(z(1.))
+            .w(z(7.))
+            .h(h)
+            .bg(t.git.deleted)
+            .rounded(z(1.))
+            .map(|d| if top { d.top_0() } else { d.bottom_0() })
+    };
+    let mut v = Vec::new();
+    if mark & MARK_ADDED != 0 {
+        v.push(bar(t.git.added));
+    } else if mark & MARK_MODIFIED != 0 {
+        v.push(bar(t.git.modified));
+    }
+    if mark & MARK_DELETED_ABOVE != 0 {
+        v.push(wedge(true));
+    }
+    if mark & MARK_DELETED_BELOW != 0 {
+        v.push(wedge(false));
+    }
+    v
 }
 
 /// Syntax spans per shown line (display byte ranges, `syntax::Class` ids).
@@ -819,6 +890,11 @@ struct Editor {
     widest: Cell<(u64, usize)>,
     /// The horizontal scrollbar's drag.
     hdrag: scrollbar::Drag,
+    /// Change marks per line against the file at HEAD (`git::text::MARK_*`), like VS Code's gutter; empty when
+    /// the file has no git changes. Recomputed off the UI thread after edits.
+    git_marks: Arc<Vec<u8>>,
+    /// A mark run is going (at most one; the newest text runs after it).
+    marking: bool,
     /// The buffer version being saved, and the id of a save on the host.
     saving: Option<(u64, u64)>,
     notice_gen: u64,
@@ -863,6 +939,9 @@ pub struct FileView {
     /// The tree root the header shows the path relative to.
     base: Option<PathBuf>,
     change: Option<git::FileChange>,
+    /// The file's text at HEAD (empty for a new file) for the gutter's change marks, and the status entry it was
+    /// read for (read again when that changes: an edit saved, a commit).
+    git_base: Option<(git::FileChange, Arc<str>)>,
     /// Read-only files.
     content: Option<Content>,
     read_only: Option<ReadOnly>,
@@ -948,6 +1027,7 @@ impl FileView {
             repo,
             base,
             change: None,
+            git_base: None,
             content: None,
             read_only: None,
             editor: None,
@@ -1171,8 +1251,85 @@ impl FileView {
     pub fn set_change(&mut self, change: Option<git::FileChange>, cx: &mut Context<Self>) {
         if change != self.change {
             self.change = change;
+            self.load_git_base(cx);
             cx.notify();
         }
+    }
+
+    /// Reads the file's text at HEAD off the UI thread for the gutter's change marks (the editor only, local files
+    /// in a repo); no git changes: no marks.
+    fn load_git_base(&mut self, cx: &mut Context<Self>) {
+        if self.editor.is_none() || self.host.is_some() {
+            return;
+        }
+        let (Some(root), Some(change)) = (self.repo.clone(), self.change.clone()) else {
+            self.git_base = None;
+            if let Some(e) = &mut self.editor
+                && !e.git_marks.is_empty()
+            {
+                e.git_marks = Arc::default();
+                cx.notify();
+            }
+            return;
+        };
+        if self.git_base.as_ref().is_some_and(|(c, _)| *c == change) {
+            return self.mark_changes(cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let c = change.clone();
+            let base = cx
+                .background_executor()
+                .spawn(async move {
+                    match c.kind {
+                        // Not in HEAD: every line is new.
+                        '?' | 'A' => Some(String::new()),
+                        _ => git::head_text_in(&root, c.orig.as_deref().unwrap_or(&c.path), syntax::MAX_BYTES),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.change.as_ref() != Some(&change) {
+                    return; // a newer status is loading its own
+                }
+                v.git_base = base.map(|b| (change, b.into()));
+                v.mark_changes(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Recomputes the gutter's change marks off the UI thread: one run at a time, the newest text after it.
+    fn mark_changes(&mut self, cx: &mut Context<Self>) {
+        let base = self.git_base.as_ref().map(|(_, b)| b.clone());
+        let Some(e) = &mut self.editor else { return };
+        let Some(base) = base else {
+            if !e.git_marks.is_empty() {
+                e.git_marks = Arc::default();
+                cx.notify();
+            }
+            return;
+        };
+        if e.marking {
+            return; // the running one sees the version changed and runs again
+        }
+        e.marking = true;
+        let (rope, version) = (e.buf.rope.clone(), e.buf.version());
+        cx.spawn(async move |this, cx| {
+            let marks =
+                cx.background_executor().spawn(async move { git::text::line_marks(&base, &rope.to_string()) }).await;
+            let _ = this.update(cx, |v, cx| {
+                let Some(e) = &mut v.editor else { return };
+                e.marking = false;
+                if e.buf.version() != version {
+                    return v.mark_changes(cx);
+                }
+                if *e.git_marks != marks {
+                    e.git_marks = Arc::new(marks);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Read-only content (binary, too large, …), or None: the read failed.
@@ -1254,6 +1411,8 @@ impl FileView {
             hscroll: Pixels::ZERO,
             widest: Cell::new((u64::MAX, 0)),
             hdrag: Default::default(),
+            git_marks: Arc::default(),
+            marking: false,
             saving: None,
             notice_gen: 0,
             _notice: Task::ready(()),
@@ -1267,6 +1426,7 @@ impl FileView {
             self.go_to_line(line, cx);
         }
         self.recolor(cx);
+        self.load_git_base(cx);
         cx.notify();
     }
 
@@ -1345,6 +1505,7 @@ impl FileView {
                     crate::perf::event("editor reloaded from disk");
                     self.notice("Reloaded: file changed on disk", cx);
                     self.recolor(cx);
+                    self.mark_changes(cx);
                     cx.notify();
                 }
                 Err(why) => {
@@ -1398,6 +1559,7 @@ impl FileView {
         (e.format, e.base, e.compare) = (format, hash, None);
         e.buf.take_edits();
         self.recolor(cx);
+        self.mark_changes(cx);
         cx.notify();
     }
 
@@ -1712,6 +1874,7 @@ impl FileView {
                 editor::shift_spans(&mut e.colors, &edit);
             }
             self.recolor(cx);
+            self.mark_changes(cx);
         }
         self.reveal_cursor();
         cx.notify();
@@ -1827,13 +1990,15 @@ impl FileView {
             .overflow_hidden()
             .child(
                 div()
+                    .relative()
                     .flex_none()
                     .w(gutter)
                     .pr(z(space::LG))
                     .flex()
                     .justify_end()
                     .text_color(if caret.is_some() { t.text.muted } else { t.diff.gutter })
-                    .child((ix + 1).to_string()),
+                    .child((ix + 1).to_string())
+                    .children(change_marks(e.git_marks.get(ix).copied().unwrap_or(0), lh)),
             )
             .child(
                 div()
